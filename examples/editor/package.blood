@@ -2,12 +2,13 @@ Package {
     name: "hemora.editorapp"
     version: "0.1.0"
     entry: "hemora.editorapp.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "math", source: .Blood },
         Dep { name: "hemora.core" },
         Dep { name: "hemora.script" },
         Dep { name: "hemora.editor" },
+        Dep { name: "hemora.live", caps: [.Fs, .Scheduler] },
         Dep { name: "hemora.gpu", allow_ffi: true },
         Dep { name: "hemora.sdl", allow_ffi: true },
     ]

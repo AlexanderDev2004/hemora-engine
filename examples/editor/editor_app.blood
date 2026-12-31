@@ -7,7 +7,7 @@ const WIDTH: u32 = 1280u32
 const HEIGHT: u32 = 720u32
 const CONSOLE_LOG_PATH: str = "out/hemora_console.log"
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
     provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
         run()?
     }
@@ -17,12 +17,14 @@ priv fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
 }
 
-priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
     let args = std.os.args()
     let headless = false
     let selftest = false
     let play = false
     let play2d = false
+    let live = true
+    let cache_dir: str = ".hemora/editor"
     let pack_in: str = ""
     let pack_out: str = ""
     let frame_limit: u64 = 0
@@ -38,6 +40,13 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, h
         } else if a == "--play2d" {
             play = true
             play2d = true
+        } else if a == "--live" {
+            live = true
+        } else if a == "--no-live" {
+            live = false
+        } else if a == "--cache-dir" && i + 1 < args.len() {
+            cache_dir = args[i + 1].clone()
+            i += 1
         } else if a == "--pack-graph" && i + 2 < args.len() {
             pack_in = args[i + 1]
             pack_out = args[i + 2]
@@ -60,7 +69,13 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, h
         run_headless(play, play2d)?
         return
     }
-    run_windowed(frame_limit, play, play2d)?
+    run_windowed(frame_limit, play, play2d, live, cache_dir)?
+}
+
+/// Loads an external WGSL shader when present and valid, otherwise uses the built-in source.
+priv fn shader_source(name: str, fallback: str) -> str needs { std.sys.Fs } {
+    let r = hemora.live.compile_shader_file("shaders/${name}.wgsl")
+    if r.ok { r.source } else { fallback.clone() }
 }
 
 // ---- Asset loading (CPU side) ----
@@ -980,8 +995,8 @@ priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs
     let vc = hemora.editor.content_rect(e.layout.viewport)
     let cam3d = scene_camera(vc.w / vc.h)
     let light = scene_light()
-    let mesh_pipeline = gpu.create_mesh_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
-    let sprite_pipeline = gpu.create_sprite_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
+    let mesh_pipeline = gpu.create_mesh_pipeline_from_source(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM, shader_source("mesh", hemora.core.MESH_WGSL))
+    let sprite_pipeline = gpu.create_sprite_pipeline_from_source(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM, shader_source("sprite", hemora.core.SPRITE_WGSL))
     let textures = [white_tex, font_tex]
     let pixels: Option<Vec<u8>> = if play && e.play_view_3d {
         let draws3d = preview3d_draws(e, mesh, cube_mesh, pyramid_mesh, base, normal)
@@ -1063,8 +1078,10 @@ priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs
 
 // ---- Windowed editor ----
 
-priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool, live: bool, cache_dir: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
     let (graph, load_note) = load_graph()?
+    let reloader = hemora.live.GraphReloader.new(GRAPH_PATH, "", hemora.live.clone_graph(graph), cache_dir, live)
+    defer reloader.close()
     let font_img = match load_font_image()? {
         .Some(i) => i,
         .None => return,
@@ -1077,6 +1094,17 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         .Some(i) => i,
         .None => return,
     }
+    let shaders = hemora.live.ShaderReloader.new()
+    let _ = shaders.add("sprite", "shaders/sprite.wgsl", hemora.core.SPRITE_WGSL)
+    let _ = shaders.add("mesh", "shaders/mesh.wgsl", hemora.core.MESH_WGSL)
+    let assets = hemora.live.AssetReloader.new()
+    let _ = assets.watch("${ASSET_DIR}/crate.glb", "gltf")
+    let preview_names = ["circle.png", "diamond.png", "star.png", "ring.png"]
+    for pi in 0..4u64 {
+        let _ = assets.watch("examples/demo/assets/${preview_names[pi]}", "texture")
+    }
+    let _ = assets.watch("examples/demo/assets/cube.obj", "mesh")
+    let _ = assets.watch("examples/demo/assets/pyramid.obj", "mesh")
     if !hemora.sdl.init() {
         emit("editor: SDL init failed\n")?
         return
@@ -1108,12 +1136,14 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
             return
         },
     }
+    defer r.close()
+    let _ = r.reload_sprite_shader(shaders.source("sprite"))
+    let _ = r.reload_mesh_shader(shaders.source("mesh"))
     let gpu = r.gpu()
     let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
     let white_tex = match r.create_texture(white, 1u32, 1u32) {
         .Some(t) => t,
         .None => {
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             emit("editor: white texture upload failed (${hemora.gpu.gpu_error()})\n")?
@@ -1124,7 +1154,6 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         .Some(t) => t,
         .None => {
             white_tex.close()
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             emit("editor: font texture upload failed (${hemora.gpu.gpu_error()})\n")?
@@ -1136,7 +1165,6 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         .None => {
             font_tex.close()
             white_tex.close()
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             return
@@ -1148,7 +1176,6 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
             for i in 0..preview_textures.len() { preview_textures[i].close() }
             font_tex.close()
             white_tex.close()
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             return
@@ -1163,7 +1190,6 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
             for i in 0..preview_textures.len() { preview_textures[i].close() }
             font_tex.close()
             white_tex.close()
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             return
@@ -1172,10 +1198,43 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
     let hemora.editorapp.ExtraMeshes { cube: cube_mesh, pyramid: pyramid_mesh } = extras
     let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, GRAPH_PATH, GRAPH_NAME, move objects)
     seed_editor_console(mut e, load_note)
+    let state_path = "${cache_dir}/state.json"
     if play_mode {
         e.toggle_play()
         if play2d {
             e.toggle_play_view()
+        }
+        if live {
+            let gh = hemora.live.graph_hash(e.graph.graph)
+            let ast = assets.stamps()
+            let sst = shaders.stamps()
+            match hemora.live.RuntimeSnapshot.load(state_path) {
+                .Some(s) => {
+                    let why = hemora.live.snapshot_mismatch(s, gh, ast, sst)
+                    if why.len() == 0u64 {
+                        e.preview.world = hemora.core.World.from_state(s.world)
+                        e.preview.tick = s.tick
+                        e.preview.time = s.time
+                        let focus = match e.preview.world.position(hemora.editor.PREVIEW_ENTITY.to_u32()) {
+                            .Some(v) => v,
+                            .None => math.Vec2.ZERO,
+                        }
+                        let cx = std.f32.clamp(focus.x, -hemora.editor.PREVIEW_WORLD_W * 0.2, hemora.editor.PREVIEW_WORLD_W * 0.2)
+                        let cy = std.f32.clamp(focus.y, -hemora.editor.PREVIEW_WORLD_H * 0.2, hemora.editor.PREVIEW_WORLD_H * 0.2)
+                        e.preview.rig.snap(math.Vec2.new(cx, cy))
+                        let st3 = std.json.decode<hemora.editor.Preview3DState>(s.extra) catch {
+                            std.json.Bad { .. } => hemora.editor.Preview3DState { actors: [], tick: 0u64, time: 0.0 },
+                        }
+                        if st3.actors.len() > 0u64 {
+                            e.preview3d.restore_state(st3)
+                        }
+                        emit("editor: resumed preview state tick=${s.tick}\n")?
+                    } else {
+                        emit("editor: runtime state cache stale (${why})\n")?
+                    }
+                },
+                .None => (),
+            }
         }
     }
     let _ = write_console_log(e)
@@ -1345,6 +1404,98 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         prev_x = key_x
         prev_v = key_v
 
+        if live {
+            // Graph hot reload: compile in background, apply at frame/tick boundary only
+            // when the editor has no unsaved changes.
+            let _ = reloader.poll()
+            if reloader.apply() {
+                let gh = hemora.live.graph_hash(reloader.runtime.graph)
+                let eh = hemora.live.graph_hash(e.graph.graph)
+                if gh != eh && !e.graph.dirty && !e.is_editing() {
+                    let g = hemora.live.clone_graph(reloader.runtime.graph)
+                    if e.apply_live_graph(g, reloader.runtime.version) {
+                        emit("editor: graph hot reload v${reloader.runtime.version}\n")?
+                    }
+                }
+            }
+            // Asset hot reload: textures, OBJ meshes, and the glTF crate scene.
+            let aups = assets.poll()
+            for i in 0..aups.len() {
+                let up = aups[i]
+                if up.ok {
+                    match up.data {
+                        .Some(.Texture(img)) => {
+                            if up.slot >= 1u64 && up.slot <= 4u64 {
+                                let idx = up.slot - 1u64
+                                match r.create_texture(img.rgba.view_of(), img.width, img.height) {
+                                    .Some(t) => {
+                                        let old = preview_textures[idx]
+                                        preview_textures[idx] = t
+                                        old.close()
+                                        emit("editor: asset hot reload ${up.path} v${up.version}\n")?
+                                    },
+                                    .None => emit("editor: texture upload failed on hot reload\n")?,
+                                }
+                            }
+                        },
+                        .Some(.Mesh(m)) => {
+                            match r.create_mesh(m) {
+                                .Some(nm) => {
+                                    if up.slot == 5u64 {
+                                        let old = cube_mesh
+                                        cube_mesh = nm
+                                        old.close()
+                                    } else if up.slot == 6u64 {
+                                        let old = pyramid_mesh
+                                        pyramid_mesh = nm
+                                        old.close()
+                                    }
+                                    emit("editor: asset hot reload ${up.path} v${up.version}\n")?
+                                },
+                                .None => emit("editor: mesh upload failed on hot reload\n")?,
+                            }
+                        },
+                        .Some(.Gltf(asset)) => {
+                            match upload_scene(r.gpu(), asset)? {
+                                .Some(ns) => {
+                                    let hemora.editorapp.SceneGpu { mesh: new_mesh, base: new_base, normal: new_normal, textures: new_textures, objects: new_objects, material_name: new_mat, vertex_count: new_vc, triangle_count: new_tc } = ns
+                                    mesh.close()
+                                    for j in 0..scene_textures.len() { scene_textures[j].close() }
+                                    mesh = new_mesh
+                                    base = new_base
+                                    normal = new_normal
+                                    scene_textures = new_textures
+                                    objects = new_objects
+                                    material_name = new_mat
+                                    vertex_count = new_vc
+                                    triangle_count = new_tc
+                                    emit("editor: asset hot reload ${up.path} v${up.version}\n")?
+                                },
+                                .None => emit("editor: glTF hot reload upload failed\n")?,
+                            }
+                        },
+                        _ => {},
+                    }
+                } else {
+                    emit("editor: asset reload error ${up.path}: ${up.error}\n")?
+                }
+            }
+            // Shader hot reload: swap GPU pipelines in place.
+            let sups = shaders.poll()
+            for i in 0..sups.len() {
+                let up = sups[i]
+                if up.ok {
+                    if up.name == "sprite" {
+                        let _ = r.reload_sprite_shader(up.source)
+                    } else if up.name == "mesh" {
+                        let _ = r.reload_mesh_shader(up.source)
+                    }
+                    emit("editor: shader hot reload ${up.name} v${up.version}\n")?
+                } else {
+                    emit("editor: shader reload error ${up.name}: ${up.error}\n")?
+                }
+            }
+        }
         if e.save_requested {
             if !e.check_graph() {
                 e.mark_save_failed("graph validation failed")
@@ -1390,6 +1541,13 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         }
         frame += 1
     }
+    if live && (e.preview.tick > 0u64 || e.preview3d.tick > 0u64) {
+        let extra = std.json.encode(e.preview3d.export_state())
+        let saved = hemora.live.save_runtime_state(state_path, GRAPH_PATH, hemora.live.graph_hash(e.graph.graph), e.preview.world, e.preview.tick, e.preview.time, assets.stamps(), shaders.stamps(), extra)
+        if saved {
+            emit("editor: runtime state saved tick=${e.preview.tick}\n")?
+        }
+    }
     let elapsed = std.perf.now_ns() - t0
     let fps = if elapsed > 0u64 { frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64() } else { 0.0 }
     let nodes = e.graph.graph.nodes.len()
@@ -1401,7 +1559,6 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
     mesh.close()
     font_tex.close()
     white_tex.close()
-    r.close()
     hemora.sdl.destroy_window(win)
     hemora.sdl.quit()
     emit("editor: ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) nodes=${nodes} crate=${vertex_count}v/${triangle_count}t material=${material_name} dirty=${e.graph.dirty} preview_tick=${preview_tick}\n")?

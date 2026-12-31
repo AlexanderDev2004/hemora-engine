@@ -1,0 +1,544 @@
+namespace hemora.live
+
+/// One file tracked by `FileWatcher`: path, existence, and last observed content hash.
+pub struct WatchedFile {
+    pub path: str
+    pub exists: bool
+    pub hash: str
+}
+
+/// A change observed between two polls. `kind` is `created`, `modified`, or `removed`.
+pub struct FileChange {
+    pub path: str
+    pub kind: str
+    pub old_hash: str
+    pub new_hash: str
+}
+
+/// Content-hash polling file watcher. Polling hashes the file each pass so edits that keep
+/// the same size or timestamp are still detected; the engine's assets are small enough
+/// that a poll every few frames costs little, and it works without platform watcher APIs.
+pub struct FileWatcher {
+    pub files: Vec<WatchedFile>
+    pub polls: u64
+}
+
+pub fn FileWatcher.new() -> FileWatcher {
+    FileWatcher { files: [], polls: 0u64 }
+}
+
+pub fn FileWatcher.is_watched(w: FileWatcher, path: str) -> bool {
+    for i in 0..w.files.len() {
+        if w.files[i].path == path { return true }
+    }
+    false
+}
+
+/// Starts watching `path` from its current contents (missing files are tracked as absent
+/// so a later creation produces a `created` change).
+pub fn FileWatcher.watch(mut w: FileWatcher, path: str) needs { std.sys.Fs } {
+    if w.is_watched(path) { return }
+    match hash_file(path) {
+        .Some(h) => w.files.push(WatchedFile { path: path.clone(), exists: true, hash: h }),
+        .None => w.files.push(WatchedFile { path: path.clone(), exists: false, hash: "" }),
+    }
+}
+
+pub fn FileWatcher.unwatch(mut w: FileWatcher, path: str) {
+    for i in 0..w.files.len() {
+        if w.files[i].path == path {
+            let _ = w.files.try_remove(i)
+            return
+        }
+    }
+}
+
+/// Last observed hash for a watched path (empty when absent or unwatched).
+pub fn FileWatcher.hash_of(w: FileWatcher, path: str) -> str {
+    for i in 0..w.files.len() {
+        if w.files[i].path == path { return w.files[i].hash.clone() }
+    }
+    ""
+}
+
+/// Polls every watched file and returns the changes since the previous poll.
+pub fn FileWatcher.poll(mut w: FileWatcher) -> Vec<FileChange> needs { std.sys.Fs } {
+    let changes: Vec<FileChange> = []
+    w.polls += 1u64
+    for i in 0..w.files.len() {
+        let f = w.files[i]
+        match hash_file(f.path) {
+            .Some(h) => {
+                if !f.exists {
+                    changes.push(FileChange { path: f.path.clone(), kind: "created", old_hash: "", new_hash: h.clone() })
+                    w.files[i] = WatchedFile { path: f.path.clone(), exists: true, hash: h }
+                } else if h != f.hash {
+                    changes.push(FileChange { path: f.path.clone(), kind: "modified", old_hash: f.hash.clone(), new_hash: h.clone() })
+                    w.files[i] = WatchedFile { path: f.path.clone(), exists: true, hash: h }
+                }
+            },
+            .None => {
+                if f.exists {
+                    changes.push(FileChange { path: f.path.clone(), kind: "removed", old_hash: f.hash.clone(), new_hash: "" })
+                    w.files[i] = WatchedFile { path: f.path.clone(), exists: false, hash: "" }
+                }
+            },
+        }
+    }
+    changes
+}
+
+// ---- Asset hot reload (textures, meshes, glTF, graph JSON) ----
+
+/// Decoded asset data delivered by an `AssetUpdate`. The app uploads it to the GPU or
+/// swaps it into the runtime; on failure the previous version stays active.
+pub enum AssetData {
+    Texture(hemora.core.Image)
+    Mesh(hemora.core.Mesh)
+    Gltf(hemora.core.GltfAsset)
+    Graph(hemora.script.Graph)
+}
+
+pub struct AssetSlot {
+    pub path: str
+    pub kind: str
+    pub version: u64
+    pub hash: str
+    pub ok: bool
+    pub error: str
+}
+
+pub struct AssetUpdate {
+    pub slot: u64
+    pub path: str
+    pub kind: str
+    pub version: u64
+    pub hash: str
+    pub ok: bool
+    pub error: str
+    pub data: Option<AssetData>
+}
+
+/// Watches asset files and decodes changed ones into versioned `AssetUpdate`s. A bad edit
+/// leaves the slot on its previous version and reports the error instead of crashing.
+pub struct AssetReloader {
+    pub watcher: FileWatcher
+    pub slots: Vec<AssetSlot>
+    pub updates: u64
+    pub failures: u64
+    pub last_error: str
+}
+
+pub fn AssetReloader.new() -> AssetReloader {
+    AssetReloader { watcher: FileWatcher.new(), slots: [], updates: 0u64, failures: 0u64, last_error: "" }
+}
+
+pub fn AssetReloader.watch(mut r: AssetReloader, path: str, kind: str) -> u64 needs { std.sys.Fs } {
+    let h = match hash_file(path) {
+        .Some(v) => v,
+        .None => "",
+    }
+    r.watcher.watch(path)
+    let idx = r.slots.len()
+    r.slots.push(AssetSlot { path: path.clone(), kind: kind.clone(), version: 1u64, hash: h, ok: true, error: "" })
+    idx
+}
+
+pub fn AssetReloader.find(r: AssetReloader, path: str) -> i64 {
+    for i in 0..r.slots.len() {
+        if r.slots[i].path == path { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn decode_asset(path: str, kind: str) -> AssetUpdate needs { std.sys.Fs } {
+    let src_hash = match hash_file(path) {
+        .Some(h) => h,
+        .None => return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: "", ok: false, error: "cannot read ${path}", data: .None },
+    }
+    if kind == "texture" {
+        let r = compile_texture_file(path)
+        if !r.ok {
+            return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: false, error: r.error, data: .None }
+        }
+        return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: true, error: "", data: .Some(.Texture(r.image ?? hemora.core.Image { width: 0u32, height: 0u32, rgba: [] })) }
+    }
+    if kind == "mesh" {
+        let r = compile_mesh_file(path)
+        if !r.ok {
+            return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: false, error: r.error, data: .None }
+        }
+        return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: true, error: "", data: .Some(.Mesh(r.mesh ?? hemora.core.Mesh { vertices: [], indices: [] })) }
+    }
+    if kind == "gltf" {
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: false, error: "cannot read ${path}", data: .None },
+        }
+        let asset: hemora.core.GltfAsset = if ends_with_str(path, ".glb") {
+            hemora.core.parse_glb(bytes.view_of()) catch {
+                hemora.core.GltfError { message } => return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: false, error: message, data: .None },
+            }
+        } else {
+            hemora.core.parse_gltf_json(bytes.view_of(), []) catch {
+                hemora.core.GltfError { message } => return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: false, error: message, data: .None },
+            }
+        }
+        return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: true, error: "", data: .Some(.Gltf(asset)) }
+    }
+    if kind == "graph" {
+        let r = compile_graph_file(path)
+        if !r.ok {
+            return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: false, error: r.error, data: .None }
+        }
+        return AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: true, error: "", data: .Some(.Graph(r.graph)) }
+    }
+    AssetUpdate { slot: 0u64, path: path.clone(), kind: kind.clone(), version: 0u64, hash: src_hash, ok: false, error: "unknown asset kind: ${kind}", data: .None }
+}
+
+priv fn clone_asset_slot(s: AssetSlot) -> AssetSlot {
+    AssetSlot { path: s.path.clone(), kind: s.kind.clone(), version: s.version, hash: s.hash.clone(), ok: s.ok, error: s.error.clone() }
+}
+
+priv fn clone_shader_slot(s: ShaderSlot) -> ShaderSlot {
+    let deps: Vec<str> = []
+    for i in 0..s.deps.len() { deps.push(s.deps[i].clone()) }
+    ShaderSlot {
+        name: s.name.clone(), path: s.path.clone(), version: s.version, hash: s.hash.clone(),
+        source: s.source.clone(), deps, ok: s.ok, error: s.error.clone(),
+    }
+}
+
+/// Reloads one slot from disk, bumping its version on success.
+pub fn AssetReloader.reload_slot(mut r: AssetReloader, idx: u64) -> AssetUpdate needs { std.sys.Fs } {
+    if idx >= r.slots.len() {
+        return AssetUpdate { slot: idx, path: "", kind: "", version: 0u64, hash: "", ok: false, error: "slot out of range", data: .None }
+    }
+    let slot = clone_asset_slot(r.slots[idx])
+    let update = decode_asset(slot.path, slot.kind)
+    update.slot = idx
+    update.path = slot.path.clone()
+    update.kind = slot.kind.clone()
+    if update.ok {
+        r.slots[idx] = AssetSlot { path: slot.path, kind: slot.kind, version: slot.version + 1u64, hash: update.hash.clone(), ok: true, error: "" }
+        update.version = r.slots[idx].version
+        r.updates += 1u64
+    } else {
+        update.version = slot.version
+        update.hash = slot.hash.clone()
+        r.slots[idx] = AssetSlot { path: slot.path, kind: slot.kind, version: slot.version, hash: slot.hash, ok: false, error: update.error.clone() }
+        r.failures += 1u64
+        r.last_error = update.error.clone()
+    }
+    update
+}
+
+/// Polls watched assets and returns one update per changed slot. Removed or invalid files
+/// produce `ok: false` updates and keep the last good version.
+pub fn AssetReloader.poll(mut r: AssetReloader) -> Vec<AssetUpdate> needs { std.sys.Fs } {
+    let changes = r.watcher.poll()
+    let out: Vec<AssetUpdate> = []
+    if changes.len() == 0u64 { return out }
+    for i in 0..r.slots.len() {
+        let slot = clone_asset_slot(r.slots[i])
+        let hit = for k in 0..changes.len() {
+            if changes[k].path == slot.path { break true }
+        } else {
+            false
+        }
+        if !hit { continue }
+        let removed = for k in 0..changes.len() {
+            if changes[k].path == slot.path && changes[k].kind == "removed" { break true }
+        } else {
+            false
+        }
+        if removed {
+            r.slots[i] = AssetSlot { path: slot.path.clone(), kind: slot.kind.clone(), version: slot.version, hash: "", ok: false, error: "file removed" }
+            r.failures += 1u64
+            r.last_error = "file removed: ${slot.path}"
+            out.push(AssetUpdate { slot: i, path: slot.path.clone(), kind: slot.kind.clone(), version: slot.version, hash: "", ok: false, error: "file removed", data: .None })
+        } else {
+            out.push(r.reload_slot(i))
+        }
+    }
+    out
+}
+
+/// Dependency stamps for persistent runtime state compatibility.
+pub fn AssetReloader.stamps(r: AssetReloader) -> Vec<DepStamp> {
+    let out: Vec<DepStamp> = []
+    for i in 0..r.slots.len() {
+        out.push(DepStamp { path: r.slots[i].path.clone(), hash: r.slots[i].hash.clone() })
+    }
+    out
+}
+
+// ---- Shader hot reload (WGSL with include dependency tracking) ----
+
+pub struct ShaderSlot {
+    pub name: str
+    pub path: str
+    pub version: u64
+    pub hash: str
+    pub source: str
+    pub deps: Vec<str>
+    pub ok: bool
+    pub error: str
+}
+
+pub struct ShaderUpdate {
+    pub slot: u64
+    pub name: str
+    pub ok: bool
+    pub error: str
+    pub version: u64
+    pub hash: str
+    pub source: str
+    pub deps: Vec<str>
+}
+
+/// Watches WGSL shader files and their includes. On a valid change it bumps the version
+/// and returns the preprocessed source; on an invalid edit it keeps the last good source
+/// and reports the error so the app can keep rendering with the old pipeline.
+pub struct ShaderReloader {
+    pub watcher: FileWatcher
+    pub slots: Vec<ShaderSlot>
+    pub updates: u64
+    pub failures: u64
+    pub last_error: str
+}
+
+pub fn ShaderReloader.new() -> ShaderReloader {
+    ShaderReloader { watcher: FileWatcher.new(), slots: [], updates: 0u64, failures: 0u64, last_error: "" }
+}
+
+pub fn ShaderReloader.find(s: ShaderReloader, name: str) -> i64 {
+    for i in 0..s.slots.len() {
+        if s.slots[i].name == name { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Registers a shader slot. If the file is present and valid it becomes the initial source;
+/// otherwise `fallback_source` is used so the engine can run without external shader files.
+pub fn ShaderReloader.add(mut s: ShaderReloader, name: str, path: str, fallback_source: str) -> u64 needs { std.sys.Fs } {
+    let src = fallback_source.clone()
+    let deps: Vec<str> = []
+    let h = hash_text(fallback_source)
+    let ok = true
+    let error: str = ""
+    s.watcher.watch(path)
+    if hash_file(path) is .Some(_) {
+        let loaded = compile_shader_file(path)
+        if loaded.ok {
+            src = loaded.source
+            h = loaded.hash
+            for i in 0..loaded.deps.len() { deps.push(loaded.deps[i].clone()) }
+        } else {
+            ok = false
+            error = loaded.error
+        }
+    }
+    for i in 0..deps.len() {
+        s.watcher.watch(deps[i])
+    }
+    let idx = s.slots.len()
+    s.slots.push(ShaderSlot { name: name.clone(), path: path.clone(), version: 1u64, hash: h, source: src, deps, ok, error })
+    idx
+}
+
+pub fn ShaderReloader.source(s: ShaderReloader, name: str) -> str {
+    let idx = s.find(name)
+    if idx >= 0i64 { return s.slots[idx.to_u64()].source.clone() }
+    ""
+}
+
+pub fn ShaderReloader.stamps(s: ShaderReloader) -> Vec<DepStamp> {
+    let out: Vec<DepStamp> = []
+    for i in 0..s.slots.len() {
+        out.push(DepStamp { path: s.slots[i].path.clone(), hash: s.slots[i].hash.clone() })
+    }
+    out
+}
+
+/// Polls shader files and includes; returns updates for every affected slot.
+pub fn ShaderReloader.poll(mut s: ShaderReloader) -> Vec<ShaderUpdate> needs { std.sys.Fs } {
+    let changes = s.watcher.poll()
+    let out: Vec<ShaderUpdate> = []
+    if changes.len() == 0u64 { return out }
+    let done: Vec<u64> = []
+    for i in 0..s.slots.len() {
+        let slot = clone_shader_slot(s.slots[i])
+        let hit = false
+        for k in 0..changes.len() {
+            let cp = changes[k].path
+            if cp == slot.path {
+                hit = true
+                break
+            }
+            for d in 0..slot.deps.len() {
+                if slot.deps[d] == cp {
+                    hit = true
+                    break
+                }
+            }
+            if hit { break }
+        }
+        if !hit { continue }
+        // one update per slot even when both the file and an include changed together
+        let already = false
+        for d in 0..done.len() {
+            if done[d] == i { already = true }
+        }
+        if already { continue }
+        done.push(i)
+        let exists = hash_file(slot.path) is .Some(_)
+        if !exists {
+            s.slots[i] = ShaderSlot {
+                name: slot.name.clone(), path: slot.path.clone(), version: slot.version,
+                hash: slot.hash.clone(), source: slot.source.clone(), deps: clone_strings(slot.deps),
+                ok: false, error: "file removed",
+            }
+            s.failures += 1u64
+            s.last_error = "shader removed: ${slot.path}"
+            out.push(ShaderUpdate { slot: i, name: slot.name.clone(), ok: false, error: "file removed", version: slot.version, hash: slot.hash.clone(), source: slot.source.clone(), deps: [] })
+            continue
+        }
+        let loaded = compile_shader_file(slot.path)
+        if !loaded.ok {
+            s.slots[i] = ShaderSlot {
+                name: slot.name.clone(), path: slot.path.clone(), version: slot.version,
+                hash: slot.hash.clone(), source: slot.source.clone(), deps: clone_strings(slot.deps),
+                ok: false, error: loaded.error.clone(),
+            }
+            s.failures += 1u64
+            s.last_error = loaded.error.clone()
+            out.push(ShaderUpdate { slot: i, name: slot.name.clone(), ok: false, error: loaded.error.clone(), version: slot.version, hash: slot.hash.clone(), source: slot.source.clone(), deps: [] })
+            continue
+        }
+        let version = slot.version + 1u64
+        let deps_copy: Vec<str> = []
+        for d in 0..loaded.deps.len() {
+            deps_copy.push(loaded.deps[d].clone())
+            s.watcher.watch(loaded.deps[d])
+        }
+        s.slots[i] = ShaderSlot {
+            name: slot.name.clone(), path: slot.path.clone(), version,
+            hash: loaded.hash.clone(), source: loaded.source.clone(), deps: clone_strings(deps_copy),
+            ok: true, error: "",
+        }
+        s.updates += 1u64
+        out.push(ShaderUpdate { slot: i, name: slot.name.clone(), ok: true, error: "", version, hash: loaded.hash.clone(), source: loaded.source.clone(), deps: deps_copy })
+    }
+    out
+}
+
+test "file watcher detects created, modified, and removed files by content hash" {
+    provide { std.sys.Host } {
+        remove_tree_if_exists("out/live_watch_test")?
+        std.sys.Fs.make_dir_all("out/live_watch_test")?
+        let path = "out/live_watch_test/a.txt"
+        let w = FileWatcher.new()
+        w.watch(path)
+        assert w.poll().len() == 0u64
+        let b1 = std.bytes.Bytes.new(); b1.push_str("one")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b1))?
+        let c1 = w.poll()
+        assert c1.len() == 1u64 && c1[0].kind == "created" && c1[0].new_hash.len() == 64u64
+        let b2 = std.bytes.Bytes.new(); b2.push_str("two")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b2))?
+        let c2 = w.poll()
+        assert c2.len() == 1u64 && c2[0].kind == "modified" && c2[0].old_hash != c2[0].new_hash
+        // writing identical bytes is not a change
+        let b3 = std.bytes.Bytes.new(); b3.push_str("two")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b3))?
+        assert w.poll().len() == 0u64
+        std.sys.Fs.remove(path)?
+        let c3 = w.poll()
+        assert c3.len() == 1u64 && c3[0].kind == "removed"
+        remove_tree_if_exists("out/live_watch_test")?
+    }
+}
+
+test "asset reloader decodes changed textures and meshes and keeps versions on bad edits" {
+    provide { std.sys.Host } {
+        remove_tree_if_exists("out/live_asset_test")?
+        std.sys.Fs.make_dir_all("out/live_asset_test")?
+        let png1 = std.sys.Fs.read("examples/demo/assets/circle.png")?
+        let png2 = std.sys.Fs.read("examples/demo/assets/star.png")?
+        std.sys.Fs.write("out/live_asset_test/tex.png", png1)?
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+        let ob = std.bytes.Bytes.new(); ob.push_str(obj)
+        std.sys.Fs.write("out/live_asset_test/tri.obj", std.bytes.Bytes.into_vec(ob))?
+        let r = AssetReloader.new()
+        let tex_slot = r.watch("out/live_asset_test/tex.png", "texture")
+        let mesh_slot = r.watch("out/live_asset_test/tri.obj", "mesh")
+        assert r.slots.len() == 2u64 && r.poll().len() == 0u64
+        // change texture -> new version with decoded image
+        std.sys.Fs.write("out/live_asset_test/tex.png", png2)?
+        let up = r.poll()
+        assert up.len() == 1u64 && up[0].slot == tex_slot && up[0].ok && up[0].version == 2u64
+        match up[0].data {
+            .Some(.Texture(img)) => assert img.width > 0u32 && img.height > 0u32 && img.rgba.len() > 0u64,
+            _ => assert false,
+        }
+        // invalid texture edit reports an error, keeps version 2, and does not crash
+        let bad = std.bytes.Bytes.new(); bad.push_str("not a png")
+        std.sys.Fs.write("out/live_asset_test/tex.png", std.bytes.Bytes.into_vec(bad))?
+        let up2 = r.poll()
+        assert up2.len() == 1u64 && !up2[0].ok && up2[0].version == 2u64 && r.slots[tex_slot].version == 2u64
+        // mesh edit decodes the new mesh
+        let obj2 = "v 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\n"
+        let ob2 = std.bytes.Bytes.new(); ob2.push_str(obj2)
+        std.sys.Fs.write("out/live_asset_test/tri.obj", std.bytes.Bytes.into_vec(ob2))?
+        let up3 = r.poll()
+        assert up3.len() == 1u64 && up3[0].slot == mesh_slot && up3[0].ok && up3[0].version == 2u64
+        match up3[0].data {
+            .Some(.Mesh(m)) => assert m.vertices.len() == 3u64 && m.vertices[1].x == 2.0,
+            _ => assert false,
+        }
+        assert r.stamps().len() == 2u64
+        remove_tree_if_exists("out/live_asset_test")?
+    }
+}
+
+test "shader reloader tracks include changes and keeps the last good source" {
+    provide { std.sys.Host } {
+        remove_tree_if_exists("out/live_shader_reload")?
+        std.sys.Fs.make_dir_all("out/live_shader_reload/shaders")?
+        let common1 = "fn tint(x: vec4f) -> vec4f { return x; }\n"
+        let cb = std.bytes.Bytes.new(); cb.push_str(common1)
+        std.sys.Fs.write("out/live_shader_reload/shaders/common.wgsl", std.bytes.Bytes.into_vec(cb))?
+        let main1 = "#include \"common.wgsl\"\n@fragment\nfn fs_main() -> @location(0) vec4f { return tint(vec4f(1.0)); }\n"
+        let mb = std.bytes.Bytes.new(); mb.push_str(main1)
+        std.sys.Fs.write("out/live_shader_reload/shaders/main.wgsl", std.bytes.Bytes.into_vec(mb))?
+        let sr = ShaderReloader.new()
+        let slot = sr.add("main", "out/live_shader_reload/shaders/main.wgsl", "@fragment\nfn fallback() -> @location(0) vec4f { return vec4f(0.0); }\n")
+        assert slot == 0u64 && sr.slots[0].ok && sr.slots[0].deps.len() == 1u64
+        assert sr.source("main").contains("fn tint")
+        // editing the included file reloads the shader
+        let common2 = "fn tint(x: vec4f) -> vec4f { return x * 0.25; }\n"
+        let cb2 = std.bytes.Bytes.new(); cb2.push_str(common2)
+        std.sys.Fs.write("out/live_shader_reload/shaders/common.wgsl", std.bytes.Bytes.into_vec(cb2))?
+        let ups = sr.poll()
+        assert ups.len() == 1u64 && ups[0].ok && ups[0].version == 2u64 && ups[0].source.contains("0.25")
+        // an invalid WGSL edit keeps the previous good source and version
+        let bad = "@fragment\nfn fs_main() -> @location(0) vec4f { return vec4f(1.0); \n"
+        let bb = std.bytes.Bytes.new(); bb.push_str(bad)
+        std.sys.Fs.write("out/live_shader_reload/shaders/main.wgsl", std.bytes.Bytes.into_vec(bb))?
+        let ups2 = sr.poll()
+        assert ups2.len() == 1u64 && !ups2[0].ok && ups2[0].version == 2u64
+        assert sr.source("main").contains("0.25") && sr.slots[0].ok == false
+        // fixing it bumps the version and restores ok
+        let fixed = "@fragment\nfn fs_main() -> @location(0) vec4f { return vec4f(0.5); }\n"
+        let fb = std.bytes.Bytes.new(); fb.push_str(fixed)
+        std.sys.Fs.write("out/live_shader_reload/shaders/main.wgsl", std.bytes.Bytes.into_vec(fb))?
+        let ups3 = sr.poll()
+        assert ups3.len() == 1u64 && ups3[0].ok && ups3[0].version == 3u64 && ups3[0].source.contains("0.5")
+        assert sr.stamps().len() == 1u64
+        // missing shader files fall back to the built-in source
+        let sr2 = ShaderReloader.new()
+        let _ = sr2.add("missing", "out/live_shader_reload/nope.wgsl", "@fragment\nfn f() -> @location(0) vec4f { return vec4f(0.0); }\n")
+        assert sr2.slots[0].ok && sr2.source("missing").contains("fn f")
+        remove_tree_if_exists("out/live_shader_reload")?
+    }
+}

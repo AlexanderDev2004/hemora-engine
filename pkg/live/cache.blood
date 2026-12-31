@@ -1,0 +1,394 @@
+namespace hemora.live
+
+/// A file path paired with the content hash observed at compile/snapshot time.
+@derive(std.Json)
+pub struct DepStamp {
+    pub path: str
+    pub hash: str
+}
+
+/// One persisted incremental-compile result. `key` is the target id (`kind:source`),
+/// `artifact_path` points at the cached output (HGR1 graph, expanded WGSL, or binary
+/// texture/mesh), and `deps` records the exact input hashes the output was built from.
+@derive(std.Json)
+pub struct CacheEntry {
+    pub key: str
+    pub kind: str
+    pub source: str
+    pub source_hash: str
+    pub deps: Vec<DepStamp>
+    pub compiler_version: str
+    pub output_hash: str
+    pub artifact_path: str
+    pub artifact_len: u64
+    pub meta: str
+}
+
+/// Persistent build cache: compiled artifacts plus the recorded dependency graph. Stored
+/// as JSON beside the artifact directory; reloaded on the next run so unchanged targets
+/// are skipped and dependency changes invalidate only affected targets.
+@derive(std.Json)
+pub struct BuildCache {
+    pub schema: u32
+    pub compiler_version: str
+    pub entries: Vec<CacheEntry>
+    pub deps: DepGraph
+}
+
+pub fn BuildCache.new() -> BuildCache {
+    BuildCache {
+        schema: CACHE_SCHEMA,
+        compiler_version: COMPILER_VERSION.clone(),
+        entries: [],
+        deps: DepGraph.new(),
+    }
+}
+
+priv fn clone_stamps(stamps: Vec<DepStamp>) -> Vec<DepStamp> {
+    let out: Vec<DepStamp> = []
+    for i in 0..stamps.len() {
+        out.push(DepStamp { path: stamps[i].path.clone(), hash: stamps[i].hash.clone() })
+    }
+    out
+}
+
+priv fn clone_entry(e: CacheEntry) -> CacheEntry {
+    CacheEntry {
+        key: e.key.clone(),
+        kind: e.kind.clone(),
+        source: e.source.clone(),
+        source_hash: e.source_hash.clone(),
+        deps: clone_stamps(e.deps),
+        compiler_version: e.compiler_version.clone(),
+        output_hash: e.output_hash.clone(),
+        artifact_path: e.artifact_path.clone(),
+        artifact_len: e.artifact_len,
+        meta: e.meta.clone(),
+    }
+}
+
+/// Reads a cache file; missing, malformed, or version-mismatched caches start empty.
+pub fn BuildCache.load(path: str) -> BuildCache needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return BuildCache.new(),
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return BuildCache.new(),
+    }
+    let cache = std.json.decode<BuildCache>(text) catch {
+        std.json.Bad { .. } => return BuildCache.new(),
+    }
+    if cache.schema != CACHE_SCHEMA || cache.compiler_version != COMPILER_VERSION {
+        return BuildCache.new()
+    }
+    cache
+}
+
+/// Ensures the parent directory of a cache file exists.
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let dir = dir_name(path)
+    if dir.len() > 0u64 && dir != "." && dir != "/" {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => return,
+        }
+    }
+}
+
+/// Atomically writes the build cache. Returns false on any I/O failure.
+pub fn BuildCache.save(c: BuildCache, path: str) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(path)
+    let text = std.json.encode(c)
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let bytes = std.bytes.Bytes.into_vec(b)
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn BuildCache.lookup(c: BuildCache, key: str) -> Option<CacheEntry> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key {
+            return .Some(clone_entry(c.entries[i]))
+        }
+    }
+    .None
+}
+
+pub fn BuildCache.put(mut c: BuildCache, entry: CacheEntry) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == entry.key {
+            c.entries[i] = clone_entry(entry)
+            return
+        }
+    }
+    c.entries.push(clone_entry(entry))
+}
+
+pub fn BuildCache.remove(mut c: BuildCache, key: str) -> bool {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key {
+            let _ = c.entries.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Order-independent comparison of dependency stamp lists.
+pub fn same_stamps(a: Vec<DepStamp>, b: Vec<DepStamp>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let found = for k in 0..b.len() {
+            if a[i].path == b[k].path && a[i].hash == b[k].hash { break true }
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// True when a cached entry matches the current source hash, dependency hashes, and
+/// compiler version. The caller must also verify that the artifact still exists.
+pub fn entry_fresh(entry: CacheEntry, source_hash: str, deps: Vec<DepStamp>) -> bool {
+    entry.compiler_version == COMPILER_VERSION
+        && entry.source_hash == source_hash
+        && same_stamps(entry.deps, deps)
+}
+
+/// Content hash of a file, or None when it cannot be read.
+pub fn hash_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(content_hash(bytes.view_of()))
+}
+
+/// Dependency stamp for a file, or None when it cannot be read.
+pub fn stamp_file(path: str) -> Option<DepStamp> needs { std.sys.Fs } {
+    match hash_file(path) {
+        .Some(h) => .Some(DepStamp { path: path.clone(), hash: h }),
+        .None => .None,
+    }
+}
+
+/// Stamps a list of paths, skipping unreadable files.
+pub fn stamp_files(paths: Vec<str>) -> Vec<DepStamp> needs { std.sys.Fs } {
+    let out: Vec<DepStamp> = []
+    for i in 0..paths.len() {
+        if stamp_file(paths[i]) is .Some(st) {
+            out.push(st)
+        }
+    }
+    out
+}
+
+/// Combined fingerprint of the graph, assets, and shaders that produced a runtime state.
+pub fn build_fingerprint(graph_hash: str, assets: Vec<DepStamp>, shaders: Vec<DepStamp>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("graph:${graph_hash}\n")
+    for i in 0..assets.len() {
+        b.push_str("asset:${assets[i].path}:${assets[i].hash}\n")
+    }
+    for i in 0..shaders.len() {
+        b.push_str("shader:${shaders[i].path}:${shaders[i].hash}\n")
+    }
+    content_hash(b.view_of())
+}
+
+/// Persistent runtime snapshot: world/preview state tied to the build fingerprint of the
+/// graph, assets, and shaders it was captured against. `extra` carries app-specific state
+/// (for example the editor's 3D preview actors) as JSON text.
+@derive(std.Json)
+pub struct RuntimeSnapshot {
+    pub schema: u32
+    pub fingerprint: str
+    pub graph_path: str
+    pub graph_hash: str
+    pub tick: u64,
+    pub time: f32,
+    pub world: hemora.core.WorldState,
+    pub assets: Vec<DepStamp>,
+    pub shaders: Vec<DepStamp>,
+    pub extra: str,
+}
+
+pub fn RuntimeSnapshot.capture(
+    graph_path: str,
+    graph_hash: str,
+    world: hemora.core.World,
+    tick: u64,
+    time: f32,
+    assets: Vec<DepStamp>,
+    shaders: Vec<DepStamp>,
+    extra: str,
+) -> RuntimeSnapshot {
+    let a = clone_stamps(assets)
+    let s = clone_stamps(shaders)
+    RuntimeSnapshot {
+        schema: CACHE_SCHEMA,
+        fingerprint: build_fingerprint(graph_hash, a, s),
+        graph_path: graph_path.clone(),
+        graph_hash: graph_hash.clone(),
+        tick,
+        time,
+        world: world.export_state(),
+        assets: a,
+        shaders: s,
+        extra: extra.clone(),
+    }
+}
+
+/// True when the snapshot was captured from the same graph, asset, and shader hashes.
+pub fn RuntimeSnapshot.compatible(s: RuntimeSnapshot, graph_hash: str, assets: Vec<DepStamp>, shaders: Vec<DepStamp>) -> bool {
+    if s.schema != CACHE_SCHEMA { return false }
+    if s.graph_hash != graph_hash { return false }
+    if !same_stamps(s.assets, assets) { return false }
+    if !same_stamps(s.shaders, shaders) { return false }
+    s.fingerprint == build_fingerprint(graph_hash, s.assets, s.shaders)
+}
+
+/// Explains why a snapshot cannot be resumed against the current build (empty when it
+/// matches). Useful for status lines and debugging stale persistent caches.
+pub fn snapshot_mismatch(s: RuntimeSnapshot, graph_hash: str, assets: Vec<DepStamp>, shaders: Vec<DepStamp>) -> str {
+    if s.schema != CACHE_SCHEMA { return "cache schema changed" }
+    if s.graph_hash != graph_hash { return "graph changed" }
+    if !same_stamps(s.assets, assets) { return "assets changed" }
+    if !same_stamps(s.shaders, shaders) { return "shaders changed" }
+    if s.fingerprint != build_fingerprint(graph_hash, s.assets, s.shaders) { return "fingerprint mismatch" }
+    ""
+}
+
+/// Saves the runtime snapshot atomically. Returns false on I/O failure.
+pub fn RuntimeSnapshot.save(s: RuntimeSnapshot, path: str) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(path)
+    let text = std.json.encode(s)
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let bytes = std.bytes.Bytes.into_vec(b)
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Loads a runtime snapshot, returning None when the file is missing or malformed.
+pub fn RuntimeSnapshot.load(path: str) -> Option<RuntimeSnapshot> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let s = std.json.decode<RuntimeSnapshot>(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if s.schema != CACHE_SCHEMA { return .None }
+    .Some(s)
+}
+
+/// Removes a persisted snapshot file (a missing file counts as cleared). Returns false
+/// only when an existing file could not be removed.
+pub fn clear_snapshot(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return true }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "build cache persists entries, dependency stamps, and freshness" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("out/live_cache_test")?
+        let path = "out/live_cache_test/build-cache.json"
+        let cache = BuildCache.new()
+        let deps: Vec<DepStamp> = []
+        deps.push(DepStamp { path: "shaders/common.wgsl", hash: "aaa" })
+        let entry = CacheEntry {
+            key: "shader:shaders/sprite.wgsl",
+            kind: "shader",
+            source: "shaders/sprite.wgsl",
+            source_hash: "src1",
+            deps,
+            compiler_version: COMPILER_VERSION.clone(),
+            output_hash: "out1",
+            artifact_path: "out/live_cache_test/art.wgsl",
+            artifact_len: 12u64,
+            meta: "sprite",
+        }
+        cache.put(entry)
+        let dd: Vec<str> = []
+        dd.push("shaders/common.wgsl")
+        cache.deps.record("shaders/sprite.wgsl", dd)
+        assert cache.save(path)
+        let loaded = BuildCache.load(path)
+        assert loaded.entries.len() == 1u64
+        let e = loaded.lookup("shader:shaders/sprite.wgsl") ?? entry
+        assert e.source_hash == "src1" && e.deps.len() == 1u64
+        assert loaded.deps.dependencies("shaders/sprite.wgsl").len() == 1u64
+        let same: Vec<DepStamp> = []
+        same.push(DepStamp { path: "shaders/common.wgsl", hash: "aaa" })
+        assert entry_fresh(e, "src1", same)
+        let changed: Vec<DepStamp> = []
+        changed.push(DepStamp { path: "shaders/common.wgsl", hash: "bbb" })
+        assert !entry_fresh(e, "src1", changed)
+        assert !entry_fresh(e, "src2", same)
+        // replacing a key does not duplicate it; remove works
+        let e2 = e
+        e2.output_hash = "out2"
+        loaded.put(e2)
+        assert loaded.entries.len() == 1u64
+        assert loaded.lookup("shader:shaders/sprite.wgsl") is .Some(x) && x.output_hash == "out2"
+        assert loaded.remove("shader:shaders/sprite.wgsl") && loaded.entries.len() == 0u64
+        // a malformed cache file resets to empty instead of failing
+        let bad = std.bytes.Bytes.new()
+        bad.push_str("{not json")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(bad))?
+        assert BuildCache.load(path).entries.len() == 0u64
+        remove_tree_if_exists("out/live_cache_test")?
+    }
+}
+
+test "runtime snapshot persists world state and validates build fingerprint" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("out/live_state_test")?
+        let path = "out/live_state_test/state.json"
+        let w = hemora.core.World.new()
+        let e = w.spawn_sprite(4.0, -2.0, 1.0, 0.5, 16.0, 2u32, 0xff00ffffu32)
+        let _ = w.set_angular_velocity(hemora.core.Entity.index(e), 0.75)
+        w.step(0.5)
+        let assets: Vec<DepStamp> = []
+        assets.push(DepStamp { path: "circle.png", hash: "h1" })
+        let shaders: Vec<DepStamp> = []
+        shaders.push(DepStamp { path: "shaders/sprite.wgsl", hash: "s1" })
+        let snap = RuntimeSnapshot.capture("patrol.json", "g1", w, 12u64, 0.2, assets, shaders, "{\"extra\":1}")
+        assert snap.compatible("g1", snap.assets, snap.shaders)
+        assert !snap.compatible("g2", snap.assets, snap.shaders)
+        assert snap.save(path)
+        let back = RuntimeSnapshot.load(path) ?? snap
+        assert back.tick == 12u64 && back.graph_hash == "g1" && back.extra == "{\"extra\":1}"
+        assert back.world.entities.len() == 1u64
+        let w2 = hemora.core.World.from_state(back.world)
+        let p = w2.position(0u32) ?? math.Vec2.ZERO
+        assert p.x == 4.5 && p.y == -1.75
+        assert (w2.angular_velocity(0u32) ?? 0.0) == 0.75
+        // asset hash changes invalidate compatibility
+        let changed: Vec<DepStamp> = []
+        changed.push(DepStamp { path: "circle.png", hash: "h2" })
+        assert !back.compatible("g1", changed, back.shaders)
+        assert clear_snapshot(path)
+        assert RuntimeSnapshot.load(path) is .None
+        remove_tree_if_exists("out/live_state_test")?
+    }
+}

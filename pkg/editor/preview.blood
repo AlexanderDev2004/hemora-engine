@@ -100,6 +100,31 @@ pub fn Preview.items(p: Preview) -> Vec<hemora.core.Item> {
     items
 }
 
+/// Serializable 2D preview state for the persistent runtime state cache.
+@derive(std.Json)
+pub struct PreviewState {
+    pub tick: u64
+    pub time: f32
+    pub world: hemora.core.WorldState
+}
+
+pub fn Preview.export_state(p: Preview) -> PreviewState {
+    PreviewState { tick: p.tick, time: p.time, world: p.world.export_state() }
+}
+
+pub fn Preview.restore_state(mut p: Preview, state: PreviewState) {
+    p.world = hemora.core.World.from_state(state.world)
+    p.tick = state.tick
+    p.time = state.time
+    let focus = match hemora.core.World.position(p.world, PREVIEW_ENTITY.to_u32()) {
+        .Some(v) => v,
+        .None => math.Vec2.ZERO,
+    }
+    let cx = std.f32.clamp(focus.x, -PREVIEW_WORLD_W * 0.2, PREVIEW_WORLD_W * 0.2)
+    let cy = std.f32.clamp(focus.y, -PREVIEW_WORLD_H * 0.2, PREVIEW_WORLD_H * 0.2)
+    p.rig.snap(math.Vec2.new(cx, cy))
+}
+
 /// Camera for the viewport with the given aspect (w / h): uses the `CameraRig` center and
 /// zoom (damped follow of entity 97) and expands `view_h` so the 320-wide world still fits.
 pub fn Preview.camera(p: Preview, aspect: f32) -> hemora.core.Camera {
@@ -501,6 +526,84 @@ priv fn Preview3D.constrain_actors(mut p: Preview3D, h: f32) {
     }
 }
 
+/// Serializable state of one 3D preview actor (flat scalars so std.Json needs no math impls).
+@derive(std.Json, Copy)
+pub struct Actor3DState {
+    pub hero: bool
+    pub kind: u32
+    pub scale: f32
+    pub radius: f32
+    pub tint_x: f32
+    pub tint_y: f32
+    pub tint_z: f32
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub vel_x: f32
+    pub vel_y: f32
+    pub vel_z: f32
+    pub rot_x: f32
+    pub rot_y: f32
+    pub rot_z: f32
+    pub rot_w: f32
+    pub av_x: f32
+    pub av_y: f32
+    pub av_z: f32
+    pub inv_mass: f32
+    pub inv_inertia: f32
+}
+
+/// Serializable 3D preview state (actors, tick, time) for the persistent runtime cache.
+@derive(std.Json)
+pub struct Preview3DState {
+    pub actors: Vec<Actor3DState>
+    pub tick: u64
+    pub time: f32
+}
+
+pub fn Preview3D.export_state(p: Preview3D) -> Preview3DState {
+    let actors: Vec<Actor3DState> = []
+    for i in 0..p.actors.len() {
+        let a = p.actors[i]
+        actors.push(Actor3DState {
+            hero: a.hero,
+            kind: a.kind,
+            scale: a.scale,
+            radius: a.radius,
+            tint_x: a.tint.x, tint_y: a.tint.y, tint_z: a.tint.z,
+            pos_x: a.pos.x, pos_y: a.pos.y, pos_z: a.pos.z,
+            vel_x: a.vel.x, vel_y: a.vel.y, vel_z: a.vel.z,
+            rot_x: a.rot.x, rot_y: a.rot.y, rot_z: a.rot.z, rot_w: a.rot.w,
+            av_x: a.ang_vel.x, av_y: a.ang_vel.y, av_z: a.ang_vel.z,
+            inv_mass: a.inv_mass,
+            inv_inertia: a.inv_inertia,
+        })
+    }
+    Preview3DState { actors, tick: p.tick, time: p.time }
+}
+
+pub fn Preview3D.restore_state(mut p: Preview3D, state: Preview3DState) {
+    p.actors.clear()
+    for i in 0..state.actors.len() {
+        let s = state.actors[i]
+        p.actors.push(Actor3D {
+            hero: s.hero,
+            kind: s.kind,
+            scale: s.scale,
+            radius: s.radius,
+            tint: math.Vec3.new(s.tint_x, s.tint_y, s.tint_z),
+            pos: math.Vec3.new(s.pos_x, s.pos_y, s.pos_z),
+            vel: math.Vec3.new(s.vel_x, s.vel_y, s.vel_z),
+            rot: math.Quat { x: s.rot_x, y: s.rot_y, z: s.rot_z, w: s.rot_w },
+            ang_vel: math.Vec3.new(s.av_x, s.av_y, s.av_z),
+            inv_mass: s.inv_mass,
+            inv_inertia: s.inv_inertia,
+        })
+    }
+    p.tick = state.tick
+    p.time = state.time
+}
+
 /// Model matrices and tints for every actor, in draw order (hero first).
 pub fn Preview3D.models(p: Preview3D) -> Vec<(math.Mat4, math.Vec3)> {
     let out: Vec<(math.Mat4, math.Vec3)> = []
@@ -521,6 +624,35 @@ pub fn Preview3D.camera(p: Preview3D, aspect: f32) -> hemora.core.Camera3D {
         std.f32.sin(ang) * 5.4,
     )
     hemora.core.Camera3D.new(eye, math.Vec3.new(0.0, 0.0, 0.0), aspect)
+}
+
+test "preview state snapshots round-trip 2D world and 3D actors" {
+    let p = Preview.new()
+    let g = hemora.script.Builder.new().op(.Move { entity: 97u64, dx: 3.0, dy: -2.0 }).build()
+    let p3 = Preview3D.new()
+    let i: u64 = 0u64
+    while i < 20u64 {
+        p.step(g, PREVIEW_FIXED_DT)
+        p3.step(p.world, PREVIEW_FIXED_DT)
+        i += 1u64
+    }
+    let ps = p.export_state()
+    let ps_json = std.json.encode(ps)
+    let ps_back = std.json.decode<PreviewState>(ps_json)?
+    let p2 = Preview.new()
+    p2.restore_state(ps_back)
+    assert p2.tick == p.tick && p2.time == p.time
+    let pa = p.world.position(97u32) ?? math.Vec2.ZERO
+    let pb = p2.world.position(97u32) ?? math.Vec2.ZERO
+    assert pa.x == pb.x && pa.y == pb.y
+    let s3 = p3.export_state()
+    let s3_json = std.json.encode(s3)
+    let s3_back = std.json.decode<Preview3DState>(s3_json)?
+    let p3b = Preview3D.new()
+    p3b.restore_state(s3_back)
+    assert p3b.tick == p3.tick && p3b.time == p3.time && p3b.actors.len() == p3.actors.len()
+    assert p3b.actors[0].pos.x == p3.actors[0].pos.x && p3b.actors[0].rot.w == p3.actors[0].rot.w
+    assert p3b.actors[5].ang_vel.y == p3.actors[5].ang_vel.y
 }
 
 test "preview3d: hero follows the graph entity and falls under gravity" {

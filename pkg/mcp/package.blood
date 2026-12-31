@@ -2,12 +2,13 @@ Package {
     name: "hemora.mcp"
     version: "0.1.0"
     entry: "hemora.mcp.main"
-    caps: [.Fs, .Stdio]
+    caps: [.Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "math", source: .Blood },
         Dep { name: "hemora.core" },
         Dep { name: "hemora.script" },
         Dep { name: "hemora.components" },
         Dep { name: "hemora.editor" },
+        Dep { name: "hemora.live", caps: [.Fs, .Scheduler] },
     ]
 }

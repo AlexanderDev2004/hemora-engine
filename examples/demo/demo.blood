@@ -2,8 +2,8 @@ namespace hemora.demo
 
 const ASSET_DIR: str = "examples/demo/assets"
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads } fails { std.sys.IoError } {
+    provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim, hemora.native.NativeShim } {
         run()?
     }
 }
@@ -12,10 +12,12 @@ priv fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
 }
 
-priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim, hemora.native.NativeShim } fails { std.sys.IoError } {
     let args = std.os.args()
     let headless: bool = false
     let mode3d: bool = false
+    let live: bool = true
+    let cache_dir: str = ".hemora/demo"
     let frame_limit: u64 = 0
     let i: u64 = 0
     while i < args.len() {
@@ -24,6 +26,13 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, h
             headless = true
         } else if a == "--3d" {
             mode3d = true
+        } else if a == "--live" {
+            live = true
+        } else if a == "--no-live" {
+            live = false
+        } else if a == "--cache-dir" && i + 1 < args.len() {
+            cache_dir = args[i + 1].clone()
+            i += 1
         } else if a == "--frames" && i + 1 < args.len() {
             frame_limit = std.num.parse_u64(args[i + 1]) ?? 0
             i += 1
@@ -34,7 +43,7 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, h
         if headless {
             run_3d_headless()?
         } else {
-            run_3d_windowed(frame_limit)?
+            run_3d_windowed(frame_limit, live)?
         }
         return
     }
@@ -42,7 +51,13 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, h
         run_headless()?
         return
     }
-    run_windowed(frame_limit)?
+    run_windowed(frame_limit, live, cache_dir)?
+}
+
+/// Loads an external WGSL shader when present and valid, otherwise uses the built-in source.
+priv fn shader_source(name: str, fallback: str) -> str needs { std.sys.Fs } {
+    let r = hemora.live.compile_shader_file("shaders/${name}.wgsl")
+    if r.ok { r.source } else { fallback.clone() }
 }
 
 priv fn load_images() -> Option<Vec<hemora.core.Image>> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
@@ -237,7 +252,7 @@ priv fn run_headless() needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemor
         return
     }
     let tex_count = textures.len()
-    let pipeline = gpu.create_sprite_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
+    let pipeline = gpu.create_sprite_pipeline_from_source(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM, shader_source("sprite", hemora.core.SPRITE_WGSL))
     let pixels = gpu.render_offscreen(pipeline, cam, items.view_of(), textures.view_of(), 512, 288)
     for ti in 0..tex_count {
         textures[ti].close()
@@ -254,10 +269,59 @@ priv fn run_headless() needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemor
     }
 }
 
+/// Copies host world/script state into the shared `std.hot` PlayState box before a native tick.
+priv fn native_sync_from_host(box: u64, w: hemora.core.World, code_graph: hemora.script.Graph, node_graph: hemora.script.Graph, tick: u64) -> bool {
+    let s = match std.hot.try_box_take<hemora.hotplay.PlayState>(box) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    s.world = hemora.core.World.from_state(w.export_state())
+    s.code_graph = hemora.live.clone_graph(code_graph)
+    s.node_graph = hemora.live.clone_graph(node_graph)
+    s.tick = tick
+    match std.hot.try_box_put<hemora.hotplay.PlayState>(box, s) {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+/// Copies the world advanced by the active native hot image back into the host world.
+priv fn native_sync_world_to_host(box: u64, mut w: hemora.core.World) -> bool {
+    match std.hot.try_with_box<hemora.hotplay.PlayState, hemora.core.WorldState>(box, |s| s.world.export_state()) {
+        .Some(ws) => {
+            w.restore_state(ws)
+            true
+        },
+        .None => false,
+    }
+}
+
 @overflow(wrap)
-priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run_windowed(frame_limit: u64, live: bool, cache_dir: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Threads, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim, hemora.native.NativeShim } fails { std.sys.IoError } {
     let (w, spawned) = build_scene()
     let (code_graph, node_graph) = setup_scripts(mut w)?
+    let alt = if std.sys.Fs.exists("${ASSET_DIR}/patrol.hgr") catch { std.sys.IoError { .. } => false } { "${ASSET_DIR}/patrol.hgr" } else { "" }
+    let reloader = hemora.live.GraphReloader.new("${ASSET_DIR}/patrol.json", alt, move node_graph, cache_dir, live)
+    defer reloader.close()
+    let native_dirs: Vec<str> = ["pkg", "examples/demo"]
+    let native_cfg = hemora.native.NativeReloaderConfig {
+        host_exe: "",
+        entry: if live { "hemora.hotplay.hemora_hot_step" } else { "" },
+        state_type: "hemora.hotplay.PlayState",
+        out_dir: "${cache_dir}/native",
+    }
+    let native = hemora.native.NativeCodeReloader.new(native_cfg, native_dirs)
+    defer native.close()
+    if live {
+        emit("hemora: ${native.status}\n")?
+    }
+    let shaders = hemora.live.ShaderReloader.new()
+    let _ = shaders.add("sprite", "shaders/sprite.wgsl", hemora.core.SPRITE_WGSL)
+    let assets = hemora.live.AssetReloader.new()
+    let asset_names = ["circle.png", "diamond.png", "star.png", "ring.png"]
+    for ai in 0..4u64 {
+        let _ = assets.watch("${ASSET_DIR}/${asset_names[ai]}", "texture")
+    }
     if !hemora.sdl.init() {
         emit("hemora: SDL init failed\n")?
         return
@@ -288,9 +352,10 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
             return
         },
     }
+    defer r.close()
+    let _ = r.reload_sprite_shader(shaders.source("sprite"))
     let images = match load_images() catch {
         std.sys.IoError { .. } => {
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             return
@@ -298,7 +363,6 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
     } {
         .Some(im) => im,
         .None => {
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             return
@@ -317,7 +381,6 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
         for ti in 0..textures.len() {
             textures[ti].close()
         }
-        r.close()
         hemora.sdl.destroy_window(win)
         hemora.sdl.quit()
         emit("hemora: texture upload failed (${hemora.gpu.gpu_error()})\n")?
@@ -343,19 +406,124 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
     let last = t0
     let open: bool = true
     let frame: u64 = 0
+    let sim_tick: u64 = 0u64
     let last_vis: u64 = 0
     let last_batches: u64 = 0
+    let native_box: u64 = 0u64
+    let native_dirty: bool = false
+    let native_last_err: str = ""
+    let state_path = "${cache_dir}/state.json"
+    // Persistent runtime state cache: resume only if graph, assets, and shaders match.
+    if live {
+        let snap = hemora.live.load_compatible_snapshot(state_path, reloader.runtime.hash, assets.stamps(), shaders.stamps())
+        if snap is .Some(s) {
+            w.restore_state(s.world)
+            sim_tick = s.tick
+            emit("hemora: resumed runtime state tick=${s.tick} entities=${w.count_alive()}\n")?
+        }
+    }
     while open && (frame_limit == 0 || frame < frame_limit) {
         open = hemora.sdl.pump_events()
         if !open { break }
         let now = std.perf.now_ns()
         let dt = (now - last).to_f64() / 1_000_000_000.0
         last = now
+        if live {
+            // Graph, asset, and shader hot reload (polled every frame; files are small).
+            let _ = reloader.poll()
+            let asset_ups = assets.poll()
+            for i in 0..asset_ups.len() {
+                let up = asset_ups[i]
+                if up.ok {
+                    match up.data {
+                        .Some(.Texture(img)) => {
+                            match r.create_texture(img.rgba.view_of(), img.width, img.height) {
+                                .Some(t) => {
+                                    let old = textures[up.slot]
+                                    textures[up.slot] = t
+                                    old.close()
+                                    emit("hemora: asset hot reload ${up.path} v${up.version}\n")?
+                                },
+                                .None => emit("hemora: texture hot reload upload failed\n")?,
+                            }
+                        },
+                        _ => {},
+                    }
+                } else {
+                    emit("hemora: asset reload error ${up.path}: ${up.error}\n")?
+                }
+            }
+            let shader_ups = shaders.poll()
+            for i in 0..shader_ups.len() {
+                let up = shader_ups[i]
+                if up.ok {
+                    if up.name == "sprite" {
+                        let _ = r.reload_sprite_shader(up.source)
+                    }
+                    emit("hemora: shader hot reload ${up.name} v${up.version}\n")?
+                } else {
+                    emit("hemora: shader reload error ${up.name}: ${up.error}\n")?
+                }
+            }
+            // Native Blood code hot reload: rebuilds a `--emit dylib` image from engine
+            // sources in the background and swaps it at this frame boundary.
+            if native.poll() {
+                emit("hemora: native code hot reload v${native.version()} (${native.status})\n")?
+            }
+            if native.last_error.len() > 0u64 && native.last_error != native_last_err {
+                native_last_err = native.last_error.clone()
+                emit("hemora: native hot reload error: ${native.last_error}\n")?
+            }
+        }
         let steps = step.advance(dt)
         let s: u64 = 0
+        let native_stepped: bool = false
         while s < steps {
-            step_scene(mut w, 1.0 / 60.0, code_graph, node_graph)
+            // Create the shared state box lazily once a native image is active.
+            if native.has_image() && native_box == 0u64 {
+                let ps = hemora.hotplay.PlayState.new(
+                    hemora.core.World.from_state(w.export_state()),
+                    hemora.live.clone_graph(code_graph),
+                    hemora.live.clone_graph(reloader.runtime.graph),
+                )
+                ps.tick = sim_tick
+                match std.hot.try_box_new<hemora.hotplay.PlayState>(ps) {
+                    .Ok(h) => {
+                        native_box = h
+                        native_dirty = false
+                        emit("hemora: native code hot image v${native.version()} active\n")?
+                    },
+                    .Err(_) => {},
+                }
+            }
+            if reloader.apply() {
+                emit("hemora: graph hot reload v${reloader.runtime.version}\n")?
+                native_dirty = true
+            }
+            if native_box != 0u64 && native_dirty {
+                if native_sync_from_host(native_box, w, code_graph, reloader.runtime.graph, sim_tick) {
+                    native_dirty = false
+                }
+            }
+            let native_ok = if native_box != 0u64 && native.has_image() {
+                native.step(native_box, 1.0 / 60.0) != 0u64
+            } else {
+                false
+            }
+            if native_ok {
+                native_stepped = true
+            } else {
+                w.step(1.0 / 60.0)
+                w.bounce(math.Vec2.new(160.0, 90.0))
+                let _ = hemora.script.step(code_graph, mut w)
+                let _ = hemora.script.step(reloader.runtime.graph, mut w)
+                if native_box != 0u64 { native_dirty = true }
+            }
+            sim_tick += 1u64
             s += 1
+        }
+        if native_stepped && native_box != 0u64 {
+            let _ = native_sync_world_to_host(native_box, mut w)
         }
         let input = hemora.sdl.Input.poll()
         let raw = hemora.components.RawInput.new()
@@ -378,6 +546,7 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
             let _ = w.set_sprite(e, hemora.core.Sprite { size: math.Vec2.new(20.0, 20.0), tex: 0u32, color: 0xffe066ffu32 })
             let _ = w.set_angular_velocity(hemora.core.Entity.index(e), 1.5)
             spawned.push(e)
+            if native_box != 0u64 { native_dirty = true }
             fx.shake(2.5, 0.18, 24.0)
         }
         if imap.pressed("remove") && spawned.len() > 0 {
@@ -385,6 +554,7 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
             let e = spawned[last_idx]
             spawned.truncate(last_idx)
             let _ = w.despawn(e)
+            if native_box != 0u64 { native_dirty = true }
             fx.shake(9.0, 0.35, 20.0)
         }
         let items = w.draw_items()
@@ -394,19 +564,24 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
         let _ = r.draw(view, items.view_of(), textures.view_of())
         frame += 1
     }
+    if live {
+        let saved = hemora.live.save_runtime_state(state_path, "${ASSET_DIR}/patrol.json", reloader.runtime.hash, w, sim_tick, 0.0, assets.stamps(), shaders.stamps(), "")
+        if saved {
+            emit("hemora: runtime state saved tick=${sim_tick}\n")?
+        }
+    }
     let elapsed = std.perf.now_ns() - t0
     let fps = if elapsed > 0 { frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64() } else { 0.0 }
     for ti in 0..tex_count {
         textures[ti].close()
     }
-    r.close()
     match audio {
         .Some(a) => a.close(),
         .None => (),
     }
     hemora.sdl.destroy_window(win)
     hemora.sdl.quit()
-    emit("hemora: ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) entities=${w.count_alive()} visible=$last_vis batches=$last_batches alpha=${step.alpha()} textures=$tex_count scripts=2\n")?
+    emit("hemora: ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) entities=${w.count_alive()} visible=$last_vis batches=$last_batches alpha=${step.alpha()} textures=$tex_count scripts=2 live=${live}\n")?
 }
 
 @overflow(wrap)
@@ -443,7 +618,7 @@ priv fn run_3d_headless() needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, he
             return
         },
     }
-    let pipeline = gpu.create_mesh_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
+    let pipeline = gpu.create_mesh_pipeline_from_source(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM, shader_source("mesh", hemora.core.MESH_WGSL))
     let cam = hemora.core.Camera3D.new(math.Vec3.new(0.0, 1.5, 4.6), math.Vec3.new(0.0, 0.0, 0.0), 512.0 / 288.0)
     let light = scene_light()
     let objects = scene3d_objects(cube, pyramid, 0.6)
@@ -463,7 +638,7 @@ priv fn run_3d_headless() needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, he
 }
 
 @overflow(wrap)
-priv fn run_3d_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run_3d_windowed(frame_limit: u64, live: bool) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
     let cube_mesh = match load_mesh("${ASSET_DIR}/cube.obj")? {
         .Some(m) => m,
         .None => return,
@@ -472,6 +647,11 @@ priv fn run_3d_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hem
         .Some(m) => m,
         .None => return,
     }
+    let shaders = hemora.live.ShaderReloader.new()
+    let _ = shaders.add("mesh", "shaders/mesh.wgsl", hemora.core.MESH_WGSL)
+    let assets = hemora.live.AssetReloader.new()
+    let _ = assets.watch("${ASSET_DIR}/cube.obj", "mesh")
+    let _ = assets.watch("${ASSET_DIR}/pyramid.obj", "mesh")
     if !hemora.sdl.init() {
         emit("hemora: SDL init failed\n")?
         return
@@ -502,10 +682,11 @@ priv fn run_3d_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hem
             return
         },
     }
+    defer r.close()
+    let _ = r.reload_mesh_shader(shaders.source("mesh"))
     let cube = match r.create_mesh(cube_mesh) {
         .Some(m) => m,
         .None => {
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             emit("hemora: mesh upload failed (${hemora.gpu.gpu_error()})\n")?
@@ -516,7 +697,6 @@ priv fn run_3d_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hem
         .Some(m) => m,
         .None => {
             cube.close()
-            r.close()
             hemora.sdl.destroy_window(win)
             hemora.sdl.quit()
             emit("hemora: mesh upload failed (${hemora.gpu.gpu_error()})\n")?
@@ -532,6 +712,46 @@ priv fn run_3d_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hem
         open = hemora.sdl.pump_events()
         if !open { break }
         if hemora.sdl.key_down(hemora.sdl.KEY_ESCAPE) { break }
+        if live {
+            let sups = shaders.poll()
+            for i in 0..sups.len() {
+                let up = sups[i]
+                if up.ok {
+                    let _ = r.reload_mesh_shader(up.source)
+                    emit("hemora: shader hot reload ${up.name} v${up.version}\n")?
+                } else {
+                    emit("hemora: shader reload error ${up.name}: ${up.error}\n")?
+                }
+            }
+            let aups = assets.poll()
+            for i in 0..aups.len() {
+                let up = aups[i]
+                if up.ok {
+                    match up.data {
+                        .Some(.Mesh(m)) => {
+                            match r.create_mesh(m) {
+                                .Some(nm) => {
+                                    if up.slot == 0u64 {
+                                        let old = cube
+                                        cube = nm
+                                        old.close()
+                                    } else {
+                                        let old = pyramid
+                                        pyramid = nm
+                                        old.close()
+                                    }
+                                    emit("hemora: asset hot reload ${up.path} v${up.version}\n")?
+                                },
+                                .None => emit("hemora: mesh hot reload upload failed\n")?,
+                            }
+                        },
+                        _ => {},
+                    }
+                } else {
+                    emit("hemora: asset reload error ${up.path}: ${up.error}\n")?
+                }
+            }
+        }
         let angle = frame.to_f32() * 0.03
         let objects = scene3d_objects(cube, pyramid, angle)
         let _ = r.draw_meshes(cam, light, objects.view_of())
@@ -541,8 +761,7 @@ priv fn run_3d_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hem
     let fps = if elapsed > 0 { frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64() } else { 0.0 }
     cube.close()
     pyramid.close()
-    r.close()
     hemora.sdl.destroy_window(win)
     hemora.sdl.quit()
-    emit("hemora: 3D ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) meshes=3\n")?
+    emit("hemora: 3D ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) meshes=3 live=${live}\n")?
 }

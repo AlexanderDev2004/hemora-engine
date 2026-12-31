@@ -28,6 +28,137 @@ pub struct World {
     sprite: Vec<Option<Sprite>>
 }
 
+/// Serializable state of one entity slot. Dead slots are kept too so entity indices,
+/// generations, and the free list survive a snapshot restore exactly.
+@derive(std.Json, Copy)
+pub struct EntitySnapshot {
+    pub alive: bool
+    pub gen: u32
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub angle: f32
+    pub ang_vel: f32
+    pub has_sprite: bool
+    pub sprite_w: f32
+    pub sprite_h: f32
+    pub tex: u32
+    pub color: u32
+}
+
+/// Complete serializable world state for persistent runtime state caches.
+@derive(std.Json)
+pub struct WorldState {
+    pub entities: Vec<EntitySnapshot>
+    pub free: Vec<u32>
+}
+
+/// Captures every slot (alive and dead) plus the free list.
+pub fn World.export_state(w: World) -> WorldState {
+    let entities: Vec<EntitySnapshot> = []
+    for i in 0..w.alive.len() {
+        let s = w.sprite[i]
+        let has_sprite = s is .Some(_)
+        let sw = match s {
+            .Some(sp) => sp.size.x,
+            .None => 0.0,
+        }
+        let sh = match s {
+            .Some(sp) => sp.size.y,
+            .None => 0.0,
+        }
+        let tex = match s {
+            .Some(sp) => sp.tex,
+            .None => 0u32,
+        }
+        let color = match s {
+            .Some(sp) => sp.color,
+            .None => 0u32,
+        }
+        entities.push(EntitySnapshot {
+            alive: w.alive[i],
+            gen: w.gens[i],
+            x: w.pos[i].x,
+            y: w.pos[i].y,
+            vx: w.vel[i].x,
+            vy: w.vel[i].y,
+            angle: w.angle[i],
+            ang_vel: w.ang_vel[i],
+            has_sprite,
+            sprite_w: sw,
+            sprite_h: sh,
+            tex,
+            color,
+        })
+    }
+    let free: Vec<u32> = []
+    for i in 0..w.free.len() {
+        free.push(w.free[i])
+    }
+    WorldState { entities, free }
+}
+
+/// Rebuilds a world from a snapshot, preserving slot indices, generations, and sprites.
+pub fn World.from_state(state: WorldState) -> World {
+    let w = World.new()
+    for i in 0..state.entities.len() {
+        let e = state.entities[i]
+        w.alive.push(e.alive)
+        w.gens.push(e.gen)
+        w.pos.push(math.Vec2.new(e.x, e.y))
+        w.vel.push(math.Vec2.new(e.vx, e.vy))
+        w.angle.push(e.angle)
+        w.ang_vel.push(e.ang_vel)
+        if e.has_sprite {
+            w.sprite.push(.Some(Sprite {
+                size: math.Vec2.new(e.sprite_w, e.sprite_h),
+                tex: e.tex,
+                color: e.color,
+            }))
+        } else {
+            w.sprite.push(.None)
+        }
+    }
+    for i in 0..state.free.len() {
+        w.free.push(state.free[i])
+    }
+    w
+}
+
+/// Replaces the world in place with a snapshot (used when resuming a persistent runtime).
+pub fn World.restore_state(mut w: World, state: WorldState) {
+    w.alive.clear()
+    w.gens.clear()
+    w.free.clear()
+    w.pos.clear()
+    w.vel.clear()
+    w.angle.clear()
+    w.ang_vel.clear()
+    w.sprite.clear()
+    for i in 0..state.entities.len() {
+        let e = state.entities[i]
+        w.alive.push(e.alive)
+        w.gens.push(e.gen)
+        w.pos.push(math.Vec2.new(e.x, e.y))
+        w.vel.push(math.Vec2.new(e.vx, e.vy))
+        w.angle.push(e.angle)
+        w.ang_vel.push(e.ang_vel)
+        if e.has_sprite {
+            w.sprite.push(.Some(Sprite {
+                size: math.Vec2.new(e.sprite_w, e.sprite_h),
+                tex: e.tex,
+                color: e.color,
+            }))
+        } else {
+            w.sprite.push(.None)
+        }
+    }
+    for i in 0..state.free.len() {
+        w.free.push(state.free[i])
+    }
+}
+
 pub fn World.new() -> World {
     World { alive: [], gens: [], free: [], pos: [], vel: [], angle: [], ang_vel: [], sprite: [] }
 }
@@ -365,6 +496,36 @@ test "2d rigid-body rotation integrates angle, impulses, and torque" {
     assert (w.angle(idx) ?? -1.0) == 0.0 && (w.angular_velocity(idx) ?? -1.0) == 0.0
     assert !w.set_angular_velocity(99u32, 1.0)
     assert w.angle(99u32) is .None
+}
+
+test "world state round-trips entities, sprites, and dead slots" {
+    let w = World.new()
+    let a = w.spawn_sprite(3.0, -4.0, 2.0, -1.0, 10.0, 1u32, 0x112233ff)
+    let b = w.spawn_sprite(7.0, 8.0, 0.0, 0.0, 4.0, 2u32, 0xaabbccdd)
+    let _ = w.set_angular_velocity(Entity.index(a), 1.5)
+    let _ = w.despawn(b)
+    let state = w.export_state()
+    assert state.entities.len() == 2u64
+    assert !state.entities[1].alive && state.entities[1].gen == 1u32
+    assert state.free.len() == 1u64 && state.free[0] == 1u32
+    let json = std.json.encode(state)
+    let back = std.json.decode<WorldState>(json)?
+    let w2 = World.from_state(back)
+    assert w2.count_alive() == 1u64
+    let p = w2.position(0u32) ?? math.Vec2.ZERO
+    assert p.x == 3.0 && p.y == -4.0
+    let v = w2.velocity(0u32) ?? math.Vec2.ZERO
+    assert v.x == 2.0 && v.y == -1.0
+    assert (w2.angle(0u32) ?? -1.0) == 0.0
+    assert (w2.angular_velocity(0u32) ?? -1.0) == 1.5
+    let items = w2.draw_items()
+    assert items.len() == 1u64 && items[0].tex == 1u32 && items[0].color == 0x112233ffu32
+    // a respawn reuses the dead slot with its preserved generation
+    let c = w2.spawn(math.Vec2.ZERO, math.Vec2.ZERO)
+    assert Entity.index(c) == 1u32
+    let w3 = World.new()
+    w3.restore_state(back)
+    assert w3.count_alive() == 1u64 && w3.export_state().free.len() == 1u64
 }
 
 test "world exposes entity position and color by index" {

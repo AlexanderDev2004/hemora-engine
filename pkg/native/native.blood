@@ -1,0 +1,692 @@
+namespace hemora.native
+
+/// Native hot-reload ABI hooks implemented in `native_shim.c` (dlopen/dlsym). The host
+/// executable must be built with `blood build <entry> --export-rt --state-type <T>` so the
+/// runtime symbols and `.state-abi.json` sidecar exist; images are built with
+/// `blood build <entry> --dev --emit dylib --state-type <T> -o <image>`.
+pub extern service NativeShim {
+    fn hemora_native_open(path: [u8]) -> u64 = "hemora_native_open"
+    fn hemora_native_close(raw: u64) = "hemora_native_close"
+    fn hemora_native_step(raw: u64, state: u64, dt: f32) -> u64 = "hemora_native_step"
+    fn hemora_native_version(raw: u64) -> u32 = "hemora_native_version"
+    fn hemora_native_last_error_copy(mut out: [u8]) -> i32 = "hemora_native_last_error_copy"
+}
+
+pub const STATE_ABI_PREFIX: str = "{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\""
+
+pub fn sidecar_path(image: str) -> str {
+    "${image}.state-abi.json"
+}
+
+/// Reads the 32-hex state ABI hash from `<image>.state-abi.json`.
+pub fn read_sidecar_hash(image: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(sidecar_path(image)) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let prefix = STATE_ABI_PREFIX
+    if !text.starts_with(prefix) { return .None }
+    let start = prefix.len()
+    if text.len() < start + 32u64 + 2u64 { return .None }
+    let tail = text[start + 32u64..]
+    if !tail.starts_with("\"}") { return .None }
+    .Some(text[start..start + 32u64].clone())
+}
+
+/// Empty when the host and image state layouts match; otherwise a human-readable reason.
+pub fn sidecar_mismatch(host_exe: str, image: str) -> str needs { std.sys.Fs } {
+    let host_hash = match read_sidecar_hash(host_exe) {
+        .Some(h) => h,
+        .None => return "host has no state ABI sidecar (build with --export-rt --state-type <T>)",
+    }
+    let img_hash = match read_sidecar_hash(image) {
+        .Some(h) => h,
+        .None => return "hot image has no state ABI sidecar",
+    }
+    if host_hash != img_hash {
+        return "state ABI changed: rebuild host with --export-rt (host ${host_hash}, image ${img_hash})"
+    }
+    ""
+}
+
+/// Path of the running executable (`/proc/self/exe` on Linux, else argv[0]).
+pub fn host_executable_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let linked = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    if linked.len() > 0u64 { return linked }
+    let args = std.os.args()
+    if args.len() > 0u64 { return args[0].clone() }
+    ""
+}
+
+pub fn last_error_text() -> str needs { NativeShim } {
+    let buf = Vec.filled(512u64, 0u8)
+    let n = NativeShim.hemora_native_last_error_copy(mut buf.view_of_mut())
+    if n <= 0i32 { return "" }
+    let len = n.to_u64()
+    std.text.from_utf8_lossy(buf.view_of()[0..len])
+}
+
+/// An open hot-reload image. `close` releases the dlopen handle; copy the struct only as a
+/// borrowed handle while the image stays active.
+pub struct NativeImage {
+    priv raw: u64
+    pub path: str
+    pub version: u32
+    pub hash: str
+}
+
+pub fn open_image(path: str) -> Option<NativeImage> needs { std.sys.Fs, NativeShim } {
+    let raw = NativeShim.hemora_native_open(path)
+    if raw == 0u64 { return .None }
+    let version = NativeShim.hemora_native_version(raw)
+    let hash = match hemora.live.hash_file(path) {
+        .Some(h) => h,
+        .None => "",
+    }
+    .Some(NativeImage { raw, path: path.clone(), version, hash })
+}
+
+pub fn NativeImage.step(img: NativeImage, state: u64, dt: f32) -> u64 needs { NativeShim } {
+    NativeShim.hemora_native_step(img.raw, state, dt)
+}
+
+pub fn NativeImage.version(img: NativeImage) -> u32 needs { NativeShim } {
+    NativeShim.hemora_native_version(img.raw)
+}
+
+pub fn NativeImage.close(move img: NativeImage) needs { NativeShim } {
+    NativeShim.hemora_native_close(img.raw)
+}
+
+// ---- Background build of hot images ----
+
+pub struct NativeBuildJob {
+    pub entry: str
+    pub state_type: str
+    pub out_path: str
+    pub cwd: str
+    pub fingerprint: str
+    pub generation: u64
+}
+
+pub struct NativeBuildOutcome {
+    pub ok: bool
+    pub error: str
+    pub image_path: str
+    pub fingerprint: str
+    pub generation: u64
+}
+
+priv fn run_native_build(move job: NativeBuildJob) -> NativeBuildOutcome needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, job.entry)
+    std.sys.arg(mut cmd, "--dev")
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "dylib")
+    std.sys.arg(mut cmd, "--state-type")
+    std.sys.arg(mut cmd, job.state_type)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, job.out_path)
+    if job.cwd.len() > 0u64 && job.cwd != "." {
+        std.sys.in_dir(mut cmd, job.cwd)
+    }
+    let ok = true
+    let err: str = ""
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            if output.stderr.len() > 0u64 { err = output.stderr.clone() } else { err = output.stdout.clone() }
+            output
+        },
+        std.sys.IoError { .. } => return NativeBuildOutcome {
+            ok: false,
+            error: "could not run `blood build` (is blood on PATH?)",
+            image_path: job.out_path,
+            fingerprint: job.fingerprint,
+            generation: job.generation,
+        },
+    }
+    if ok {
+        // verify the image and its sidecar exist before reporting success
+        let img_ok = std.sys.Fs.exists(job.out_path) catch { std.sys.IoError { .. } => false }
+        let side_ok = std.sys.Fs.exists(sidecar_path(job.out_path)) catch { std.sys.IoError { .. } => false }
+        if !img_ok || !side_ok {
+            return NativeBuildOutcome {
+                ok: false,
+                error: if !img_ok { "blood build produced no image" } else { "blood build produced no state ABI sidecar" },
+                image_path: job.out_path,
+                fingerprint: job.fingerprint,
+                generation: job.generation,
+            }
+        }
+    }
+    let _ = out
+    NativeBuildOutcome { ok, error: err, image_path: job.out_path, fingerprint: job.fingerprint, generation: job.generation }
+}
+
+// ---- Source discovery and fingerprinting ----
+
+priv fn collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind is .Dir {
+            if e.name != ".git" && e.name != "out" && e.name != ".blood" && e.name != ".hemora" {
+                collect_blood_files(hemora.live.join_path(dir, e.name), mut out)
+            }
+        } else if e.kind is .File && hemora.live.ends_with_str(e.name, ".blood") {
+            out.push(hemora.live.join_path(dir, e.name))
+        }
+    }
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb { return ca < cb }
+    }
+    a.len() < b.len()
+}
+
+priv fn sort_strings(mut items: Vec<str>) {
+    let i: u64 = 1u64
+    while i < items.len() {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0u64 && str_less(cur, items[j - 1u64]) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = cur
+        i += 1u64
+    }
+}
+
+pub struct NativeCodeReloader {
+    pub host_exe: str
+    pub entry: str
+    pub state_type: str
+    pub out_dir: str
+    pub cwd: str
+    pub watch_dirs: Vec<str>
+    pub watcher: hemora.live.FileWatcher
+    pub image: Option<NativeImage>
+    pub enabled: bool
+    pub generation: u64
+    pub builds: u64
+    pub swaps: u64
+    pub active_fingerprint: str
+    pub pending_fingerprint: str
+    pub failed_fingerprint: str
+    pub last_error: str
+    pub status: str
+    pub last_scan_ns: u64
+    pub thread: Option<std.sys.Thread<NativeBuildOutcome>>
+}
+
+/// Creates a native code reloader for `entry`/`state_type` (for example
+/// `hemora.hotplay.hemora_hot_step` / `hemora.hotplay.PlayState`). If the host executable
+/// has no `.state-abi.json` sidecar (built without `--export-rt --state-type`), the
+/// reloader stays disabled and hosts fall back to their in-process implementation.
+pub struct NativeReloaderConfig {
+    pub host_exe: str
+    pub entry: str
+    pub state_type: str
+    pub out_dir: str
+}
+
+pub fn NativeCodeReloader.new(
+    config: NativeReloaderConfig,
+    watch_dirs: Vec<str>,
+) -> NativeCodeReloader needs { std.sys.Fs, std.sys.Env, NativeShim } {
+    let exe = if config.host_exe.len() > 0u64 { config.host_exe.clone() } else { host_executable_path() }
+    let has_sidecar = read_sidecar_hash(exe) is .Some(_)
+    let r = NativeCodeReloader {
+        host_exe: exe,
+        entry: config.entry.clone(),
+        state_type: config.state_type.clone(),
+        out_dir: config.out_dir.clone(),
+        cwd: ".",
+        watch_dirs: watch_dirs.clone(),
+        watcher: hemora.live.FileWatcher.new(),
+        image: .None,
+        enabled: has_sidecar && config.entry.len() > 0u64 && config.state_type.len() > 0u64,
+        generation: 0u64,
+        builds: 0u64,
+        swaps: 0u64,
+        active_fingerprint: "",
+        pending_fingerprint: "",
+        failed_fingerprint: "",
+        last_error: "",
+        status: if has_sidecar { "native hot reload ready" } else { "native hot reload disabled (host lacks .state-abi.json)" },
+        last_scan_ns: 0u64,
+        thread: .None,
+    }
+    r.refresh_sources()
+    if r.enabled {
+        // reuse a previously built image for the current source fingerprint
+        let fp = r.source_fingerprint()
+        let cached = r.image_path_for(fp)
+        let exists = std.sys.Fs.exists(cached) catch { std.sys.IoError { .. } => false }
+        if exists && sidecar_mismatch(r.host_exe, cached).len() == 0u64 {
+            match open_image(cached) {
+                .Some(img) => {
+                    r.image = .Some(img)
+                    r.active_fingerprint = fp
+                    r.status = "loaded cached native hot image"
+                },
+                .None => {},
+            }
+        }
+    }
+    r
+}
+
+pub fn NativeCodeReloader.image_path_for(r: NativeCodeReloader, fingerprint: str) -> str {
+    hemora.live.join_path(r.out_dir, "hot_${fingerprint}.dylib")
+}
+
+pub fn NativeCodeReloader.refresh_sources(mut r: NativeCodeReloader) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for i in 0..r.watch_dirs.len() {
+        collect_blood_files(r.watch_dirs[i], mut files)
+    }
+    for i in 0..files.len() {
+        if !r.watcher.is_watched(files[i]) {
+            r.watcher.watch(files[i])
+        }
+    }
+}
+
+/// Order-independent BLAKE3 fingerprint of every watched Blood source file.
+pub fn NativeCodeReloader.source_fingerprint(r: NativeCodeReloader) -> str {
+    let parts: Vec<str> = []
+    for i in 0..r.watcher.files.len() {
+        let f = r.watcher.files[i]
+        if f.exists {
+            parts.push("${f.path}=${f.hash}")
+        }
+    }
+    sort_strings(mut parts)
+    let b = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        b.push_str(parts[i])
+        b.push_byte(10u8)
+    }
+    hemora.live.content_hash(b.view_of())
+}
+
+pub fn NativeCodeReloader.has_image(r: NativeCodeReloader) -> bool {
+    r.image is .Some(_)
+}
+
+/// Calls the active image's exported `hemora_hot_step(state, dt)`. Returns 0 when no
+/// image is loaded or the state box handle/layout is invalid (host falls back);
+/// otherwise returns the hot image's version (nonzero).
+pub fn NativeCodeReloader.step(r: NativeCodeReloader, state: u64, dt: f32) -> u64 needs { NativeShim } {
+    match r.image {
+        .Some(img) => img.step(state, dt),
+        .None => 0u64,
+    }
+}
+
+pub fn NativeCodeReloader.version(r: NativeCodeReloader) -> u32 needs { NativeShim } {
+    match r.image {
+        .Some(img) => img.version(),
+        .None => 0u32,
+    }
+}
+
+priv fn NativeCodeReloader.try_swap(mut r: NativeCodeReloader, path: str, fingerprint: str) -> bool needs { std.sys.Fs, NativeShim } {
+    let why = sidecar_mismatch(r.host_exe, path)
+    if why.len() > 0u64 {
+        r.last_error = why.clone()
+        r.failed_fingerprint = fingerprint.clone()
+        r.status = why
+        return false
+    }
+    let img = match open_image(path) {
+        .Some(i) => i,
+        .None => {
+            let e = last_error_text()
+            r.last_error = if e.len() > 0u64 { e.clone() } else { "could not load hot image" }
+            r.failed_fingerprint = fingerprint.clone()
+            r.status = r.last_error.clone()
+            return false
+        },
+    }
+    let old = move r.image
+    r.image = .None
+    match old {
+        .Some(o) => o.close(),
+        .None => {},
+    }
+    let ver = img.version
+    r.image = .Some(img)
+    r.active_fingerprint = fingerprint.clone()
+    r.failed_fingerprint = ""
+    r.last_error = ""
+    r.swaps += 1u64
+    r.status = "native hot image v${ver} active"
+    true
+}
+
+priv fn NativeCodeReloader.start_build(mut r: NativeCodeReloader, fingerprint: str) needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
+    if r.thread is .Some(_) { return }
+    if fingerprint == r.active_fingerprint || fingerprint == r.failed_fingerprint { return }
+    r.generation += 1u64
+    let out_path = r.image_path_for(fingerprint)
+    hemora.live.ensure_parent_dir(out_path)
+    let job = NativeBuildJob {
+        entry: r.entry.clone(),
+        state_type: r.state_type.clone(),
+        out_path: out_path.clone(),
+        cwd: r.cwd.clone(),
+        fingerprint: fingerprint.clone(),
+        generation: r.generation,
+    }
+    let spawned = std.sys.Thread.spawn(job, std.sys.Thread.Options {}, { move j => run_native_build(move j) })
+    match spawned {
+        .Ok(th) => {
+            let old = move r.thread
+            r.thread = .Some(th)
+            match old {
+                .Some(oth) => { let _ = std.sys.Thread.join(move oth) },
+                .None => {},
+            }
+            r.pending_fingerprint = fingerprint.clone()
+            r.builds += 1u64
+            r.status = "building native hot image..."
+        },
+        .Err(_) => {
+            r.last_error = "could not spawn native build thread"
+            r.failed_fingerprint = fingerprint.clone()
+            r.status = r.last_error.clone()
+        },
+    }
+}
+
+/// Polls source changes and the background build thread. Returns true when a new native
+/// image was swapped in (call from the frame/tick boundary).
+pub fn NativeCodeReloader.poll(mut r: NativeCodeReloader) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Threads, NativeShim } {
+    if !r.enabled { return false }
+    let swapped = false
+    // 1. Join a finished build.
+    let finished = match r.thread {
+        .Some(th) => std.sys.Thread.is_finished(th),
+        .None => false,
+    }
+    if finished {
+        let t = std.mem.take(mut r.thread)
+        match t {
+            .Some(th) => {
+                let outcome = std.sys.Thread.join(move th)
+                r.pending_fingerprint = ""
+                if outcome.ok {
+                    if r.try_swap(outcome.image_path, outcome.fingerprint) {
+                        swapped = true
+                    }
+                } else {
+                    r.last_error = outcome.error.clone()
+                    r.failed_fingerprint = outcome.fingerprint.clone()
+                    r.status = if outcome.error.len() > 0u64 { "native build failed: ${outcome.error}" } else { "native build failed" }
+                }
+            },
+            .None => {},
+        }
+    }
+    // 2. Detect source changes (throttled: hashing every engine source each frame is costly).
+    let now = std.perf.now_ns()
+    if r.last_scan_ns == 0u64 || now - r.last_scan_ns >= 200_000_000u64 {
+        r.last_scan_ns = now
+        r.refresh_sources()
+        let changes = r.watcher.poll()
+        let fp = r.source_fingerprint()
+        if changes.len() > 0u64 {
+            r.status = "blood source changed, rebuilding native hot image..."
+        }
+        if !swapped && fp.len() > 0u64 && fp != r.active_fingerprint && fp != r.failed_fingerprint && r.thread is .None {
+            let cached = r.image_path_for(fp)
+            let exists = std.sys.Fs.exists(cached) catch { std.sys.IoError { .. } => false }
+            if exists && sidecar_mismatch(r.host_exe, cached).len() == 0u64 {
+                if r.try_swap(cached, fp) {
+                    swapped = true
+                }
+            } else {
+                r.start_build(fp)
+            }
+        }
+    }
+    swapped
+}
+
+/// Joins any active build thread and closes the active image; consumes the linear reloader.
+pub fn NativeCodeReloader.close(move r: NativeCodeReloader) needs { NativeShim } {
+    let NativeCodeReloader {
+        host_exe: _, entry: _, state_type: _, out_dir: _, cwd: _, watch_dirs: _,
+        watcher: _, image, enabled: _, generation: _, builds: _, swaps: _,
+        active_fingerprint: _, pending_fingerprint: _, failed_fingerprint: _,
+        last_error: _, status: _, last_scan_ns: _, thread,
+    } = r
+    match thread {
+        .Some(th) => { let _ = std.sys.Thread.join(move th) },
+        .None => {},
+    }
+    match image {
+        .Some(img) => img.close(),
+        .None => {},
+    }
+}
+
+test "state ABI sidecars parse and detect layout mismatch" {
+    provide { std.sys.Host } {
+        hemora.live.remove_tree_if_exists("out/native_test")?
+        std.sys.Fs.make_dir_all("out/native_test")?
+        let a = std.bytes.Bytes.new()
+        a.push_str("{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\"0123456789abcdef0123456789abcdef\"}\n")
+        std.sys.Fs.write("out/native_test/a.dylib.state-abi.json", std.bytes.Bytes.into_vec(a))?
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\"0123456789abcdef0123456789abcdef\"}\n")
+        std.sys.Fs.write("out/native_test/a.dylib", std.bytes.Bytes.into_vec(b))?
+        let c = std.bytes.Bytes.new()
+        c.push_str("{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\"ffffffffffffffffffffffffffffffff\"}\n")
+        std.sys.Fs.write("out/native_test/b.dylib.state-abi.json", std.bytes.Bytes.into_vec(c))?
+        let d = std.bytes.Bytes.new()
+        d.push_str("x")
+        std.sys.Fs.write("out/native_test/b.dylib", std.bytes.Bytes.into_vec(d))?
+        assert read_sidecar_hash("out/native_test/a.dylib") is .Some(h) && h == "0123456789abcdef0123456789abcdef"
+        assert read_sidecar_hash("out/native_test/missing.dylib") is .None
+        assert sidecar_mismatch("out/native_test/a.dylib", "out/native_test/a.dylib") == ""
+        let why = sidecar_mismatch("out/native_test/a.dylib", "out/native_test/b.dylib")
+        assert why.contains("state ABI changed")
+        hemora.live.remove_tree_if_exists("out/native_test")?
+    }
+}
+
+test "native reloader fingerprints watched Blood sources and detects changes" {
+    provide { std.sys.Host, NativeShim } {
+        hemora.live.remove_tree_if_exists("out/native_fp_test")?
+        std.sys.Fs.make_dir_all("out/native_fp_test/src")?
+        let s1 = "namespace demo\nfn tick() -> u64 { 1 }\n"
+        let b1 = std.bytes.Bytes.new(); b1.push_str(s1)
+        std.sys.Fs.write("out/native_fp_test/src/a.blood", std.bytes.Bytes.into_vec(b1))?
+        let dirs: Vec<str> = []
+        dirs.push("out/native_fp_test/src")
+        let cfg = NativeReloaderConfig {
+            host_exe: "out/native_fp_test/host_missing",
+            entry: "demo.tick",
+            state_type: "demo.State",
+            out_dir: "out/native_fp_test/cache",
+        }
+        let r = NativeCodeReloader.new(cfg, dirs)
+        defer r.close()
+        assert !r.enabled
+        assert !r.has_image()
+        assert r.step(0u64, 1.0 / 60.0) == 0u64
+        assert r.watcher.files.len() == 1u64
+        let fp1 = r.source_fingerprint()
+        assert fp1.len() == 64u64
+        // adding a file changes the fingerprint after refresh
+        let s2 = "namespace demo\nfn other() -> u64 { 2 }\n"
+        let b2 = std.bytes.Bytes.new(); b2.push_str(s2)
+        std.sys.Fs.write("out/native_fp_test/src/b.blood", std.bytes.Bytes.into_vec(b2))?
+        r.refresh_sources()
+        assert r.watcher.files.len() == 2u64
+        assert r.source_fingerprint() != fp1
+        // editing a watched file is reported by the file watcher
+        let s3 = "namespace demo\nfn other() -> u64 { 3 }\n"
+        let b3 = std.bytes.Bytes.new(); b3.push_str(s3)
+        std.sys.Fs.write("out/native_fp_test/src/b.blood", std.bytes.Bytes.into_vec(b3))?
+        let ch = r.watcher.poll()
+        assert ch.len() == 1u64 && ch[0].kind == "modified"
+        hemora.live.remove_tree_if_exists("out/native_fp_test")?
+    }
+}
+
+// ---- End-to-end native hot-reload tests ----
+
+priv fn run_process(program: str, args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn check_process(out: std.sys.Output) {
+    assert out.status is .Code { code: 0 }
+}
+
+priv fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src)?
+    std.sys.Fs.write(dst, data)?
+}
+
+priv fn blood_build_args(entry: str, out: str, hot: bool) -> Vec<str> {
+    let a: Vec<str> = []
+    a.push("build")
+    a.push(entry.clone())
+    if hot {
+        a.push("--dev")
+        a.push("--emit")
+        a.push("dylib")
+    } else {
+        a.push("--export-rt")
+    }
+    a.push("--state-type")
+    a.push("hotfix.State")
+    a.push("-o")
+    a.push(out.clone())
+    a
+}
+
+test "native code reloader loads cached stub images and swaps at a poll boundary" {
+    provide { std.sys.Host, std.sys.Threads.Live, NativeShim } {
+        let dir = "out/native_stub_reload_test"
+        hemora.live.remove_tree_if_exists(dir)?
+        std.sys.Fs.make_dir_all("${dir}/cache")?
+        std.sys.Fs.make_dir_all("${dir}/src")?
+        let hash = "11111111111111111111111111111111"
+        let sidecar = "{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\"${hash}\"}\n"
+        std.sys.write_text("${dir}/fake_host", "host")?
+        std.sys.write_text("${dir}/fake_host.state-abi.json", sidecar)?
+        let c1 = "#include <stdint.h>\nuint64_t hemora_hot_step(uint64_t s, float dt) { (void)s; (void)dt; return 11u; }\nuint32_t hemora_hot_version(void) { return 11u; }\n"
+        let c2 = std.text.replace(c1, "11u", "22u")
+        std.sys.write_text("${dir}/gen1.c", c1)?
+        std.sys.write_text("${dir}/gen2.c", c2)?
+        let cc1: Vec<str> = []
+        cc1.push("-shared"); cc1.push("-fPIC"); cc1.push("-O0"); cc1.push("gen1.c"); cc1.push("-o"); cc1.push("gen1.so")
+        check_process(run_process("clang", cc1, dir)?)
+        let cc2: Vec<str> = []
+        cc2.push("-shared"); cc2.push("-fPIC"); cc2.push("-O0"); cc2.push("gen2.c"); cc2.push("-o"); cc2.push("gen2.so")
+        check_process(run_process("clang", cc2, dir)?)
+        std.sys.write_text("${dir}/src/a.blood", "namespace demo\nfn tick() -> u64 { 1 }\n")?
+        let dirs: Vec<str> = []
+        dirs.push("${dir}/src")
+        let cfg = NativeReloaderConfig {
+            host_exe: "${dir}/fake_host",
+            entry: "demo.tick",
+            state_type: "demo.State",
+            out_dir: "${dir}/cache",
+        }
+        let r = NativeCodeReloader.new(cfg, dirs)
+        defer r.close()
+        assert r.enabled
+        assert !r.has_image()
+        let fp1 = r.source_fingerprint()
+        assert fp1.len() == 64u64
+        let img1 = r.image_path_for(fp1)
+        copy_file("${dir}/gen1.so", img1)?
+        std.sys.write_text("${img1}.state-abi.json", sidecar)?
+        r.last_scan_ns = 0u64
+        assert r.poll()
+        assert r.has_image()
+        assert r.version() == 11u32
+        assert r.step(1234u64, 0.016) == 11u64
+        // edit the watched source and cache a new image for the new fingerprint
+        std.sys.write_text("${dir}/src/a.blood", "namespace demo\nfn tick() -> u64 { 2 }\n")?
+        let _ = r.watcher.poll()
+        let fp2 = r.source_fingerprint()
+        assert fp2 != fp1
+        let img2 = r.image_path_for(fp2)
+        copy_file("${dir}/gen2.so", img2)?
+        std.sys.write_text("${img2}.state-abi.json", sidecar)?
+        r.last_scan_ns = 0u64
+        assert r.poll()
+        assert r.version() == 22u32
+        assert r.step(1234u64, 0.016) == 22u64
+        assert r.status.contains("active")
+        hemora.live.remove_tree_if_exists(dir)?
+    }
+}
+
+test "native Blood host loads dylib images and preserves state across a hot swap" {
+    provide { std.sys.Host } {
+        let dir = "out/native_blood_e2e"
+        let fix = "${dir}/fix"
+        hemora.live.remove_tree_if_exists(dir)?
+        std.sys.Fs.make_dir_all(fix)?
+        std.sys.write_text("${fix}/package.blood", "Package {\n    name: \"hotfix\"\n    version: \"0.1.0\"\n    entry: \"hotfix.main\"\n    caps: [.Env, .Stdio, .Fs]\n    ffi: Ffi {\n        symbols: [\"fix_*\", \"hot_step\", \"hot_version\"]\n        linux: Link {\n            c_sources: [\"shim.c\"]\n            libs: [\"dl\"]\n        }\n    }\n}\n")?
+        std.sys.write_text("${fix}/main.blood", "namespace hotfix\n\nconst VERSION: u32 = 1u32\n\npub struct State {\n    pub counter: u64\n}\n\n@export(\"hot_version\")\npub fn hot_version() -> u32 {\n    VERSION\n}\n\n@export(\"hot_step\")\npub fn hot_step(state: u64, _dt: f32) -> u64 {\n    let v = hot_version().to_u64()\n    match std.hot.try_with_box_mut<State, u64>(state, { mut s => s.counter = s.counter + 1u64; v }) {\n        .Some(x) => x,\n        .None => 0u64,\n    }\n}\n\nextern service FixShim {\n    fn fix_run(p1: [u8], p2: [u8], state: u64, mut v1: u32, mut v2: u32) -> i32 = \"fix_run\"\n}\n\npub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {\n    let a1 = std.sys.Env.arg(0u64) ?? \"\"\n    let a2 = std.sys.Env.arg(1u64) ?? \"\"\n    let cell = match std.hot.try_box_new<State>(State { counter: 10u64 }) {\n        .Ok(c) => c,\n        .Err(_) => return,\n    }\n    let v1: u32 = 0u32\n    let v2: u32 = 0u32\n    let rc = provide { FixShim } {\n        if a1.len() == 0u64 || a2.len() == 0u64 { -1i32 } else { FixShim.fix_run(a1, a2, cell, mut v1, mut v2) }\n    }\n    let st = std.hot.box_into_inner<State>(cell)\n    let out = \"rc=\"\n    std.text.push_i64(mut out, rc.to_i64())\n    out.push(\" v1=\")\n    std.text.push_u64(mut out, v1.to_u64())\n    out.push(\" v2=\")\n    std.text.push_u64(mut out, v2.to_u64())\n    out.push(\" counter=\")\n    std.text.push_u64(mut out, st.counter)\n    out.push(\"\\n\")\n    std.sys.Stdio.write_out(out)?\n}\n")?
+        std.sys.write_text("${fix}/shim.c", "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\ntypedef uint64_t (*step_fn)(uint64_t, float);\ntypedef uint32_t (*ver_fn)(void);\n\nstatic int32_t run_one(const char *p, size_t n, uint64_t state, uint32_t *ver_out) {\n    if (p == 0 || n == 0 || n >= 4096) return 1;\n    char buf[4096];\n    memcpy(buf, p, n);\n    buf[n] = 0;\n    void *h = dlopen(buf, RTLD_NOW | RTLD_LOCAL);\n    if (h == 0) return 2;\n    step_fn step = (step_fn)dlsym(h, \"hot_step\");\n    ver_fn ver = (ver_fn)dlsym(h, \"hot_version\");\n    if (step == 0 || ver == 0) { dlclose(h); return 3; }\n    *ver_out = ver();\n    uint64_t rc = step(state, 0.016f);\n    dlclose(h);\n    return rc == 0 ? 4 : 0;\n}\n\nint32_t fix_run(const char *p1, size_t n1, const char *p2, size_t n2, uint64_t state, uint32_t *v1, uint32_t *v2) {\n    int32_t r = run_one(p1, n1, state, v1);\n    if (r != 0) return r;\n    r = run_one(p2, n2, state, v2);\n    if (r != 0) return 10 + r;\n    return 0;\n}\n")?
+        check_process(run_process("blood", blood_build_args("hotfix.main", "../host", false), fix)?)
+        check_process(run_process("blood", blood_build_args("hotfix.hot_step", "../gen1.dylib", true), fix)?)
+        let main_v2 = std.text.replace("namespace hotfix\n\nconst VERSION: u32 = 1u32\n\npub struct State {\n    pub counter: u64\n}\n\n@export(\"hot_version\")\npub fn hot_version() -> u32 {\n    VERSION\n}\n\n@export(\"hot_step\")\npub fn hot_step(state: u64, _dt: f32) -> u64 {\n    let v = hot_version().to_u64()\n    match std.hot.try_with_box_mut<State, u64>(state, { mut s => s.counter = s.counter + 1u64; v }) {\n        .Some(x) => x,\n        .None => 0u64,\n    }\n}\n\nextern service FixShim {\n    fn fix_run(p1: [u8], p2: [u8], state: u64, mut v1: u32, mut v2: u32) -> i32 = \"fix_run\"\n}\n\npub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {\n    let a1 = std.sys.Env.arg(0u64) ?? \"\"\n    let a2 = std.sys.Env.arg(1u64) ?? \"\"\n    let cell = match std.hot.try_box_new<State>(State { counter: 10u64 }) {\n        .Ok(c) => c,\n        .Err(_) => return,\n    }\n    let v1: u32 = 0u32\n    let v2: u32 = 0u32\n    let rc = provide { FixShim } {\n        if a1.len() == 0u64 || a2.len() == 0u64 { -1i32 } else { FixShim.fix_run(a1, a2, cell, mut v1, mut v2) }\n    }\n    let st = std.hot.box_into_inner<State>(cell)\n    let out = \"rc=\"\n    std.text.push_i64(mut out, rc.to_i64())\n    out.push(\" v1=\")\n    std.text.push_u64(mut out, v1.to_u64())\n    out.push(\" v2=\")\n    std.text.push_u64(mut out, v2.to_u64())\n    out.push(\" counter=\")\n    std.text.push_u64(mut out, st.counter)\n    out.push(\"\\n\")\n    std.sys.Stdio.write_out(out)?\n}\n", "const VERSION: u32 = 1u32", "const VERSION: u32 = 2u32")
+        std.sys.write_text("${fix}/main.blood", main_v2)?
+        check_process(run_process("blood", blood_build_args("hotfix.hot_step", "../gen2.dylib", true), fix)?)
+        let host_hash = read_sidecar_hash("${dir}/host") ?? ""
+        let g1_hash = read_sidecar_hash("${dir}/gen1.dylib") ?? ""
+        let g2_hash = read_sidecar_hash("${dir}/gen2.dylib") ?? ""
+        assert host_hash.len() == 32u64
+        assert host_hash == g1_hash && host_hash == g2_hash
+        assert sidecar_mismatch("${dir}/host", "${dir}/gen1.dylib") == ""
+        assert sidecar_mismatch("${dir}/host", "${dir}/gen2.dylib") == ""
+        let cmd = std.sys.command("./host")
+        std.sys.arg(mut cmd, "./gen1.dylib")
+        std.sys.arg(mut cmd, "./gen2.dylib")
+        std.sys.in_dir(mut cmd, dir)
+        let run = std.sys.Process.run_status(cmd)?
+        check_process(run)
+        assert run.stdout.contains("rc=0 v1=1 v2=2 counter=12")
+        // changing State's layout changes the sidecar hash, so the reloader rejects the image
+        let main_v3 = std.text.replace(main_v2, "pub struct State {\n    pub counter: u64\n}", "pub struct State {\n    pub counter: u64\n    pub extra: u64\n}")
+        let main_v3b = std.text.replace(main_v3, "State { counter: 10u64 }", "State { counter: 10u64, extra: 0u64 }")
+        std.sys.write_text("${fix}/main.blood", main_v3b)?
+        check_process(run_process("blood", blood_build_args("hotfix.hot_step", "../gen3.dylib", true), fix)?)
+        let g3_hash = read_sidecar_hash("${dir}/gen3.dylib") ?? ""
+        assert g3_hash.len() == 32u64 && g3_hash != host_hash
+        let why = sidecar_mismatch("${dir}/host", "${dir}/gen3.dylib")
+        assert why.contains("state ABI changed")
+        hemora.live.remove_tree_if_exists(dir)?
+    }
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "hemora.native"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler, .Process, .Env]
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep { name: "hemora.core" },
+        Dep { name: "hemora.live", caps: [.Fs, .Scheduler] },
+    ]
+    ffi: Ffi {
+        symbols: ["hemora_native_*"]
+        linux: Link {
+            c_sources: ["native_shim.c"]
+            libs: ["dl"]
+        }
+    }
+}

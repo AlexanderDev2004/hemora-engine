@@ -1,0 +1,79 @@
+namespace hemora.hotplay
+
+/// Bumped by hand or checked by hosts/tests to observe which hot image is active.
+pub const HOT_CODE_VERSION: u32 = 1u32
+
+/// Live simulation state owned by the host in a `std.hot` box. Both the host executable
+/// and every `--emit dylib` generation compile this same type; the compiler's
+/// `.state-abi.json` sidecar and `std.hot` box tag reject an image whose layout differs.
+pub struct PlayState {
+    pub world: hemora.core.World
+    pub code_graph: hemora.script.Graph
+    pub node_graph: hemora.script.Graph
+    pub tick: u64
+    pub time: f32
+}
+
+pub fn PlayState.new(
+    move world: hemora.core.World,
+    move code_graph: hemora.script.Graph,
+    move node_graph: hemora.script.Graph,
+) -> PlayState {
+    PlayState { world, code_graph, node_graph, tick: 0u64, time: 0.0 }
+}
+
+/// One fixed demo tick: world physics, arena bounce, Code graph, then Node Code graph.
+pub fn step_play(mut s: PlayState, dt: f32) {
+    s.world.step(dt)
+    s.world.bounce(math.Vec2.new(160.0, 90.0))
+    let _ = hemora.script.step(s.code_graph, mut s.world)
+    let _ = hemora.script.step(s.node_graph, mut s.world)
+    s.tick += 1u64
+    s.time += dt
+}
+
+/// Exported hot entry called by the host's `NativeCodeReloader` through the shared
+/// `std.hot` box. Returns the image version on success, 0 when the handle/type/layout is invalid.
+@export("hemora_hot_step")
+pub fn hemora_hot_step(state: u64, dt: f32) -> u64 {
+    let version = hemora_hot_version().to_u64()
+    match std.hot.try_with_box_mut<PlayState, u64>(state, { mut s => step_play(mut s, dt); version }) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+/// Exported marker so the host can report which hot image generation is active.
+@export("hemora_hot_version")
+pub fn hemora_hot_version() -> u32 {
+    HOT_CODE_VERSION
+}
+
+test "hotplay step advances world physics and both graphs" {
+    let w = hemora.core.World.new()
+    let e = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffffu32)
+    let idx = hemora.core.Entity.index(e).to_u64()
+    let code = hemora.script.Builder.new().op(.SetVel { entity: idx, vx: 30.0, vy: 0.0 }).build()
+    let node = hemora.script.Builder.new().op(.Move { entity: idx, dx: 2.0, dy: 0.0 }).build()
+    let s = PlayState.new(move w, move code, move node)
+    step_play(mut s, 1.0 / 60.0)
+    let p = s.world.position(0u32) ?? math.Vec2.ZERO
+    // Tick 1: physics runs before scripts set velocity, then Move adds 2.0.
+    assert std.f32.abs(p.x - 2.0) < 0.001
+    assert s.tick == 1u64 && s.time > 0.0
+    // Tick 2: velocity 30 * (1/60) = 0.5, then Move adds 2.0 again.
+    step_play(mut s, 1.0 / 60.0)
+    let p2 = s.world.position(0u32) ?? math.Vec2.ZERO
+    assert std.f32.abs(p2.x - 4.5) < 0.001
+    assert s.tick == 2u64
+    // the exported entry uses the same state box path
+    let h = match std.hot.try_box_new<PlayState>(s) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    assert hemora_hot_step(h, 1.0 / 60.0) == HOT_CODE_VERSION.to_u64()
+    assert hemora_hot_version() == HOT_CODE_VERSION
+    let s2 = std.hot.box_into_inner<PlayState>(h)
+    assert s2.tick == 3u64
+    assert hemora_hot_step(0u64, 1.0 / 60.0) == 0u64
+}

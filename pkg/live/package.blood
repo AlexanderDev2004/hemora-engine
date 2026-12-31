@@ -1,0 +1,10 @@
+Package {
+    name: "hemora.live"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep { name: "hemora.core" },
+        Dep { name: "hemora.script" },
+    ]
+}

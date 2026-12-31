@@ -58,6 +58,12 @@ pub fn Builder.build(move b: Builder) -> Graph {
     Graph { entry: 0u32, nodes: b.nodes }
 }
 
+/// Structural problems that make a graph unrunnable (entry, links, jump targets, positions).
+/// Returns an empty list when the graph is valid. Alias for `validate_graph`.
+pub fn validate(g: Graph) -> Vec<str> {
+    validate_graph(g)
+}
+
 /// Points `from`'s `next` at `to` (`-1` ends the chain). Out-of-range indices are rejected.
 pub fn set_next(mut g: Graph, from: u64, to: i64) -> bool {
     if from >= g.nodes.len() { return false }
@@ -414,6 +420,20 @@ pub fn unreachable_nodes(g: Graph) -> Vec<u64> {
         if !seen[i] { out.push(i) }
     }
     out
+}
+
+test "validate accepts well-formed graphs and reports bad links and entries" {
+    let good = Builder.new().op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 }).jump(0).build()
+    assert validate(good).len() == 0u64
+    let bad = Builder.new().op(.Jump { node: 9u32 }).build()
+    assert validate(bad).len() == 1u64
+    let bad_entry = Graph { entry: 4u32, nodes: [] }
+    assert validate(bad_entry).len() == 1u64
+    let bad_link = Builder.new().op(.Move { entity: 1u64, dx: 0.0, dy: 0.0 }).build()
+    let n = bad_link.nodes[0]
+    n.next = 5i64
+    bad_link.nodes[0] = n
+    assert validate(bad_link).len() == 1u64
 }
 
 test "builder links nodes linearly and jump loops" {

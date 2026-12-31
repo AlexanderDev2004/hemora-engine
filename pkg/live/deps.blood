@@ -1,0 +1,461 @@
+namespace hemora.live
+
+/// Version tag stored in persistent build caches. Bump it when artifact formats change
+/// so stale cache entries are rebuilt instead of trusted.
+pub const COMPILER_VERSION: str = "hemora.live/1"
+pub const CACHE_SCHEMA: u32 = 1u32
+
+@derive(Eq, Show)
+pub struct ShaderError {
+    pub message: str
+}
+
+priv fn shader_fail(message: str) -> ShaderError {
+    ShaderError { message: message.clone() }
+}
+
+/// BLAKE3 content hash rendered as 64 lowercase hex characters.
+pub fn content_hash(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+pub fn hash_text(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    content_hash(b.view_of())
+}
+
+/// Directory portion of a slash-separated path ("." when there is none).
+pub fn dir_name(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            if i == 0u64 { return "/" }
+            return path[0..i]
+        }
+    }
+    "."
+}
+
+/// Joins a directory and a relative path without normalizing the relative part.
+pub fn join_path(dir: str, rel: str) -> str {
+    if dir.len() == 0u64 || dir == "." { return rel.clone() }
+    if rel.len() > 0u64 && rel.byte(0u64) == '/' { return rel.clone() }
+    if dir.byte(dir.len() - 1u64) == '/' { return "${dir}${rel}" }
+    "${dir}/${rel}"
+}
+
+/// File extension after the last `.` (empty when absent).
+pub fn extension_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = path.byte(i)
+        if c == '/' { return "" }
+        if c == '.' { return path[i + 1u64..] }
+    }
+    ""
+}
+
+pub fn ends_with_str(text: str, suffix: str) -> bool {
+    if suffix.len() > text.len() { return false }
+    let off = text.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if text.byte(off + i) != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn vec_has_str(items: [str], value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value { return true }
+    }
+    false
+}
+
+/// Removes a directory tree when it exists (test/temporary cleanup helper).
+pub fn remove_tree_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        std.sys.Fs.remove_tree(path)?
+    }
+}
+
+/// Copies a list of owned strings.
+pub fn clone_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// A recorded file dependency edge: `path` depends on the files in `deps`.
+@derive(std.Json)
+pub struct DepEntry {
+    pub path: str
+    pub deps: Vec<str>
+}
+
+/// Dependency graph between source files (shaders and their includes, or any recorded
+/// build target and its inputs). Used to compute the transitive dirty set after a change.
+@derive(std.Json)
+pub struct DepGraph {
+    pub entries: Vec<DepEntry>
+}
+
+pub fn DepGraph.new() -> DepGraph {
+    DepGraph { entries: [] }
+}
+
+/// Records (or replaces) the dependency list for `path`.
+pub fn DepGraph.record(mut g: DepGraph, path: str, deps: Vec<str>) {
+    let clean: Vec<str> = []
+    for i in 0..deps.len() {
+        let d = deps[i]
+        if d != path && !vec_has_str(clean.view_of(), d) {
+            clean.push(d.clone())
+        }
+    }
+    for i in 0..g.entries.len() {
+        if g.entries[i].path == path {
+            g.entries[i] = DepEntry { path: path.clone(), deps: clean }
+            return
+        }
+    }
+    g.entries.push(DepEntry { path: path.clone(), deps: clean })
+}
+
+/// Direct dependencies recorded for `path`.
+pub fn DepGraph.dependencies(g: DepGraph, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..g.entries.len() {
+        if g.entries[i].path == path {
+            for k in 0..g.entries[i].deps.len() {
+                out.push(g.entries[i].deps[k].clone())
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Every path that depends on `changed`, including `changed` itself, in breadth-first
+/// order. Cycles in the recorded graph terminate because each path is reported once.
+pub fn DepGraph.affected(g: DepGraph, changed: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let queue: Vec<str> = []
+    queue.push(changed.clone())
+    out.push(changed.clone())
+    while queue.len() > 0u64 {
+        let cur = queue[0].clone()
+        let _ = queue.try_remove(0u64)
+        for i in 0..g.entries.len() {
+            let e = g.entries[i]
+            if vec_has_str(e.deps.view_of(), cur) {
+                if !vec_has_str(out.view_of(), e.path) {
+                    out.push(e.path.clone())
+                    queue.push(e.path.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Transitive dependency closure of `path` (excluding `path` itself).
+pub fn DepGraph.closure(g: DepGraph, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let queue: Vec<str> = []
+    for i in 0..g.entries.len() {
+        if g.entries[i].path == path {
+            for k in 0..g.entries[i].deps.len() {
+                let d = g.entries[i].deps[k].clone()
+                if !vec_has_str(out.view_of(), d) {
+                    out.push(d.clone())
+                    queue.push(d)
+                }
+            }
+        }
+    }
+    while queue.len() > 0u64 {
+        let cur = queue[0].clone()
+        let _ = queue.try_remove(0u64)
+        for i in 0..g.entries.len() {
+            if g.entries[i].path == cur {
+                for k in 0..g.entries[i].deps.len() {
+                    let d = g.entries[i].deps[k].clone()
+                    if !vec_has_str(out.view_of(), d) && d != path {
+                        out.push(d.clone())
+                        queue.push(d)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Preprocessed shader text plus the files it included and its content hash.
+pub struct ShaderSource {
+    pub source: str
+    pub deps: Vec<str>
+    pub hash: str
+}
+
+/// Extracts the quoted argument of a `#include "..."` line, if the line is an include.
+priv fn include_target(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("#include") { return .None }
+    let first = trimmed.find("\"") catch { std.NotFound { .. } => return .None }
+    let rest = trimmed[first + 1u64..]
+    let second = rest.find("\"") catch { std.NotFound { .. } => return .None }
+    .Some(rest[0..second].clone())
+}
+
+/// Expands `#include "file"` directives relative to the including file, recording every
+/// included path and rejecting include cycles and missing files.
+priv fn expand_includes_collect(
+    path: str,
+    text: str,
+    mut stack: Vec<str>,
+    mut deps: Vec<str>,
+    depth: u64,
+) -> str needs { std.sys.Fs } fails { ShaderError } {
+    if depth > 16u64 { fail shader_fail("shader include depth exceeds 16 at ${path}") }
+    if vec_has_str(stack.view_of(), path) {
+        fail shader_fail("shader include cycle at ${path}")
+    }
+    stack.push(path.clone())
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let inc = include_target(line)
+        if inc is .Some(rel) {
+            if rel.len() == 0u64 { fail shader_fail("empty shader include in ${path}") }
+            let target = join_path(dir_name(path), rel)
+            let bytes = std.sys.Fs.read(target) catch {
+                std.sys.IoError { .. } => fail shader_fail("missing shader include ${target} (from ${path})"),
+            }
+            let included = std.text.from_utf8(bytes) catch {
+                std.Malformed { .. } => fail shader_fail("shader include ${target} is not valid UTF-8"),
+            }
+            if !vec_has_str(deps.view_of(), target) {
+                deps.push(target.clone())
+            }
+            let expanded = expand_includes_collect(target, included, mut stack, mut deps, depth + 1u64)?
+            out.push_str(expanded)
+            out.push_byte(10u8)
+        } else {
+            out.push_str(line)
+            out.push_byte(10u8)
+        }
+    }
+    stack.truncate(stack.len() - 1u64)
+    out.to_str() catch { _ => fail shader_fail("shader source is not valid UTF-8") }
+}
+
+/// Lightweight WGSL sanity check before handing source to wgpu: balanced delimiters,
+/// no unresolved `#include`, and (when `require_entry` is true) at least one shader entry.
+/// Returns the first error message, or None when the source passes.
+pub fn validate_wgsl(source: str, require_entry: bool) -> Option<str> {
+    let braces: i64 = 0i64
+    let parens: i64 = 0i64
+    let brackets: i64 = 0i64
+    let i: u64 = 0u64
+    let in_line_comment = false
+    let in_block_comment = false
+    let in_string = false
+    let line_start = true
+    while i < source.len() {
+        let c = source.byte(i)
+        let next = if i + 1u64 < source.len() { source.byte(i + 1u64) } else { 0u8 }
+        if in_line_comment {
+            if c == 10u8 { in_line_comment = false }
+            i += 1u64
+            continue
+        }
+        if in_block_comment {
+            if c == '*' && next == '/' {
+                in_block_comment = false
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if in_string {
+            if c == '\\' && i + 1u64 < source.len() {
+                i += 2u64
+                continue
+            }
+            if c == '"' { in_string = false }
+            i += 1u64
+            continue
+        }
+        if c == '/' && next == '/' {
+            in_line_comment = true
+            i += 2u64
+            continue
+        }
+        if c == '/' && next == '*' {
+            in_block_comment = true
+            i += 2u64
+            continue
+        }
+        if c == '"' {
+            in_string = true
+            i += 1u64
+            continue
+        }
+        if c == '#' {
+            // any preprocessor directive left after preprocessing is an error
+            if source[i..].starts_with("#include") {
+                return .Some("unresolved #include in WGSL source")
+            }
+        }
+        if c == '{' { braces += 1i64 } else if c == '}' {
+            braces -= 1i64
+            if braces < 0i64 { return .Some("unmatched '}' in WGSL source") }
+        } else if c == '(' { parens += 1i64 } else if c == ')' {
+            parens -= 1i64
+            if parens < 0i64 { return .Some("unmatched ')' in WGSL source") }
+        } else if c == '[' { brackets += 1i64 } else if c == ']' {
+            brackets -= 1i64
+            if brackets < 0i64 { return .Some("unmatched ']' in WGSL source") }
+        }
+        let _ = line_start
+        i += 1u64
+    }
+    if in_block_comment { return .Some("unterminated block comment in WGSL source") }
+    if in_string { return .Some("unterminated string in WGSL source") }
+    if braces != 0i64 { return .Some("unclosed '{' in WGSL source") }
+    if parens != 0i64 { return .Some("unclosed '(' in WGSL source") }
+    if brackets != 0i64 { return .Some("unclosed '[' in WGSL source") }
+    if source.len() == 0u64 { return .Some("empty WGSL source") }
+    if require_entry {
+        if !source.contains("@vertex") && !source.contains("@fragment") && !source.contains("@compute") {
+            return .Some("WGSL source has no @vertex, @fragment, or @compute entry point")
+        }
+    }
+    .None
+}
+
+/// Preprocesses a shader's WGSL text: resolves `#include` directives, returns the expanded
+/// source, its include dependencies, and the BLAKE3 hash of the expanded source.
+pub fn preprocess_shader(path: str, text: str) -> ShaderSource needs { std.sys.Fs } fails { ShaderError } {
+    let stack: Vec<str> = []
+    let deps: Vec<str> = []
+    let expanded = expand_includes_collect(path, text, mut stack, mut deps, 0u64)?
+    ShaderSource { source: expanded.clone(), deps, hash: hash_text(expanded) }
+}
+
+/// Preprocesses a shader file, validates the result, and returns the expanded source.
+pub fn load_shader(path: str) -> ShaderSource needs { std.sys.Fs } fails { ShaderError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail shader_fail("cannot read shader ${path}"),
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail shader_fail("shader ${path} is not valid UTF-8"),
+    }
+    let pre = preprocess_shader(path, text)?
+    if validate_wgsl(pre.source, true) is .Some(err) {
+        fail shader_fail("${path}: ${err}")
+    }
+    pre
+}
+
+test "dependency graph reports transitive affected paths without looping" {
+    let g = DepGraph.new()
+    let d0: Vec<str> = []
+    let d1: Vec<str> = ["shaders/common.wgsl"]
+    let d2: Vec<str> = ["shaders/common.wgsl"]
+    let d3: Vec<str> = ["shaders/sprite.wgsl", "shaders/mesh.wgsl"]
+    g.record("shaders/common.wgsl", d0)
+    g.record("shaders/sprite.wgsl", d1)
+    g.record("shaders/mesh.wgsl", d2)
+    g.record("build/all", d3)
+    let a = g.affected("shaders/common.wgsl")
+    assert a.len() == 4u64
+    assert a[0] == "shaders/common.wgsl"
+    assert a.contains("shaders/sprite.wgsl") && a.contains("shaders/mesh.wgsl") && a.contains("build/all")
+    // direct dependencies and closure
+    assert g.dependencies("shaders/sprite.wgsl").len() == 1u64
+    let c = g.closure("build/all")
+    assert c.len() == 3u64 && c.contains("shaders/common.wgsl")
+    // replacing an entry does not duplicate it
+    g.record("shaders/sprite.wgsl", d2)
+    assert g.entries.len() == 4u64
+    assert g.dependencies("shaders/sprite.wgsl").len() == 1u64
+    // a cycle terminates
+    let d4: Vec<str> = ["a"]
+    g.record("b", d4)
+    let d5: Vec<str> = ["b"]
+    g.record("a", d5)
+    assert g.affected("a").len() >= 2u64
+}
+
+test "shader preprocessing expands includes, tracks deps, and detects cycles" {
+    provide { std.sys.Host } {
+    std.sys.Fs.make_dir_all("out/live_test/shaders")?
+    let common = "fn tint(base: vec4f, c: vec4f) -> vec4f { return base * c; }\n"
+    let wb = std.bytes.Bytes.new()
+    wb.push_str(common)
+    std.sys.Fs.write("out/live_test/shaders/common.wgsl", std.bytes.Bytes.into_vec(wb))?
+    let main_src = "#include \"common.wgsl\"\n@fragment\nfn fs_main() -> @location(0) vec4f { return tint(vec4f(1.0), vec4f(0.5)); }\n"
+    let mb = std.bytes.Bytes.new()
+    mb.push_str(main_src)
+    std.sys.Fs.write("out/live_test/shaders/main.wgsl", std.bytes.Bytes.into_vec(mb))?
+    let pre = load_shader("out/live_test/shaders/main.wgsl")?
+    assert pre.deps.len() == 1u64 && pre.deps[0] == "out/live_test/shaders/common.wgsl"
+    assert pre.source.contains("fn tint")
+    assert pre.hash.len() == 64u64
+    // changing the included file changes the expanded source hash
+    let wb2 = std.bytes.Bytes.new()
+    wb2.push_str("fn tint(base: vec4f, c: vec4f) -> vec4f { return base * c * 1.0; }\n")
+    std.sys.Fs.write("out/live_test/shaders/common.wgsl", std.bytes.Bytes.into_vec(wb2))?
+    let pre2 = load_shader("out/live_test/shaders/main.wgsl")?
+    assert pre2.hash != pre.hash
+    // cycle detection
+    let cyc_a = "#include \"b.wgsl\"\n@fragment\nfn f() -> @location(0) vec4f { return vec4f(1.0); }\n"
+    let cyc_b = "#include \"a.wgsl\"\nfn g() {}\n"
+    let ab = std.bytes.Bytes.new(); ab.push_str(cyc_a)
+    std.sys.Fs.write("out/live_test/shaders/a.wgsl", std.bytes.Bytes.into_vec(ab))?
+    let bb = std.bytes.Bytes.new(); bb.push_str(cyc_b)
+    std.sys.Fs.write("out/live_test/shaders/b.wgsl", std.bytes.Bytes.into_vec(bb))?
+    let failed = try { let _ = load_shader("out/live_test/shaders/a.wgsl")?; false } catch { ShaderError { .. } => true }
+    assert failed
+    // missing include is rejected
+    let missing = "#include \"nope.wgsl\"\n@fragment\nfn f() -> @location(0) vec4f { return vec4f(1.0); }\n"
+    let xb = std.bytes.Bytes.new(); xb.push_str(missing)
+    std.sys.Fs.write("out/live_test/shaders/missing.wgsl", std.bytes.Bytes.into_vec(xb))?
+    let failed2 = try { let _ = load_shader("out/live_test/shaders/missing.wgsl")?; false } catch { ShaderError { .. } => true }
+    assert failed2
+    std.sys.Fs.remove_tree("out/live_test")?
+    }
+}
+
+test "wgsl validation catches unbalanced delimiters and missing entries" {
+    assert validate_wgsl("@fragment fn f() -> @location(0) vec4f { return vec4f(1.0); }", true) is .None
+    assert validate_wgsl("fn f() { return; ", true) is .Some(_)
+    assert validate_wgsl("fn f() { return; }", true) is .Some(_)
+    assert validate_wgsl("fn f() { return; }", false) is .None
+    assert validate_wgsl("@fragment fn f() { return \"unterminated; }", true) is .Some(_)
+    assert validate_wgsl("#include \"x.wgsl\"\n@fragment fn f() {}", true) is .Some(_)
+    // comments and strings do not confuse delimiter counting
+    assert validate_wgsl("@fragment fn f() { // } (\n let s = \"})\"; return; }", true) is .None
+}
+
+test "path helpers split directories and extensions" {
+    assert dir_name("a/b/c.wgsl") == "a/b"
+    assert dir_name("c.wgsl") == "."
+    assert dir_name("/x") == "/"
+    assert join_path(".", "x") == "x"
+    assert join_path("a", "b") == "a/b"
+    assert join_path("/", "b") == "/b"
+    assert extension_of("a/b.wgsl") == "wgsl"
+    assert extension_of("a/b") == ""
+    assert ends_with_str("hello.wgsl", ".wgsl") && !ends_with_str("hi", ".wgsl")
+}

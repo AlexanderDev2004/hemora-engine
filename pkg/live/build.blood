@@ -1,0 +1,1158 @@
+namespace hemora.live
+
+/// Result of compiling a Node Code graph JSON into its runtime graph and HGR1 binary asset.
+pub struct GraphCompile {
+    pub ok: bool
+    pub error: str
+    pub graph: hemora.script.Graph
+    pub bytes: Vec<u8>
+    pub hash: str
+}
+
+pub fn empty_graph() -> hemora.script.Graph {
+    hemora.script.Graph { entry: 0u32, nodes: [] }
+}
+
+/// Compiles graph JSON text: decodes, validates entry/links/jumps, and packs HGR1.
+pub fn compile_graph_text(text: str) -> GraphCompile {
+    let g = std.json.decode<hemora.script.Graph>(text) catch {
+        std.json.Bad { .. } => {
+            return GraphCompile { ok: false, error: "invalid graph JSON", graph: empty_graph(), bytes: [], hash: "" }
+        },
+    }
+    let errors = hemora.script.validate(g)
+    if errors.len() > 0u64 {
+        return GraphCompile { ok: false, error: errors[0].clone(), graph: empty_graph(), bytes: [], hash: "" }
+    }
+    let bytes = hemora.script.encode_binary(g)
+    let hash = content_hash(bytes.view_of())
+    GraphCompile { ok: true, error: "", graph: g, bytes, hash }
+}
+
+pub fn compile_graph_file(path: str) -> GraphCompile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            return GraphCompile { ok: false, error: "cannot read ${path}", graph: empty_graph(), bytes: [], hash: "" }
+        },
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => {
+            return GraphCompile { ok: false, error: "${path} is not valid UTF-8", graph: empty_graph(), bytes: [], hash: "" }
+        },
+    }
+    compile_graph_text(text)
+}
+
+/// Result of preprocessing/validating a WGSL shader (with its include dependencies).
+pub struct ShaderCompile {
+    pub ok: bool
+    pub error: str
+    pub source: str
+    pub deps: Vec<str>
+    pub hash: str
+}
+
+pub fn compile_shader_text(path: str, text: str) -> ShaderCompile needs { std.sys.Fs } {
+    let pre = preprocess_shader(path, text) catch {
+        ShaderError { message } => {
+            return ShaderCompile { ok: false, error: message, source: "", deps: [], hash: "" }
+        },
+    }
+    if validate_wgsl(pre.source, true) is .Some(err) {
+        return ShaderCompile { ok: false, error: "${path}: ${err}", source: "", deps: [], hash: "" }
+    }
+    ShaderCompile { ok: true, error: "", source: pre.source, deps: pre.deps, hash: pre.hash }
+}
+
+pub fn compile_shader_file(path: str) -> ShaderCompile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return ShaderCompile { ok: false, error: "cannot read shader ${path}", source: "", deps: [], hash: "" },
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return ShaderCompile { ok: false, error: "shader ${path} is not valid UTF-8", source: "", deps: [], hash: "" },
+    }
+    compile_shader_text(path, text)
+}
+
+/// Result of decoding a PNG texture into RGBA8.
+pub struct TextureCompile {
+    pub ok: bool
+    pub error: str
+    pub image: Option<hemora.core.Image>
+    pub width: u32
+    pub height: u32
+    pub hash: str
+}
+
+pub fn compile_texture_bytes(bytes: [u8]) -> TextureCompile {
+    let img = hemora.core.decode_png(bytes) catch {
+        hemora.core.PngError { message } => {
+            return TextureCompile { ok: false, error: message, image: .None, width: 0u32, height: 0u32, hash: "" }
+        },
+    }
+    let artifact = encode_image_artifact(img)
+    let hash = content_hash(artifact.view_of())
+    TextureCompile { ok: true, error: "", image: .Some(img), width: artifact_width(artifact.view_of()), height: artifact_height(artifact.view_of()), hash }
+}
+
+pub fn compile_texture_file(path: str) -> TextureCompile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return TextureCompile { ok: false, error: "cannot read texture ${path}", image: .None, width: 0u32, height: 0u32, hash: "" },
+    }
+    compile_texture_bytes(bytes.view_of())
+}
+
+/// Result of parsing an OBJ mesh.
+pub struct MeshCompile {
+    pub ok: bool
+    pub error: str
+    pub mesh: Option<hemora.core.Mesh>
+    pub hash: str
+}
+
+pub fn compile_mesh_text(text: str) -> MeshCompile {
+    let mesh = hemora.core.parse_obj(text) catch {
+        hemora.core.ObjError { message } => {
+            return MeshCompile { ok: false, error: message, mesh: .None, hash: "" }
+        },
+    }
+    let artifact = encode_mesh_artifact(mesh)
+    let hash = content_hash(artifact.view_of())
+    MeshCompile { ok: true, error: "", mesh: .Some(mesh), hash }
+}
+
+pub fn compile_mesh_file(path: str) -> MeshCompile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return MeshCompile { ok: false, error: "cannot read mesh ${path}", mesh: .None, hash: "" },
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return MeshCompile { ok: false, error: "mesh ${path} is not valid UTF-8", mesh: .None, hash: "" },
+    }
+    compile_mesh_text(text)
+}
+
+// ---- Binary artifact formats for the persistent cache ----
+
+priv fn push_f32_bits(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Texture artifact: `[u32 width][u32 height][rgba8 bytes]`.
+pub fn encode_image_artifact(img: hemora.core.Image) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(img.width)
+    b.push_u32_le(img.height)
+    b.push_bytes(img.rgba.view_of())
+    std.bytes.Bytes.into_vec(b)
+}
+
+pub fn artifact_width(bytes: [u8]) -> u32 {
+    if bytes.len() < 8u64 { return 0u32 }
+    std.bytes.load_u32_le(bytes, 0u64)
+}
+
+pub fn artifact_height(bytes: [u8]) -> u32 {
+    if bytes.len() < 8u64 { return 0u32 }
+    std.bytes.load_u32_le(bytes, 4u64)
+}
+
+pub fn decode_image_artifact(bytes: [u8]) -> Option<hemora.core.Image> {
+    if bytes.len() < 8u64 { return .None }
+    let w = std.bytes.load_u32_le(bytes, 0u64)
+    let h = std.bytes.load_u32_le(bytes, 4u64)
+    let want = w.to_u64() * h.to_u64() * 4u64
+    if want > 268_435_456u64 || bytes.len() != 8u64 + want { return .None }
+    let rgba: Vec<u8> = []
+    let i: u64 = 8u64
+    while i < bytes.len() {
+        rgba.push(bytes[i])
+        i += 1u64
+    }
+    .Some(hemora.core.Image { width: w, height: h, rgba })
+}
+
+/// Mesh artifact: `[u32 vertex_count][u32 index_count][vertices: 8*f32][indices: u32]`.
+pub fn encode_mesh_artifact(mesh: hemora.core.Mesh) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(mesh.vertices.len().to_u32())
+    b.push_u32_le(mesh.indices.len().to_u32())
+    for i in 0..mesh.vertices.len() {
+        let v = mesh.vertices[i]
+        push_f32_bits(mut b, v.x)
+        push_f32_bits(mut b, v.y)
+        push_f32_bits(mut b, v.z)
+        push_f32_bits(mut b, v.nx)
+        push_f32_bits(mut b, v.ny)
+        push_f32_bits(mut b, v.nz)
+        push_f32_bits(mut b, v.u)
+        push_f32_bits(mut b, v.v)
+    }
+    for i in 0..mesh.indices.len() {
+        b.push_u32_le(mesh.indices[i])
+    }
+    std.bytes.Bytes.into_vec(b)
+}
+
+priv fn f32_at(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+}
+
+pub fn decode_mesh_artifact(bytes: [u8]) -> Option<hemora.core.Mesh> {
+    if bytes.len() < 8u64 { return .None }
+    let vc = std.bytes.load_u32_le(bytes, 0u64).to_u64()
+    let ic = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    let need = 8u64 + vc * 32u64 + ic * 4u64
+    if vc > 4_000_000u64 || ic > 12_000_000u64 || bytes.len() != need { return .None }
+    let vertices: Vec<hemora.core.MeshVertex> = []
+    let pos: u64 = 8u64
+    for i in 0..vc {
+        let o = pos + i * 32u64
+        vertices.push(hemora.core.MeshVertex {
+            x: f32_at(bytes, o),
+            y: f32_at(bytes, o + 4u64),
+            z: f32_at(bytes, o + 8u64),
+            nx: f32_at(bytes, o + 12u64),
+            ny: f32_at(bytes, o + 16u64),
+            nz: f32_at(bytes, o + 20u64),
+            u: f32_at(bytes, o + 24u64),
+            v: f32_at(bytes, o + 28u64),
+        })
+    }
+    let indices: Vec<u32> = []
+    let ibase = pos + vc * 32u64
+    for i in 0..ic {
+        indices.push(std.bytes.load_u32_le(bytes, ibase + i * 4u64))
+    }
+    .Some(hemora.core.Mesh { vertices, indices })
+}
+
+// ---- Incremental compiler with persistent build cache ----
+
+/// A build target: `kind` is `graph`, `shader`, `texture`, or `mesh`; `path` is its source.
+@derive(std.Json)
+pub struct BuildTarget {
+    pub kind: str
+    pub path: str
+}
+
+pub fn target_key(t: BuildTarget) -> str {
+    "${t.kind}:${t.path}"
+}
+
+@derive(std.Json)
+pub struct BuildDiagnostic {
+    pub target: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct BuildReport {
+    pub compiled: u64
+    pub skipped: u64
+    pub failed: u64
+    pub cache_hits: u64
+    pub errors: Vec<BuildDiagnostic>,
+    pub keys: Vec<str>,
+}
+
+pub struct BuildOptions {
+    pub cache_file: str
+    pub artifacts_dir: str
+    pub force: bool
+}
+
+pub fn BuildOptions.new(cache_dir: str) -> BuildOptions {
+    BuildOptions {
+        cache_file: join_path(cache_dir, "build-cache.json"),
+        artifacts_dir: join_path(cache_dir, "artifacts"),
+        force: false,
+    }
+}
+
+/// Incremental compiler owning an in-memory view of the persistent build cache.
+pub struct IncrementalCompiler {
+    pub options: BuildOptions
+    pub cache: BuildCache
+    pub builds: u64
+    pub compiled_total: u64
+    pub skipped_total: u64
+}
+
+pub fn IncrementalCompiler.new(cache_dir: str) -> IncrementalCompiler needs { std.sys.Fs } {
+    let options = BuildOptions.new(cache_dir)
+    let cache = BuildCache.load(options.cache_file)
+    IncrementalCompiler { options, cache, builds: 0u64, compiled_total: 0u64, skipped_total: 0u64 }
+}
+
+pub fn IncrementalCompiler.cache_dir(c: IncrementalCompiler) -> str {
+    dir_name(c.options.cache_file)
+}
+
+priv fn artifact_ext(kind: str) -> str {
+    if kind == "graph" { "hgr" } else if kind == "shader" { "wgsl" } else if kind == "texture" { "tex" } else if kind == "mesh" { "mesh" } else { "bin" }
+}
+
+pub fn artifact_path_for(artifacts_dir: str, kind: str, hash: str) -> str {
+    join_path(artifacts_dir, "${kind}_${hash}.${artifact_ext(kind)}")
+}
+
+priv fn write_artifact(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(path)
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn read_artifact(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(bytes)
+}
+
+priv fn clone_str_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn artifact_len_of(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    st.len
+}
+
+/// Builds every target, skipping those whose source, dependencies, compiler version, and
+/// cached artifact all still match. Returns compiled/skipped/failed counts and diagnostics.
+pub fn IncrementalCompiler.build(mut c: IncrementalCompiler, targets: Vec<BuildTarget>) -> BuildReport needs { std.sys.Fs } {
+    let report = BuildReport { compiled: 0u64, skipped: 0u64, failed: 0u64, cache_hits: 0u64, errors: [], keys: [] }
+    for ti in 0..targets.len() {
+        let t = targets[ti]
+        let key = target_key(t)
+        report.keys.push(key.clone())
+        let bytes = std.sys.Fs.read(t.path) catch {
+            std.sys.IoError { .. } => {
+                report.failed += 1u64
+                report.errors.push(BuildDiagnostic { target: key.clone(), error: "cannot read ${t.path}" })
+                continue
+            },
+        }
+        let source_hash = content_hash(bytes.view_of())
+        let text: str = ""
+        if t.kind != "texture" {
+            text = std.text.from_utf8(bytes) catch {
+                std.Malformed { .. } => {
+                    report.failed += 1u64
+                    report.errors.push(BuildDiagnostic { target: key.clone(), error: "${t.path} is not valid UTF-8" })
+                    continue
+                },
+            }
+        }
+        // Discover dependencies (shader includes, or previously recorded deps).
+        let dep_paths: Vec<str> = []
+        let dep_ok = true
+        if t.kind == "shader" {
+            let pre = preprocess_shader(t.path, text) catch {
+                ShaderError { message } => {
+                    report.failed += 1u64
+                    report.errors.push(BuildDiagnostic { target: key.clone(), error: message })
+                    dep_ok = false
+                    ShaderSource { source: "", deps: [], hash: "" }
+                },
+            }
+            if !dep_ok { continue }
+            for i in 0..pre.deps.len() {
+                dep_paths.push(pre.deps[i].clone())
+            }
+        } else {
+            let old = c.cache.deps.dependencies(t.path)
+            for i in 0..old.len() {
+                dep_paths.push(old[i].clone())
+            }
+        }
+        let dep_stamps: Vec<DepStamp> = []
+        for i in 0..dep_paths.len() {
+            match stamp_file(dep_paths[i]) {
+                .Some(st) => dep_stamps.push(st),
+                .None => {
+                    // A missing dependency invalidates freshness and will fail on compile.
+                },
+            }
+        }
+        // Cache lookup: source hash + dependency hashes + compiler version + artifact integrity.
+        if !c.options.force {
+            if c.cache.lookup(key) is .Some(entry) {
+                if entry.kind == t.kind && entry_fresh(entry, source_hash, dep_stamps) {
+                    if hash_file(entry.artifact_path) is .Some(ah) && ah == entry.output_hash {
+                        report.skipped += 1u64
+                        report.cache_hits += 1u64
+                        c.skipped_total += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        // Compile by kind.
+        let ok = false
+        let error: str = ""
+        let out_bytes: Vec<u8> = []
+        let out_hash: str = ""
+        let meta: str = ""
+        let out_kind = t.kind
+        if out_kind == "graph" {
+            let r = compile_graph_text(text)
+            if r.ok {
+                ok = true
+                out_bytes = r.bytes
+                out_hash = r.hash.clone()
+                meta = "${r.graph.nodes.len()} nodes"
+            } else {
+                error = r.error.clone()
+            }
+        } else if out_kind == "shader" {
+            let r = compile_shader_text(t.path, text)
+            if r.ok {
+                ok = true
+                let b = std.bytes.Bytes.new()
+                b.push_str(r.source)
+                out_bytes = std.bytes.Bytes.into_vec(b)
+                out_hash = r.hash.clone()
+                meta = "${r.deps.len()} includes"
+            } else {
+                error = r.error.clone()
+            }
+        } else if out_kind == "texture" {
+            let r = compile_texture_bytes(bytes.view_of())
+            if r.ok {
+                ok = true
+                out_bytes = encode_image_artifact(r.image ?? hemora.core.Image { width: 0u32, height: 0u32, rgba: [] })
+                out_hash = r.hash.clone()
+                meta = "${r.width}x${r.height}"
+            } else {
+                error = r.error.clone()
+            }
+        } else if out_kind == "mesh" {
+            let r = compile_mesh_text(text)
+            if r.ok {
+                ok = true
+                out_bytes = encode_mesh_artifact(r.mesh ?? hemora.core.Mesh { vertices: [], indices: [] })
+                out_hash = r.hash.clone()
+                let mv = match r.mesh {
+                    .Some(m) => m.vertices.len(),
+                    .None => 0u64,
+                }
+                meta = "${mv}v"
+            } else {
+                error = r.error.clone()
+            }
+        } else {
+            error = "unknown build target kind: ${out_kind}"
+        }
+        if !ok {
+            report.failed += 1u64
+            report.errors.push(BuildDiagnostic { target: key.clone(), error: error.clone() })
+            continue
+        }
+        let apath = artifact_path_for(c.options.artifacts_dir, t.kind, out_hash)
+        if !write_artifact(apath, out_bytes) {
+            report.failed += 1u64
+            report.errors.push(BuildDiagnostic { target: key.clone(), error: "cannot write cache artifact ${apath}" })
+            continue
+        }
+        c.cache.put(CacheEntry {
+            key: key.clone(),
+            kind: t.kind.clone(),
+            source: t.path.clone(),
+            source_hash,
+            deps: dep_stamps,
+            compiler_version: COMPILER_VERSION.clone(),
+            output_hash: out_hash.clone(),
+            artifact_path: apath.clone(),
+            artifact_len: artifact_len_of(apath),
+            meta,
+        })
+        c.cache.deps.record(t.path, clone_str_vec(dep_paths))
+        report.compiled += 1u64
+        c.compiled_total += 1u64
+    }
+    let _ = c.cache.save(c.options.cache_file)
+    c.builds += 1u64
+    report
+}
+
+// ---- Convenience single-target compile APIs (load cached artifact on hit) ----
+
+pub struct CompiledGraph {
+    pub ok: bool
+    pub error: str
+    pub graph: hemora.script.Graph
+    pub bytes: Vec<u8>
+    pub hash: str
+    pub cached: bool
+}
+
+pub struct CompiledShader {
+    pub ok: bool
+    pub error: str
+    pub source: str
+    pub deps: Vec<str>
+    pub hash: str
+    pub cached: bool
+}
+
+pub struct CompiledTexture {
+    pub ok: bool
+    pub error: str
+    pub image: Option<hemora.core.Image>
+    pub width: u32
+    pub height: u32
+    pub hash: str
+    pub cached: bool
+}
+
+pub struct CompiledMesh {
+    pub ok: bool
+    pub error: str
+    pub mesh: Option<hemora.core.Mesh>
+    pub hash: str
+    pub cached: bool
+}
+
+priv fn single_target(kind: str, path: str) -> Vec<BuildTarget> {
+    let targets: Vec<BuildTarget> = []
+    targets.push(BuildTarget { kind: kind.clone(), path: path.clone() })
+    targets
+}
+
+priv fn report_error(r: BuildReport) -> str {
+    if r.errors.len() > 0u64 { return r.errors[0].error.clone() }
+    "compile failed"
+}
+
+pub fn IncrementalCompiler.compile_graph(mut c: IncrementalCompiler, path: str) -> CompiledGraph needs { std.sys.Fs } {
+    let report = c.build(single_target("graph", path))
+    if report.failed > 0u64 {
+        return CompiledGraph { ok: false, error: report_error(report), graph: empty_graph(), bytes: [], hash: "", cached: false }
+    }
+    let key = "graph:${path}"
+    let entry = match c.cache.lookup(key) {
+        .Some(e) => e,
+        .None => return CompiledGraph { ok: false, error: "missing cache entry", graph: empty_graph(), bytes: [], hash: "", cached: false },
+    }
+    let bytes = match read_artifact(entry.artifact_path) {
+        .Some(b) => b,
+        .None => return CompiledGraph { ok: false, error: "missing cached artifact", graph: empty_graph(), bytes: [], hash: "", cached: false },
+    }
+    let graph = hemora.script.decode_binary(bytes.view_of()) catch {
+        hemora.script.GraphError { message } => {
+            return CompiledGraph { ok: false, error: message, graph: empty_graph(), bytes: [], hash: "", cached: false }
+        },
+    }
+    CompiledGraph { ok: true, error: "", graph, bytes, hash: entry.output_hash.clone(), cached: report.skipped > 0u64 }
+}
+
+pub fn IncrementalCompiler.compile_shader(mut c: IncrementalCompiler, path: str) -> CompiledShader needs { std.sys.Fs } {
+    let report = c.build(single_target("shader", path))
+    if report.failed > 0u64 {
+        return CompiledShader { ok: false, error: report_error(report), source: "", deps: [], hash: "", cached: false }
+    }
+    let key = "shader:${path}"
+    let entry = match c.cache.lookup(key) {
+        .Some(e) => e,
+        .None => return CompiledShader { ok: false, error: "missing cache entry", source: "", deps: [], hash: "", cached: false },
+    }
+    let bytes = match read_artifact(entry.artifact_path) {
+        .Some(b) => b,
+        .None => return CompiledShader { ok: false, error: "missing cached artifact", source: "", deps: [], hash: "", cached: false },
+    }
+    let source = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return CompiledShader { ok: false, error: "cached shader is not UTF-8", source: "", deps: [], hash: "", cached: false },
+    }
+    let deps: Vec<str> = []
+    for i in 0..entry.deps.len() {
+        deps.push(entry.deps[i].path.clone())
+    }
+    CompiledShader { ok: true, error: "", source, deps, hash: entry.output_hash.clone(), cached: report.skipped > 0u64 }
+}
+
+pub fn IncrementalCompiler.compile_texture(mut c: IncrementalCompiler, path: str) -> CompiledTexture needs { std.sys.Fs } {
+    let report = c.build(single_target("texture", path))
+    if report.failed > 0u64 {
+        return CompiledTexture { ok: false, error: report_error(report), image: .None, width: 0u32, height: 0u32, hash: "", cached: false }
+    }
+    let key = "texture:${path}"
+    let entry = match c.cache.lookup(key) {
+        .Some(e) => e,
+        .None => return CompiledTexture { ok: false, error: "missing cache entry", image: .None, width: 0u32, height: 0u32, hash: "", cached: false },
+    }
+    let bytes = match read_artifact(entry.artifact_path) {
+        .Some(b) => b,
+        .None => return CompiledTexture { ok: false, error: "missing cached artifact", image: .None, width: 0u32, height: 0u32, hash: "", cached: false },
+    }
+    let w = artifact_width(bytes.view_of())
+    let h = artifact_height(bytes.view_of())
+    match decode_image_artifact(bytes.view_of()) {
+        .Some(img) => CompiledTexture { ok: true, error: "", image: .Some(img), width: w, height: h, hash: entry.output_hash.clone(), cached: report.skipped > 0u64 },
+        .None => CompiledTexture { ok: false, error: "corrupt cached texture artifact", image: .None, width: 0u32, height: 0u32, hash: "", cached: false },
+    }
+}
+
+pub fn IncrementalCompiler.compile_mesh(mut c: IncrementalCompiler, path: str) -> CompiledMesh needs { std.sys.Fs } {
+    let report = c.build(single_target("mesh", path))
+    if report.failed > 0u64 {
+        return CompiledMesh { ok: false, error: report_error(report), mesh: .None, hash: "", cached: false }
+    }
+    let key = "mesh:${path}"
+    let entry = match c.cache.lookup(key) {
+        .Some(e) => e,
+        .None => return CompiledMesh { ok: false, error: "missing cache entry", mesh: .None, hash: "", cached: false },
+    }
+    let bytes = match read_artifact(entry.artifact_path) {
+        .Some(b) => b,
+        .None => return CompiledMesh { ok: false, error: "missing cached artifact", mesh: .None, hash: "", cached: false },
+    }
+    match decode_mesh_artifact(bytes.view_of()) {
+        .Some(mesh) => CompiledMesh { ok: true, error: "", mesh: .Some(mesh), hash: entry.output_hash.clone(), cached: report.skipped > 0u64 },
+        .None => CompiledMesh { ok: false, error: "corrupt cached mesh artifact", mesh: .None, hash: "", cached: false },
+    }
+}
+
+// ---- Project target discovery ----
+
+/// Files directly in `dir` whose name ends with `suffix` (sorted by name).
+pub fn scan_dir_files(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind is .File && ends_with_str(e.name, suffix) {
+            out.push(join_path(dir, e.name))
+        }
+    }
+    out
+}
+
+/// True when WGSL text defines an entry point (include-only files are not targets).
+pub fn is_shader_entry_text(text: str) -> bool {
+    text.contains("@vertex") || text.contains("@fragment") || text.contains("@compute")
+}
+
+/// Discovers graph, shader, texture, and mesh targets under a repository root using the
+/// engine's conventions (`shaders/*.wgsl`, `examples/demo/assets/*`, `examples/editor/assets/*`).
+pub fn project_targets(root: str) -> Vec<BuildTarget> needs { std.sys.Fs } {
+    let targets: Vec<BuildTarget> = []
+    let graph = join_path(root, "examples/demo/assets/patrol.json")
+    if std.sys.Fs.exists(graph) catch { std.sys.IoError { .. } => false } {
+        targets.push(BuildTarget { kind: "graph", path: graph })
+    }
+    let shader_dir = join_path(root, "shaders")
+    let shaders = scan_dir_files(shader_dir, ".wgsl")
+    for i in 0..shaders.len() {
+        let text = std.sys.Fs.read_text(shaders[i]) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if is_shader_entry_text(text) {
+            targets.push(BuildTarget { kind: "shader", path: shaders[i].clone() })
+        }
+    }
+    let asset_dirs = [join_path(root, "examples/demo/assets"), join_path(root, "examples/editor/assets")]
+    for d in 0..asset_dirs.len() {
+        let pngs = scan_dir_files(asset_dirs[d], ".png")
+        for i in 0..pngs.len() {
+            targets.push(BuildTarget { kind: "texture", path: pngs[i].clone() })
+        }
+        let objs = scan_dir_files(asset_dirs[d], ".obj")
+        for i in 0..objs.len() {
+            targets.push(BuildTarget { kind: "mesh", path: objs[i].clone() })
+        }
+    }
+    targets
+}
+
+// ---- Background compilation (OS thread, polled from the main loop) ----
+
+pub struct BackgroundJob {
+    pub kind: str
+    pub path: str
+    pub cache_dir: str
+    pub targets: Vec<BuildTarget>
+    pub force: bool
+    pub generation: u64
+}
+
+/// Uniform result of any background job. The main thread polls `BackgroundCompiler`,
+/// joins finished work, and applies the new graph/shader/texture/mesh on a tick boundary.
+pub struct BackgroundOutcome {
+    pub kind: str
+    pub path: str
+    pub cache_dir: str
+    pub generation: u64
+    pub ok: bool
+    pub error: str
+    pub cached: bool
+    pub source_hash: str
+    pub graph: Option<hemora.script.Graph>
+    pub graph_bytes: Vec<u8>
+    pub graph_hash: str
+    pub shader_source: str
+    pub shader_deps: Vec<str>
+    pub shader_hash: str
+    pub image: Option<hemora.core.Image>
+    pub image_width: u32
+    pub image_height: u32
+    pub mesh: Option<hemora.core.Mesh>
+    pub hash: str
+    pub report: BuildReport
+}
+
+pub fn empty_outcome(kind: str, path: str, cache_dir: str, generation: u64, error: str) -> BackgroundOutcome {
+    BackgroundOutcome {
+        kind: kind.clone(),
+        path: path.clone(),
+        cache_dir: cache_dir.clone(),
+        generation,
+        ok: false,
+        error: error.clone(),
+        cached: false,
+        source_hash: "",
+        graph: .None,
+        graph_bytes: [],
+        graph_hash: "",
+        shader_source: "",
+        shader_deps: [],
+        shader_hash: "",
+        image: .None,
+        image_width: 0u32,
+        image_height: 0u32,
+        mesh: .None,
+        hash: "",
+        report: BuildReport { compiled: 0u64, skipped: 0u64, failed: 1u64, cache_hits: 0u64, errors: [], keys: [] },
+    }
+}
+
+priv fn empty_report() -> BuildReport {
+    BuildReport { compiled: 0u64, skipped: 0u64, failed: 0u64, cache_hits: 0u64, errors: [], keys: [] }
+}
+
+pub fn run_background_job(move job: BackgroundJob) -> BackgroundOutcome needs { std.sys.Fs } {
+    let c = IncrementalCompiler.new(job.cache_dir)
+    let src_hash: str = match hash_file(job.path) {
+        .Some(h) => h,
+        .None => "",
+    }
+    if job.kind == "graph" {
+        let r = c.compile_graph(job.path)
+        if !r.ok { return empty_outcome("graph", job.path, job.cache_dir, job.generation, r.error) }
+        return BackgroundOutcome {
+            kind: "graph",
+            path: job.path,
+            cache_dir: job.cache_dir,
+            generation: job.generation,
+            ok: true,
+            error: "",
+            cached: r.cached,
+            source_hash: src_hash.clone(),
+            graph: .Some(r.graph),
+            graph_bytes: r.bytes,
+            graph_hash: r.hash,
+            shader_source: "",
+            shader_deps: [],
+            shader_hash: "",
+            image: .None,
+            image_width: 0u32,
+            image_height: 0u32,
+            mesh: .None,
+            hash: "",
+            report: empty_report(),
+        }
+    }
+    if job.kind == "shader" {
+        let r = c.compile_shader(job.path)
+        if !r.ok { return empty_outcome("shader", job.path, job.cache_dir, job.generation, r.error) }
+        return BackgroundOutcome {
+            kind: "shader",
+            path: job.path,
+            cache_dir: job.cache_dir,
+            generation: job.generation,
+            ok: true,
+            error: "",
+            cached: r.cached,
+            source_hash: src_hash.clone(),
+            graph: .None,
+            graph_bytes: [],
+            graph_hash: "",
+            shader_source: r.source,
+            shader_deps: r.deps,
+            shader_hash: r.hash,
+            image: .None,
+            image_width: 0u32,
+            image_height: 0u32,
+            mesh: .None,
+            hash: "",
+            report: empty_report(),
+        }
+    }
+    if job.kind == "texture" {
+        let r = c.compile_texture(job.path)
+        if !r.ok { return empty_outcome("texture", job.path, job.cache_dir, job.generation, r.error) }
+        return BackgroundOutcome {
+            kind: "texture",
+            path: job.path,
+            cache_dir: job.cache_dir,
+            generation: job.generation,
+            ok: true,
+            error: "",
+            cached: r.cached,
+            source_hash: src_hash.clone(),
+            graph: .None,
+            graph_bytes: [],
+            graph_hash: "",
+            shader_source: "",
+            shader_deps: [],
+            shader_hash: "",
+            image: r.image,
+            image_width: r.width,
+            image_height: r.height,
+            mesh: .None,
+            hash: r.hash,
+            report: empty_report(),
+        }
+    }
+    if job.kind == "mesh" {
+        let r = c.compile_mesh(job.path)
+        if !r.ok { return empty_outcome("mesh", job.path, job.cache_dir, job.generation, r.error) }
+        return BackgroundOutcome {
+            kind: "mesh",
+            path: job.path,
+            cache_dir: job.cache_dir,
+            generation: job.generation,
+            ok: true,
+            error: "",
+            cached: r.cached,
+            source_hash: src_hash.clone(),
+            graph: .None,
+            graph_bytes: [],
+            graph_hash: "",
+            shader_source: "",
+            shader_deps: [],
+            shader_hash: "",
+            image: .None,
+            image_width: 0u32,
+            image_height: 0u32,
+            mesh: r.mesh,
+            hash: r.hash,
+            report: empty_report(),
+        }
+    }
+    let report = c.build(job.targets)
+    let ok = report.failed == 0u64
+    let error = if report.errors.len() > 0u64 { report.errors[0].error.clone() } else { "" }
+    BackgroundOutcome {
+        kind: "build",
+        path: job.path,
+        cache_dir: job.cache_dir,
+        generation: job.generation,
+        ok,
+        error,
+        cached: report.skipped > 0u64,
+        source_hash: src_hash.clone(),
+        graph: .None,
+        graph_bytes: [],
+        graph_hash: "",
+        shader_source: "",
+        shader_deps: [],
+        shader_hash: "",
+        image: .None,
+        image_width: 0u32,
+        image_height: 0u32,
+        mesh: .None,
+        hash: "",
+        report,
+    }
+}
+
+/// Background compiler: owns at most one OS thread and a pending job queue. Linear because
+/// it owns a joinable thread; consume it with `close(move bg)` (or `defer bg.close()`).
+pub struct BackgroundCompiler {
+    pub cache_dir: str
+    pub queue: Vec<BackgroundJob>
+    pub thread: Option<std.sys.Thread<BackgroundOutcome>>
+    pub completed: Vec<BackgroundOutcome>
+    pub next_generation: u64
+    pub started: u64
+    pub finished: u64
+}
+
+pub fn BackgroundCompiler.new(cache_dir: str) -> BackgroundCompiler {
+    BackgroundCompiler {
+        cache_dir: cache_dir.clone(),
+        queue: [],
+        thread: .None,
+        completed: [],
+        next_generation: 1u64,
+        started: 0u64,
+        finished: 0u64,
+    }
+}
+
+pub fn BackgroundCompiler.busy(b: BackgroundCompiler) -> bool {
+    b.thread is .Some(_) || b.queue.len() > 0u64
+}
+
+/// Submits a compile job; identical pending jobs for the same kind/path are coalesced.
+pub fn BackgroundCompiler.submit(
+    mut b: BackgroundCompiler,
+    kind: str,
+    path: str,
+    move targets: Vec<BuildTarget>,
+    force: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Threads } {
+    let gen = b.next_generation
+    b.next_generation += 1u64
+    // Drop older pending work for the same target (latest file contents win).
+    let keep: Vec<BackgroundJob> = []
+    while b.queue.len() > 0u64 {
+        match b.queue.try_remove(0u64) {
+            .Some(j) => {
+                if !(j.kind == kind && j.path == path) {
+                    keep.push(j)
+                }
+            },
+            .None => break,
+        }
+    }
+    b.queue = keep
+    b.queue.push(BackgroundJob {
+        kind: kind.clone(),
+        path: path.clone(),
+        cache_dir: b.cache_dir.clone(),
+        targets,
+        force,
+        generation: gen,
+    })
+    b.pump()
+    gen
+}
+
+priv fn BackgroundCompiler.pump(mut b: BackgroundCompiler) needs { std.sys.Fs, std.sys.Threads } {
+    if b.thread is .Some(_) { return }
+    if b.queue.len() == 0u64 { return }
+    let job = match b.queue.try_remove(0u64) {
+        .Some(j) => j,
+        .None => return,
+    }
+    let spawned = std.sys.Thread.spawn(job, std.sys.Thread.Options {}, { move j => run_background_job(move j) })
+    match spawned {
+        .Ok(th) => {
+            let old = move b.thread
+            b.thread = .Some(th)
+            match old {
+                .Some(oth) => { let _ = std.sys.Thread.join(move oth) },
+                .None => {},
+            }
+            b.started += 1u64
+        },
+        .Err(_) => {
+            b.completed.push(empty_outcome("error", "", b.cache_dir, 0u64, "background thread spawn failed"))
+        },
+    }
+}
+
+/// Non-blocking poll: joins a finished worker, queues its outcome, and starts the next job.
+/// Returns true when a job finished during this poll.
+pub fn BackgroundCompiler.poll(mut b: BackgroundCompiler) -> bool needs { std.sys.Fs, std.sys.Threads } {
+    let finished = match b.thread {
+        .Some(th) => std.sys.Thread.is_finished(th),
+        .None => false,
+    }
+    if !finished { return false }
+    let t = std.mem.take(mut b.thread)
+    match t {
+        .Some(th) => {
+            let outcome = std.sys.Thread.join(move th)
+            b.completed.push(outcome)
+            b.finished += 1u64
+        },
+        .None => {},
+    }
+    b.pump()
+    true
+}
+
+/// Removes and returns all finished outcomes (does not block).
+pub fn BackgroundCompiler.drain(mut b: BackgroundCompiler) -> Vec<BackgroundOutcome> needs { std.sys.Fs, std.sys.Threads } {
+    let _ = b.poll()
+    let out: Vec<BackgroundOutcome> = []
+    while b.completed.len() > 0u64 {
+        match b.completed.try_remove(0u64) {
+            .Some(o) => out.push(o),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Blocks until every queued job has completed and returns all outcomes in order.
+pub fn BackgroundCompiler.wait_all(mut b: BackgroundCompiler) -> Vec<BackgroundOutcome> needs { std.sys.Fs, std.sys.Threads } {
+    while b.queue.len() > 0u64 || b.thread is .Some(_) {
+        if b.thread is .None { b.pump() }
+        let t = std.mem.take(mut b.thread)
+        match t {
+            .Some(th) => {
+                let outcome = std.sys.Thread.join(move th)
+                b.completed.push(outcome)
+                b.finished += 1u64
+            },
+            .None => {},
+        }
+    }
+    let out: Vec<BackgroundOutcome> = []
+    while b.completed.len() > 0u64 {
+        match b.completed.try_remove(0u64) {
+            .Some(o) => out.push(o),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Joins any active worker and returns remaining completed outcomes; consumes the compiler.
+pub fn BackgroundCompiler.close(move b: BackgroundCompiler) -> Vec<BackgroundOutcome> {
+    let BackgroundCompiler { cache_dir: _, queue: _, thread, completed, next_generation: _, started: _, finished: _ } = b
+    match thread {
+        .Some(th) => { let _ = std.sys.Thread.join(move th) },
+        .None => {},
+    }
+    completed
+}
+
+test "incremental compiler compiles once and hits the persistent cache" {
+    provide { std.sys.Host } {
+        remove_tree_if_exists("out/live_build_test")?
+        std.sys.Fs.make_dir_all("out/live_build_test/assets")?
+        let graph_json = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":97,\"dx\":2.0,\"dy\":0.0}},\"next\":1},{\"op\":{\"Jump\":{\"node\":0}},\"next\":-1}]}"
+        let gb = std.bytes.Bytes.new(); gb.push_str(graph_json)
+        std.sys.Fs.write("out/live_build_test/patrol.json", std.bytes.Bytes.into_vec(gb))?
+        // copy a tiny PNG (use existing demo asset)
+        let png = std.sys.Fs.read("examples/demo/assets/circle.png")?
+        std.sys.Fs.write("out/live_build_test/assets/circle.png", png)?
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+        let ob = std.bytes.Bytes.new(); ob.push_str(obj)
+        std.sys.Fs.write("out/live_build_test/assets/tri.obj", std.bytes.Bytes.into_vec(ob))?
+        let shader = "@fragment\nfn fs_main() -> @location(0) vec4f { return vec4f(1.0); }\n"
+        let sb = std.bytes.Bytes.new(); sb.push_str(shader)
+        std.sys.Fs.write("out/live_build_test/tri.wgsl", std.bytes.Bytes.into_vec(sb))?
+        let targets: Vec<BuildTarget> = []
+        targets.push(BuildTarget { kind: "graph", path: "out/live_build_test/patrol.json" })
+        targets.push(BuildTarget { kind: "texture", path: "out/live_build_test/assets/circle.png" })
+        targets.push(BuildTarget { kind: "mesh", path: "out/live_build_test/assets/tri.obj" })
+        targets.push(BuildTarget { kind: "shader", path: "out/live_build_test/tri.wgsl" })
+        let c = IncrementalCompiler.new("out/live_build_test/cache")
+        let r1 = c.build(targets)
+        assert r1.compiled == 4u64 && r1.skipped == 0u64 && r1.failed == 0u64
+        // a fresh compiler over the same cache skips all unchanged targets
+        let c2 = IncrementalCompiler.new("out/live_build_test/cache")
+        let targets2: Vec<BuildTarget> = []
+        targets2.push(BuildTarget { kind: "graph", path: "out/live_build_test/patrol.json" })
+        targets2.push(BuildTarget { kind: "texture", path: "out/live_build_test/assets/circle.png" })
+        targets2.push(BuildTarget { kind: "mesh", path: "out/live_build_test/assets/tri.obj" })
+        targets2.push(BuildTarget { kind: "shader", path: "out/live_build_test/tri.wgsl" })
+        let r2 = c2.build(targets2)
+        assert r2.compiled == 0u64 && r2.skipped == 4u64 && r2.cache_hits == 4u64 && r2.failed == 0u64
+        // changing one source invalidates only that target
+        let gb2 = std.bytes.Bytes.new(); gb2.push_str("{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":97,\"dx\":3.0,\"dy\":0.0}},\"next\":-1}]}")
+        std.sys.Fs.write("out/live_build_test/patrol.json", std.bytes.Bytes.into_vec(gb2))?
+        let targets3: Vec<BuildTarget> = []
+        targets3.push(BuildTarget { kind: "graph", path: "out/live_build_test/patrol.json" })
+        targets3.push(BuildTarget { kind: "mesh", path: "out/live_build_test/assets/tri.obj" })
+        let r3 = c2.build(targets3)
+        assert r3.compiled == 1u64 && r3.skipped == 1u64
+        let cg = c2.compile_graph("out/live_build_test/patrol.json")
+        assert cg.ok && cg.cached && cg.graph.nodes.len() == 1u64
+        assert cg.graph.nodes[0].op is .Move { dx, .. } && dx == 3.0
+        // corrupting a cached artifact forces a rebuild
+        let entry = c2.cache.lookup("mesh:out/live_build_test/assets/tri.obj") ?? CacheEntry {
+            key: "", kind: "", source: "", source_hash: "", deps: [], compiler_version: "", output_hash: "", artifact_path: "", artifact_len: 0u64, meta: "",
+        }
+        let bad = std.bytes.Bytes.new(); bad.push_str("corrupt")
+        std.sys.Fs.write(entry.artifact_path, std.bytes.Bytes.into_vec(bad))?
+        let targets4: Vec<BuildTarget> = []
+        targets4.push(BuildTarget { kind: "mesh", path: "out/live_build_test/assets/tri.obj" })
+        let r4 = c2.build(targets4)
+        assert r4.compiled == 1u64 && r4.skipped == 0u64
+        // invalid graph reports a diagnostic without corrupting the cache
+        let gb3 = std.bytes.Bytes.new(); gb3.push_str("{\"entry\":0,\"nodes\":[{\"op\":{\"Jump\":{\"node\":9}},\"next\":-1}]}")
+        std.sys.Fs.write("out/live_build_test/patrol.json", std.bytes.Bytes.into_vec(gb3))?
+        let targets5: Vec<BuildTarget> = []
+        targets5.push(BuildTarget { kind: "graph", path: "out/live_build_test/patrol.json" })
+        let r5 = c2.build(targets5)
+        assert r5.failed == 1u64 && r5.compiled == 0u64 && r5.errors.len() == 1u64
+        remove_tree_if_exists("out/live_build_test")?
+    }
+}
+
+test "shader include changes invalidate the cached shader" {
+    provide { std.sys.Host } {
+        remove_tree_if_exists("out/live_shader_cache")?
+        std.sys.Fs.make_dir_all("out/live_shader_cache/shaders")?
+        let common = "fn tint(x: vec4f) -> vec4f { return x; }\n"
+        let cb = std.bytes.Bytes.new(); cb.push_str(common)
+        std.sys.Fs.write("out/live_shader_cache/shaders/common.wgsl", std.bytes.Bytes.into_vec(cb))?
+        let entry = "#include \"common.wgsl\"\n@fragment\nfn fs_main() -> @location(0) vec4f { return tint(vec4f(1.0)); }\n"
+        let eb = std.bytes.Bytes.new(); eb.push_str(entry)
+        std.sys.Fs.write("out/live_shader_cache/shaders/main.wgsl", std.bytes.Bytes.into_vec(eb))?
+        let c = IncrementalCompiler.new("out/live_shader_cache/cache")
+        let r1 = c.compile_shader("out/live_shader_cache/shaders/main.wgsl")
+        assert r1.ok && !r1.cached && r1.deps.len() == 1u64
+        let r2 = c.compile_shader("out/live_shader_cache/shaders/main.wgsl")
+        assert r2.ok && r2.cached
+        // changing the included file invalidates the shader even though main.wgsl is unchanged
+        let common2 = "fn tint(x: vec4f) -> vec4f { return x * 0.5; }\n"
+        let cb2 = std.bytes.Bytes.new(); cb2.push_str(common2)
+        std.sys.Fs.write("out/live_shader_cache/shaders/common.wgsl", std.bytes.Bytes.into_vec(cb2))?
+        let r3 = c.compile_shader("out/live_shader_cache/shaders/main.wgsl")
+        assert r3.ok && !r3.cached
+        assert r3.source.contains("0.5")
+        // a broken include is reported and keeps the previous good cache entry
+        let entry_bad = "#include \"missing.wgsl\"\n@fragment\nfn fs_main() -> @location(0) vec4f { return vec4f(1.0); }\n"
+        let eb2 = std.bytes.Bytes.new(); eb2.push_str(entry_bad)
+        std.sys.Fs.write("out/live_shader_cache/shaders/main.wgsl", std.bytes.Bytes.into_vec(eb2))?
+        let r4 = c.compile_shader("out/live_shader_cache/shaders/main.wgsl")
+        assert !r4.ok && r4.error.contains("missing shader include")
+        remove_tree_if_exists("out/live_shader_cache")?
+    }
+}
+
+test "background compiler runs a graph job off the main thread" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        remove_tree_if_exists("out/live_bg_test")?
+        std.sys.Fs.make_dir_all("out/live_bg_test")?
+        let json = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":97,\"dx\":4.0,\"dy\":0.0}},\"next\":-1}]}"
+        let b = std.bytes.Bytes.new(); b.push_str(json)
+        std.sys.Fs.write("out/live_bg_test/g.json", std.bytes.Bytes.into_vec(b))?
+        let bg = BackgroundCompiler.new("out/live_bg_test/cache")
+        defer { let _ = bg.close() }
+        let gen = bg.submit("graph", "out/live_bg_test/g.json", [], false)
+        assert gen == 1u64
+        let outcomes = bg.wait_all()
+        assert outcomes.len() == 1u64
+        let o = outcomes[0]
+        assert o.ok && o.kind == "graph" && o.generation == 1u64
+        assert o.graph is .Some(g) && g.nodes.len() == 1u64
+        assert o.graph_hash.len() == 64u64
+        // the job persisted the build cache for the next run
+        let c = IncrementalCompiler.new("out/live_bg_test/cache")
+        let r = c.compile_graph("out/live_bg_test/g.json")
+        assert r.ok && r.cached
+        remove_tree_if_exists("out/live_bg_test")?
+    }
+}

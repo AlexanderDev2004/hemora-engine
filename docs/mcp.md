@@ -23,6 +23,10 @@ scripts/package-release.sh hemora.mcp.main out/release/hemora_mcp
 | `preview_simulate` | optional `mode` (`2d` default or `3d`), `path`, `ticks` (default 60, max 3600), `dt` (default 1/60) | Runs the headless 2D sprite preview or 3D physics preview with the graph and returns entity 97 state, sprite samples, or 3D actor positions, velocities, rotation quaternions, angular velocity, and tint. |
 | `localization_lookup` | `path`, optional `locale`, `key` | Loads a `{locale: {key: text}}` table, optionally switches locale, returns the translated key (with default-locale fallback) or lists locales and key count. |
 | `console_read` | optional `path` (default `out/hemora_console.log`), `limit` (default 200, max 2000) | Reads the Hemora editor console log — errors, warnings, and info messages — returning the last `limit` lines. Use it to see what the editor reported (invalid field values, graph validation errors, save failures, actions taken) and fix the cause with `graph_edit`. |
+| `live_build` | optional `root` (default `.`), `cache_dir` (default `<root>/.hemora/cache`), `force` (default false) | Runs the incremental build pipeline over graph JSON, WGSL shaders (with `#include` preprocessing), PNG textures, and OBJ meshes; returns targets, compiled/skipped/failed counts, cache hits, and diagnostics. |
+| `live_deps` | `cache_dir` (default `.hemora/cache`), `changed` | Reads the persisted dependency graph and reports affected targets, direct dependencies, and transitive closure for a changed source file. |
+| `live_shader` | `path` | Preprocesses a WGSL file (resolving `#include` dependencies), validates it, and returns `valid`, `hash`, `deps`, and `error`. |
+| `live_state_info` | `path` | Inspects a persistent runtime snapshot: schema, fingerprint, graph path/hash, tick/time, entity counts, and asset/shader stamps. |
 
 Node kinds and fields: `Move {entity, dx, dy}`, `SetVel {entity, vx, vy}`, `SetColor {entity, color}`, `Spawn {x, y, vx, vy, tex, color}`, `Despawn {entity}`, `Jump {node}`.
 
@@ -109,3 +113,7 @@ The editor writes its Console messages to `out/hemora_console.log` (one line per
 - `preview_simulate` runs the same `Preview`/`Preview3D` physics as the editor's play preview, including 2D angular motion and 3D quaternion rotation, friction, and rolling.
 - The server exposes tools only (no resources or prompts), reads only files you name, and executes no shell commands.
 - `console_read` reads a plain-text file; it does not talk to a running editor. Run the editor (or `--selftest` / `--headless`) first so the log exists.
+
+## Live development pipeline
+
+`live_build` compiles the repository's conventional targets (`examples/demo/assets/patrol.json`, entry WGSL files in `shaders/`, and PNG/OBJ assets in the demo/editor asset folders) into `<cache_dir>/artifacts/` and `<cache_dir>/build-cache.json`. A second call with unchanged inputs reports `compiled: 0` and `skipped == targets` (`cache_hits`). Changing an included shader invalidates only the entry shaders that include it, which `live_deps` shows. See [docs/live.md](live.md) for the full architecture, runtime snapshot format, and CLI flags (`--live` is the default for windowed demo/editor runs; `--no-live` disables it).

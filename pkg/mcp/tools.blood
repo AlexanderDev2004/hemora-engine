@@ -565,6 +565,129 @@ priv fn tool_console_read(args: std.json.Cursor) -> ToolResult needs { std.sys.F
     ok_json(j.finish())
 }
 
+// ---- Live pipeline tools: incremental build cache, dependencies, shaders, state ----
+
+priv fn tool_live_build(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let root = arg_str(args, "root", ".")
+    let cache_arg = arg_str(args, "cache_dir", "")
+    let cache_dir = if cache_arg.len() > 0u64 {
+        cache_arg
+    } else if root == "." {
+        ".hemora/cache"
+    } else {
+        "${root}/.hemora/cache"
+    }
+    let force = arg_bool(args, "force", false)
+    let c = hemora.live.IncrementalCompiler.new(cache_dir)
+    c.options.force = force
+    let targets = hemora.live.project_targets(root)
+    let target_count = targets.len()
+    let report = c.build(targets)
+    let j = Json.new()
+    j.raw("{"); j.key("root"); j.str(root)
+    j.raw(","); j.key("cache_dir"); j.str(cache_dir)
+    j.raw(","); j.key("force"); j.bool(force)
+    j.raw(","); j.key("targets"); j.uint(target_count)
+    j.raw(","); j.key("compiled"); j.uint(report.compiled)
+    j.raw(","); j.key("skipped"); j.uint(report.skipped)
+    j.raw(","); j.key("failed"); j.uint(report.failed)
+    j.raw(","); j.key("cache_hits"); j.uint(report.cache_hits)
+    j.raw(","); j.key("errors"); j.raw("[")
+    for i in 0..report.errors.len() {
+        if i > 0u64 { j.raw(",") }
+        j.raw("{"); j.key("target"); j.str(report.errors[i].target)
+        j.raw(","); j.key("error"); j.str(report.errors[i].error)
+        j.raw("}")
+    }
+    j.raw("]}")
+    ok_json(j.finish())
+}
+
+priv fn tool_live_deps(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let cache_arg = arg_str(args, "cache_dir", "")
+    let cache_dir = if cache_arg.len() > 0u64 { cache_arg } else { ".hemora/cache" }
+    let changed = arg_str(args, "changed", "")
+    if changed.len() == 0u64 {
+        return err_text("live_deps requires 'changed' (a source path)")
+    }
+    let cache_path = hemora.live.join_path(cache_dir, "build-cache.json")
+    let cache = hemora.live.BuildCache.load(cache_path)
+    let affected = cache.deps.affected(changed)
+    let deps = cache.deps.dependencies(changed)
+    let closure = cache.deps.closure(changed)
+    let j = Json.new()
+    j.raw("{"); j.key("cache_dir"); j.str(cache_dir)
+    j.raw(","); j.key("changed"); j.str(changed)
+    j.raw(","); j.key("entries"); j.uint(cache.entries.len())
+    j.raw(","); j.key("affected"); j.str_array(affected)
+    j.raw(","); j.key("dependencies"); j.str_array(deps)
+    j.raw(","); j.key("closure"); j.str_array(closure)
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+priv fn tool_live_shader(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let path = arg_str(args, "path", "")
+    if path.len() == 0u64 {
+        return err_text("live_shader requires 'path'")
+    }
+    let r = hemora.live.compile_shader_file(path)
+    let j = Json.new()
+    j.raw("{"); j.key("path"); j.str(path)
+    j.raw(","); j.key("valid"); j.bool(r.ok)
+    j.raw(","); j.key("hash"); j.str(r.hash)
+    j.raw(","); j.key("deps"); j.str_array(r.deps)
+    j.raw(","); j.key("error"); j.str(r.error)
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+priv fn tool_live_state_info(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let path = arg_str(args, "path", "")
+    if path.len() == 0u64 {
+        return err_text("live_state_info requires 'path'")
+    }
+    match hemora.live.RuntimeSnapshot.load(path) {
+        .Some(s) => {
+            let alive: u64 = 0u64
+            for i in 0..s.world.entities.len() {
+                if s.world.entities[i].alive { alive += 1u64 }
+            }
+            let asset_list: Vec<str> = []
+            for i in 0..s.assets.len() {
+                asset_list.push("${s.assets[i].path}=${s.assets[i].hash}")
+            }
+            let shader_list: Vec<str> = []
+            for i in 0..s.shaders.len() {
+                shader_list.push("${s.shaders[i].path}=${s.shaders[i].hash}")
+            }
+            let j = Json.new()
+            j.raw("{"); j.key("path"); j.str(path)
+            j.raw(","); j.key("found"); j.bool(true)
+            j.raw(","); j.key("schema"); j.uint(s.schema.to_u64())
+            j.raw(","); j.key("fingerprint"); j.str(s.fingerprint)
+            j.raw(","); j.key("graph_path"); j.str(s.graph_path)
+            j.raw(","); j.key("graph_hash"); j.str(s.graph_hash)
+            j.raw(","); j.key("tick"); j.uint(s.tick)
+            j.raw(","); j.key("time"); j.num(s.time)
+            j.raw(","); j.key("entities"); j.uint(s.world.entities.len())
+            j.raw(","); j.key("alive"); j.uint(alive)
+            j.raw(","); j.key("assets"); j.str_array(asset_list)
+            j.raw(","); j.key("shaders"); j.str_array(shader_list)
+            j.raw(","); j.key("extra_len"); j.uint(s.extra.len())
+            j.raw("}")
+            ok_json(j.finish())
+        },
+        .None => {
+            let j = Json.new()
+            j.raw("{"); j.key("path"); j.str(path)
+            j.raw(","); j.key("found"); j.bool(false)
+            j.raw("}")
+            ok_json(j.finish())
+        },
+    }
+}
+
 // ---- Static engine/component information ----
 
 pub const COMPONENTS_JSON: str = """
@@ -592,7 +715,7 @@ priv fn tool_hemora_info() -> ToolResult {
     j.raw("{"); j.key("name"); j.str("Hemora")
     j.raw(","); j.key("version"); j.str("0.1.0")
     j.raw(","); j.key("language"); j.str("Blood 0.0.28 AOT native (LLVM)")
-    j.raw(","); j.key("packages"); j.raw("[\"hemora.core\",\"hemora.gpu\",\"hemora.sdl\",\"hemora.script\",\"hemora.components\",\"hemora.editor\",\"hemora.demo\",\"hemora.editorapp\",\"hemora.mcp\"]")
+    j.raw(","); j.key("packages"); j.raw("[\"hemora.core\",\"hemora.gpu\",\"hemora.sdl\",\"hemora.script\",\"hemora.components\",\"hemora.live\",\"hemora.hotplay\",\"hemora.native\",\"hemora.editor\",\"hemora.demo\",\"hemora.editorapp\",\"hemora.mcp\"]")
     j.raw(","); j.key("script_ops"); j.raw("[\"Move\",\"SetVel\",\"SetColor\",\"Spawn\",\"Despawn\",\"Jump\"]")
     j.raw(","); j.key("physics"); j.raw("{\"2d\":{\"rotation\":true,\"angular_velocity\":\"rad/s\",\"impulse\":\"apply_impulse(index,jx,jy,rx,ry)\",\"torque\":\"apply_torque(index,torque,dt)\"},\"3d\":{")
     j.key("gravity"); j.num(hemora.editor.PREVIEW3D_GRAVITY)
@@ -607,7 +730,7 @@ priv fn tool_hemora_info() -> ToolResult {
     j.raw(","); j.key("hero_max_velocity"); j.num(hemora.editor.PREVIEW3D_HERO_MAX_VEL)
     j.raw("}}")
     j.raw(","); j.key("components"); j.raw("[\"input\",\"events\",\"effects\",\"localization\",\"camera_rig\",\"animation\",\"timer\",\"random\"]")
-    j.raw(","); j.key("mcp_tools"); j.raw("[\"hemora_info\",\"components_list\",\"graph_inspect\",\"graph_validate\",\"graph_edit\",\"graph_pack\",\"preview_simulate\",\"localization_lookup\",\"console_read\"]")
+    j.raw(","); j.key("mcp_tools"); j.raw("[\"hemora_info\",\"components_list\",\"graph_inspect\",\"graph_validate\",\"graph_edit\",\"graph_pack\",\"preview_simulate\",\"localization_lookup\",\"console_read\",\"live_build\",\"live_deps\",\"live_shader\",\"live_state_info\"]")
     j.raw(","); j.key("commands"); j.raw("{\"test\":\"blood test\",\"check\":\"blood check\",\"editor\":\"blood build hemora.editorapp.main -o out/hemora_editor\",\"mcp\":\"blood build hemora.mcp.main -o out/hemora_mcp\",\"pack_graph\":\"out/hemora_editor --pack-graph in.json out.hgr\",\"release\":\"scripts/package-release.sh hemora.demo.main out/release/hemora_demo\"}")
     j.raw("}")
     ok_json(j.finish())
@@ -624,5 +747,9 @@ pub fn call_tool(name: str, args: std.json.Cursor) -> ToolResult needs { std.sys
     if name == "preview_simulate" { return tool_preview_simulate(args) }
     if name == "localization_lookup" { return tool_localization_lookup(args) }
     if name == "console_read" { return tool_console_read(args) }
+    if name == "live_build" { return tool_live_build(args) }
+    if name == "live_deps" { return tool_live_deps(args) }
+    if name == "live_shader" { return tool_live_shader(args) }
+    if name == "live_state_info" { return tool_live_state_info(args) }
     err_text("unknown tool: ${name}")
 }

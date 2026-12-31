@@ -100,9 +100,9 @@ pub fn RenderPipeline.close(p: RenderPipeline) needs { Wgpu } {
     Wgpu.wgpuRenderPipelineRelease(p)
 }
 
-/// Builds the textured sprite pipeline for one color-target format.
-pub fn create_sprite_pipeline_for(device: Device, format: u32, layout: BindGroupLayout) -> RenderPipeline needs { Wgpu, WgpuShim } {
-    let module = WgpuShim.spike_wgpu_create_shader_module(device, hemora.core.SPRITE_WGSL, hemora.core.SPRITE_WGSL.len())
+/// Builds the textured sprite pipeline from arbitrary WGSL source (shader hot reload).
+pub fn create_sprite_pipeline_from_source(device: Device, format: u32, layout: BindGroupLayout, source: str) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    let module = WgpuShim.spike_wgpu_create_shader_module(device, source, source.len())
     let attrs = [
         VertexAttr { format: VERTEX_FORMAT_FLOAT32X2, offset: 0u64, shader_location: 0u32 },
         VertexAttr { format: VERTEX_FORMAT_FLOAT32X2, offset: 8u64, shader_location: 1u32 },
@@ -113,20 +113,40 @@ pub fn create_sprite_pipeline_for(device: Device, format: u32, layout: BindGroup
     pipeline
 }
 
+/// Builds the textured sprite pipeline for one color-target format.
+pub fn create_sprite_pipeline_for(device: Device, format: u32, layout: BindGroupLayout) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    create_sprite_pipeline_from_source(device, format, layout, hemora.core.SPRITE_WGSL)
+}
+
 pub fn Gpu.create_sprite_pipeline(g: Gpu, format: u32) -> RenderPipeline needs { Wgpu, WgpuShim } {
     create_sprite_pipeline_for(g.device, format, g.layout)
 }
 
-/// Builds the textured 3D mesh pipeline (depth-tested, scene uniform + material textures) for one color format.
-pub fn create_mesh_pipeline_for(device: Device, color_format: u32, scene_layout: BindGroupLayout, material_layout: BindGroupLayout) -> RenderPipeline needs { Wgpu, WgpuShim } {
-    let module = WgpuShim.spike_wgpu_create_shader_module(device, hemora.core.MESH_WGSL, hemora.core.MESH_WGSL.len())
+/// Builds a sprite pipeline from supplied WGSL source using this GPU's device/layout.
+pub fn Gpu.create_sprite_pipeline_from_source(g: Gpu, format: u32, source: str) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    create_sprite_pipeline_from_source(g.device, format, g.layout, source)
+}
+
+/// Builds the textured 3D mesh pipeline from arbitrary WGSL source (shader hot reload).
+pub fn create_mesh_pipeline_from_source(device: Device, color_format: u32, scene_layout: BindGroupLayout, material_layout: BindGroupLayout, source: str) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    let module = WgpuShim.spike_wgpu_create_shader_module(device, source, source.len())
     let pipeline = WgpuShim.spike_wgpu_create_mesh_pipeline(device, module, color_format, TEXTURE_FORMAT_DEPTH32_FLOAT, scene_layout, material_layout)
     Wgpu.wgpuShaderModuleRelease(module)
     pipeline
 }
 
+/// Builds the textured 3D mesh pipeline (depth-tested, scene uniform + material textures) for one color format.
+pub fn create_mesh_pipeline_for(device: Device, color_format: u32, scene_layout: BindGroupLayout, material_layout: BindGroupLayout) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    create_mesh_pipeline_from_source(device, color_format, scene_layout, material_layout, hemora.core.MESH_WGSL)
+}
+
 pub fn Gpu.create_mesh_pipeline(g: Gpu, color_format: u32) -> RenderPipeline needs { Wgpu, WgpuShim } {
     create_mesh_pipeline_for(g.device, color_format, g.mesh_layout, g.material_layout)
+}
+
+/// Builds a mesh pipeline from supplied WGSL source using this GPU's device/layouts.
+pub fn Gpu.create_mesh_pipeline_from_source(g: Gpu, color_format: u32, source: str) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    create_mesh_pipeline_from_source(g.device, color_format, g.mesh_layout, g.material_layout, source)
 }
 
 /// GPU buffers for one mesh (32-byte vertices, u32 indices).
@@ -792,6 +812,25 @@ pub fn Renderer.gpu(r: Renderer) -> Gpu {
     r.gpu
 }
 
+/// Swaps in a freshly compiled sprite pipeline from new WGSL source, releasing the old
+/// pipeline. Call at a frame boundary so in-flight work finishes before the swap.
+pub fn Renderer.reload_sprite_shader(mut r: Renderer, source: str) -> bool needs { Wgpu, WgpuShim } {
+    let next = create_sprite_pipeline_from_source(r.gpu.device, r.format, r.gpu.layout, source)
+    let old = r.pipeline
+    r.pipeline = next
+    Wgpu.wgpuRenderPipelineRelease(old)
+    true
+}
+
+/// Swaps in a freshly compiled 3D mesh pipeline from new WGSL source, releasing the old one.
+pub fn Renderer.reload_mesh_shader(mut r: Renderer, source: str) -> bool needs { Wgpu, WgpuShim } {
+    let next = create_mesh_pipeline_from_source(r.gpu.device, r.format, r.gpu.mesh_layout, r.gpu.material_layout, source)
+    let old = r.mesh_pipeline
+    r.mesh_pipeline = next
+    Wgpu.wgpuRenderPipelineRelease(old)
+    true
+}
+
 /// Uploads an RGBA8 image using the renderer's GPU device.
 pub fn Renderer.create_texture(r: Renderer, rgba: [u8], w: u32, h: u32) -> Option<GpuTexture> needs { Wgpu, WgpuShim } {
     r.gpu.create_texture(rgba, w, h)
@@ -986,4 +1025,46 @@ pub fn Renderer.close(move r: Renderer) needs { Wgpu } {
     Wgpu.wgpuRenderPipelineRelease(mesh_pipeline)
     Wgpu.wgpuSurfaceRelease(surface)
     gpu.close()
+}
+
+test "shader source hot swap replaces the sprite pipeline output" {
+    provide { Wgpu, WgpuShim } {
+        let gpu = match Gpu.init_headless() {
+            .Some(g) => g,
+            .None => return,
+        }
+        let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+        let tex = match gpu.create_texture(white, 1u32, 1u32) {
+            .Some(t) => t,
+            .None => { gpu.close(); return },
+        }
+        let cam = hemora.core.Camera.new(1.0, 1.0)
+        let items = [hemora.core.Item {
+            pos: math.Vec2.ZERO,
+            size: math.Vec2.new(2.0, 2.0),
+            tex: 0u32,
+            color: 0xffffffffu32,
+        }]
+        let textures = [tex]
+        let p1 = create_sprite_pipeline_from_source(gpu.device, TEXTURE_FORMAT_RGBA8_UNORM, gpu.layout, hemora.core.SPRITE_WGSL)
+        let px1 = match gpu.render_offscreen(p1, cam, items, textures, 64u64, 64u64) {
+            .Some(p) => p,
+            .None => { p1.close(); tex.close(); gpu.close(); return },
+        }
+        // built-in shader samples the white texture * white vertex color
+        assert px1.len() == 64u64 * 64u64 * 4u64
+        assert px1[0] > 240u8 && px1[1] > 240u8 && px1[2] > 240u8
+        // swap to a new shader that always returns solid red (no pipeline rebuild in the app code)
+        let red_shader = "@group(0) @binding(0) var sprite_tex: texture_2d<f32>;\n@group(0) @binding(1) var sprite_sampler: sampler;\nstruct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) color: vec4f }\n@vertex fn vs_main(@location(0) pos: vec2f, @location(1) uv: vec2f, @location(2) color: vec4f) -> VsOut { var o: VsOut; o.pos = vec4f(pos, 0.0, 1.0); o.uv = uv; o.color = color; return o; }\n@fragment fn fs_main(in: VsOut) -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }\n"
+        let p2 = gpu.create_sprite_pipeline_from_source(TEXTURE_FORMAT_RGBA8_UNORM, red_shader)
+        let px2 = match gpu.render_offscreen(p2, cam, items, textures, 64u64, 64u64) {
+            .Some(p) => p,
+            .None => { p1.close(); p2.close(); tex.close(); gpu.close(); return },
+        }
+        p1.close()
+        assert px2[0] > 240u8 && px2[1] < 16u8 && px2[2] < 16u8 && px2[3] > 240u8
+        p2.close()
+        tex.close()
+        gpu.close()
+    }
 }

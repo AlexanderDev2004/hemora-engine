@@ -1,0 +1,13 @@
+Package {
+    name: "hemora.hotplay"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep { name: "hemora.core" },
+        Dep { name: "hemora.script" },
+    ]
+    ffi: Ffi {
+        symbols: ["hemora_hot_*"]
+    }
+}

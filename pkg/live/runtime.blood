@@ -1,0 +1,663 @@
+namespace hemora.live
+
+/// Stable hash of a graph's compiled HGR1 artifact.
+pub fn graph_hash(g: hemora.script.Graph) -> str {
+    let bytes = hemora.script.encode_binary(g)
+    content_hash(bytes.view_of())
+}
+
+pub fn op_kind(op: hemora.script.Op) -> str {
+    match op {
+        .Move { .. } => "Move",
+        .SetVel { .. } => "SetVel",
+        .SetColor { .. } => "SetColor",
+        .Spawn { .. } => "Spawn",
+        .Despawn { .. } => "Despawn",
+        .Jump { .. } => "Jump",
+    }
+}
+
+/// Deep-copies a graph through its JSON form (used when resuming a runtime graph).
+pub fn clone_graph(g: hemora.script.Graph) -> hemora.script.Graph {
+    let text = std.json.encode(g)
+    std.json.decode<hemora.script.Graph>(text) catch {
+        std.json.Bad { .. } => empty_graph(),
+    }
+}
+
+pub fn op_same(a: hemora.script.Op, b: hemora.script.Op) -> bool {
+    std.json.encode(a) == std.json.encode(b)
+}
+
+/// Structural diff between the active graph and a newly compiled one. Nodes are matched
+/// by index/kind, then canvas position/kind, then kind; the counts feed patch records.
+@derive(Copy)
+pub struct GraphPatch {
+    pub added: u64
+    pub removed: u64
+    pub changed: u64
+    pub relinked: u64
+    pub matched: u64
+    pub entry_changed: bool
+}
+
+pub fn diff_graphs(old: hemora.script.Graph, new: hemora.script.Graph) -> GraphPatch {
+    let used = Vec.filled(new.nodes.len(), false)
+    let matched: u64 = 0u64
+    let changed: u64 = 0u64
+    let relinked: u64 = 0u64
+    for i in 0..old.nodes.len() {
+        let o = old.nodes[i]
+        let found: i64 = -1i64
+        if i < new.nodes.len() && !used[i] && op_kind(o.op) == op_kind(new.nodes[i].op) {
+            found = i.to_i64()
+        } else {
+            for j in 0..new.nodes.len() {
+                if !used[j] && new.nodes[j].x == o.x && new.nodes[j].y == o.y && op_kind(new.nodes[j].op) == op_kind(o.op) {
+                    found = j.to_i64()
+                    break
+                }
+            }
+            if found < 0i64 {
+                for j in 0..new.nodes.len() {
+                    if !used[j] && op_kind(new.nodes[j].op) == op_kind(o.op) {
+                        found = j.to_i64()
+                        break
+                    }
+                }
+            }
+        }
+        if found >= 0i64 {
+            let j = found.to_u64()
+            used[j] = true
+            matched += 1u64
+            let nn = new.nodes[j]
+            if !op_same(o.op, nn.op) { changed += 1u64 }
+            if o.next != nn.next { relinked += 1u64 }
+        }
+    }
+    GraphPatch {
+        added: new.nodes.len() - matched,
+        removed: old.nodes.len() - matched,
+        changed,
+        relinked,
+        matched,
+        entry_changed: old.entry != new.entry,
+    }
+}
+
+@derive(std.Json)
+pub struct PatchRecord {
+    pub from_version: u64
+    pub to_version: u64
+    pub added: u64
+    pub removed: u64
+    pub changed: u64
+    pub relinked: u64
+    pub hash: str
+}
+
+/// Live script runtime: owns the active graph and a pending replacement that is applied
+/// at the next tick boundary. Applying a patch preserves all world/entity state, logs the
+/// diff, and increments the graph version; invalid graphs are rejected and never replace
+/// the last good graph.
+pub struct GraphRuntime {
+    pub path: str
+    pub graph: hemora.script.Graph
+    pub hash: str
+    pub version: u64
+    pub pending: Option<hemora.script.Graph>
+    pub pending_hash: str
+    pub pending_version: u64
+    pub last_error: str
+    pub patches: Vec<PatchRecord>
+    pub reloads: u64
+    pub rejected: u64
+}
+
+pub fn GraphRuntime.new(path: str, move graph: hemora.script.Graph) -> GraphRuntime {
+    let h = graph_hash(graph)
+    GraphRuntime {
+        path: path.clone(),
+        graph,
+        hash: h,
+        version: 1u64,
+        pending: .None,
+        pending_hash: "",
+        pending_version: 0u64,
+        last_error: "",
+        patches: [],
+        reloads: 0u64,
+        rejected: 0u64,
+    }
+}
+
+/// Queues a validated replacement graph; it takes effect on the next tick boundary.
+pub fn GraphRuntime.queue(mut r: GraphRuntime, move g: hemora.script.Graph, new_hash: str) -> bool {
+    let errors = hemora.script.validate(g)
+    if errors.len() > 0u64 {
+        r.last_error = errors[0].clone()
+        r.rejected += 1u64
+        return false
+    }
+    let h = if new_hash.len() > 0u64 { new_hash.clone() } else { graph_hash(g) }
+    r.pending = .Some(g)
+    r.pending_hash = h
+    r.pending_version = r.version + 1u64
+    r.last_error = ""
+    true
+}
+
+/// Queues a graph decoded from JSON text; invalid JSON or structure is rejected.
+pub fn GraphRuntime.queue_json(mut r: GraphRuntime, text: str) -> bool {
+    let c = compile_graph_text(text)
+    if !c.ok {
+        r.last_error = c.error.clone()
+        r.rejected += 1u64
+        return false
+    }
+    r.queue(c.graph, c.hash)
+}
+
+/// Queues a graph decoded from a packed HGR1 binary asset.
+pub fn GraphRuntime.queue_binary(mut r: GraphRuntime, bytes: [u8]) -> bool {
+    let g = hemora.script.decode_binary(bytes) catch {
+        hemora.script.GraphError { message } => {
+            r.last_error = message
+            r.rejected += 1u64
+            return false
+        },
+    }
+    r.queue(g, content_hash(bytes))
+}
+
+/// Applies a pending graph at a tick boundary, preserving world state and logging a patch.
+pub fn GraphRuntime.apply_pending(mut r: GraphRuntime) -> bool {
+    let p = move r.pending
+    r.pending = .None
+    match p {
+        .Some(g) => {
+            let patch = diff_graphs(r.graph, g)
+            let from = r.version
+            let to = if r.pending_version > from { r.pending_version } else { from + 1u64 }
+            r.patches.push(PatchRecord {
+                from_version: from,
+                to_version: to,
+                added: patch.added,
+                removed: patch.removed,
+                changed: patch.changed,
+                relinked: patch.relinked,
+                hash: r.pending_hash.clone(),
+            })
+            if r.patches.len() > 64u64 {
+                let _ = r.patches.try_remove(0u64)
+            }
+            r.graph = g
+            r.hash = r.pending_hash.clone()
+            r.version = to
+            r.pending_hash = ""
+            r.pending_version = 0u64
+            r.reloads += 1u64
+            r.last_error = ""
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Live-patches one op in the active graph. Invalid patches (for example an out-of-range
+/// Jump target) are reverted and rejected. World state is untouched.
+pub fn GraphRuntime.patch_op(mut r: GraphRuntime, index: u64, op: hemora.script.Op) -> bool {
+    if index >= r.graph.nodes.len() {
+        r.last_error = "patch node ${index} is out of range"
+        r.rejected += 1u64
+        return false
+    }
+    let n = r.graph.nodes[index]
+    let old_op = n.op
+    n.op = op
+    r.graph.nodes[index] = n
+    let errors = hemora.script.validate(r.graph)
+    if errors.len() > 0u64 {
+        let n2 = r.graph.nodes[index]
+        n2.op = old_op
+        r.graph.nodes[index] = n2
+        r.last_error = errors[0].clone()
+        r.rejected += 1u64
+        return false
+    }
+    let from = r.version
+    r.version += 1u64
+    r.hash = graph_hash(r.graph)
+    r.reloads += 1u64
+    r.patches.push(PatchRecord {
+        from_version: from,
+        to_version: r.version,
+        added: 0u64,
+        removed: 0u64,
+        changed: 1u64,
+        relinked: 0u64,
+        hash: r.hash.clone(),
+    })
+    if r.patches.len() > 64u64 {
+        let _ = r.patches.try_remove(0u64)
+    }
+    r.last_error = ""
+    true
+}
+
+/// Tick boundary: applies a pending patch, then runs one script step against `world`.
+pub fn GraphRuntime.step(mut r: GraphRuntime, mut world: hemora.core.World) -> u64 {
+    let _ = r.apply_pending()
+    hemora.script.step(r.graph, mut world)
+}
+
+// ---- File-driven graph hot reload (sync or background compile) ----
+
+/// Watches a graph source file (and an optional packed `.hgr` alternative), compiles
+/// changes, and queues them into `GraphRuntime` for tick-boundary application. Linear
+/// because it owns a `BackgroundCompiler`; close with `defer r.close()`.
+pub struct GraphReloader {
+    pub runtime: GraphRuntime
+    pub watcher: FileWatcher
+    pub primary: str
+    pub alt: str
+    pub cache_dir: str
+    pub use_background: bool
+    pub bg: BackgroundCompiler
+    pub last_error: str
+    pub status: str
+    pub events: u64
+}
+
+pub fn GraphReloader.new(
+    primary: str,
+    alt: str,
+    move initial: hemora.script.Graph,
+    cache_dir: str,
+    use_background: bool,
+) -> GraphReloader needs { std.sys.Fs } {
+    let watcher = FileWatcher.new()
+    watcher.watch(primary)
+    if alt.len() > 0u64 {
+        watcher.watch(alt)
+    }
+    GraphReloader {
+        runtime: GraphRuntime.new(primary, initial),
+        watcher,
+        primary: primary.clone(),
+        alt: alt.clone(),
+        cache_dir: cache_dir.clone(),
+        use_background,
+        bg: BackgroundCompiler.new(cache_dir),
+        last_error: "",
+        status: "watching ${primary}",
+        events: 0u64,
+    }
+}
+
+/// Polls background compile results and watched file changes. Returns true when a new
+/// graph was queued into `runtime.pending` (apply it at the next tick boundary).
+pub fn GraphReloader.poll(mut r: GraphReloader) -> bool needs { std.sys.Fs, std.sys.Threads } {
+    let queued = false
+    // 1. Collect finished background compiles.
+    let outcomes = r.bg.drain()
+    for o in move outcomes {
+        if o.kind != "graph" || o.path != r.primary { continue }
+        if !o.ok {
+            r.last_error = o.error.clone()
+            r.runtime.last_error = o.error.clone()
+            r.runtime.rejected += 1u64
+            r.status = "Graph compile failed: ${o.error}"
+            continue
+        }
+        // Drop stale results if the file changed again while it was compiling.
+        let current = match hash_file(r.primary) {
+            .Some(h) => h,
+            .None => "",
+        }
+        if current != o.source_hash {
+            r.status = "Ignored stale graph compile"
+            continue
+        }
+        match o.graph {
+            .Some(g) => {
+                if r.runtime.queue(g, o.graph_hash) {
+                    r.status = "Hot reload queued v${r.runtime.pending_version} (${o.error})"
+                    r.events += 1u64
+                    queued = true
+                }
+            },
+            .None => {},
+        }
+    }
+    // 2. Poll watched files.
+    let changes = r.watcher.poll()
+    for i in 0..changes.len() {
+        let ch = changes[i]
+        if ch.path == r.primary {
+            if ch.kind == "removed" {
+                r.last_error = "graph file removed: ${r.primary}"
+                r.runtime.last_error = r.last_error.clone()
+                r.runtime.rejected += 1u64
+                r.status = r.last_error.clone()
+                continue
+            }
+            if r.use_background {
+                let _ = r.bg.submit("graph", r.primary, [], false)
+                r.status = "Compiling ${r.primary} in background..."
+            } else {
+                let c = IncrementalCompiler.new(r.cache_dir)
+                let res = c.compile_graph(r.primary)
+                if res.ok {
+                    if r.runtime.queue(res.graph, res.hash) {
+                        r.status = "Hot reload queued v${r.runtime.pending_version}"
+                        r.events += 1u64
+                        queued = true
+                    }
+                } else {
+                    r.last_error = res.error.clone()
+                    r.runtime.last_error = res.error.clone()
+                    r.runtime.rejected += 1u64
+                    r.status = "Graph compile failed: ${res.error}"
+                }
+            }
+        } else if r.alt.len() > 0u64 && ch.path == r.alt {
+            if ch.kind == "removed" { continue }
+            let bytes = std.sys.Fs.read(r.alt) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            if r.runtime.queue_binary(bytes.view_of()) {
+                r.status = "Hot reload queued v${r.runtime.pending_version} from ${r.alt}"
+                r.events += 1u64
+                queued = true
+            } else {
+                r.last_error = r.runtime.last_error.clone()
+                r.status = "Graph binary failed: ${r.last_error}"
+            }
+        }
+    }
+    queued
+}
+
+/// Applies any pending graph patch at the tick boundary.
+pub fn GraphReloader.apply(mut r: GraphReloader) -> bool {
+    let applied = r.runtime.apply_pending()
+    if applied {
+        r.status = "Applied live patch v${r.runtime.version}"
+    }
+    applied
+}
+
+/// Tick boundary helper: applies a pending patch then runs one script step.
+pub fn GraphReloader.step(mut r: GraphReloader, mut world: hemora.core.World) -> u64 {
+    let _ = r.apply()
+    hemora.script.step(r.runtime.graph, mut world)
+}
+
+/// Joins any active background worker; consumes the linear reloader.
+pub fn GraphReloader.close(move r: GraphReloader) {
+    let GraphReloader {
+        runtime: _, watcher: _, primary: _, alt: _, cache_dir: _, use_background: _,
+        bg, last_error: _, status: _, events: _,
+    } = r
+    let _ = bg.close()
+}
+
+// ---- Persistent runtime state helpers ----
+
+/// Captures and saves a runtime snapshot tied to the current graph/assets/shaders.
+pub fn save_runtime_state(
+    path: str,
+    graph_path: str,
+    graph_hash_value: str,
+    world: hemora.core.World,
+    tick: u64,
+    time: f32,
+    assets: Vec<DepStamp>,
+    shaders: Vec<DepStamp>,
+    extra: str,
+) -> bool needs { std.sys.Fs } {
+    let snap = RuntimeSnapshot.capture(graph_path, graph_hash_value, world, tick, time, assets, shaders, extra)
+    snap.save(path)
+}
+
+/// Loads a snapshot only when its build fingerprint still matches the current build.
+pub fn load_compatible_snapshot(
+    path: str,
+    graph_hash_value: str,
+    assets: Vec<DepStamp>,
+    shaders: Vec<DepStamp>,
+) -> Option<RuntimeSnapshot> needs { std.sys.Fs } {
+    match RuntimeSnapshot.load(path) {
+        .Some(s) => {
+            if s.compatible(graph_hash_value, assets, shaders) {
+                .Some(s)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+test "graph diff counts added, removed, changed, and relinked nodes" {
+    let g1 = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.0, dy: 0.0 })
+        .op(.SetColor { entity: 97u64, color: 0xffffffffu32 })
+        .jump(0)
+        .build()
+    let g2 = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 2.0, dy: 0.0 })
+        .op(.SetColor { entity: 97u64, color: 0xffffffffu32 })
+        .op(.SetVel { entity: 97u64, vx: 1.0, vy: 0.0 })
+        .jump(0)
+        .build()
+    let _ = hemora.script.set_next(mut g2, 1u64, 3i64)
+    let p = diff_graphs(g1, g2)
+    assert p.matched == 3u64 && p.added == 1u64 && p.removed == 0u64
+    assert p.changed == 1u64 && p.relinked == 1u64 && !p.entry_changed
+    let g3 = hemora.script.Builder.new().op(.SetVel { entity: 1u64, vx: 3.0, vy: 0.0 }).build()
+    let p2 = diff_graphs(g1, g3)
+    assert p2.added == 1u64 && p2.removed == 3u64 && p2.matched == 0u64
+}
+
+test "graph runtime applies live patches at tick boundaries and preserves world state" {
+    let w = hemora.core.World.new()
+    let _ = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffffu32)
+    let g1 = hemora.script.Builder.new().op(.Move { entity: 0u64, dx: 1.0, dy: 0.0 }).build()
+    let r = GraphRuntime.new("g.json", move g1)
+    assert r.version == 1u64 && r.hash.len() == 64u64
+    let _ = r.step(mut w)
+    assert (w.position(0u32) ?? math.Vec2.ZERO).x == 1.0
+    // queue a new graph: it must not take effect until the next tick boundary
+    let g2 = hemora.script.Builder.new().op(.Move { entity: 0u64, dx: 5.0, dy: 0.0 }).build()
+    assert r.queue(g2, "")
+    assert r.pending is .Some(_) && r.version == 1u64
+    assert (w.position(0u32) ?? math.Vec2.ZERO).x == 1.0
+    let _ = r.step(mut w)
+    assert r.version == 2u64 && r.reloads == 1u64
+    assert (w.position(0u32) ?? math.Vec2.ZERO).x == 6.0
+    assert r.patches.len() == 1u64
+    let rec = r.patches[0]
+    assert rec.from_version == 1u64 && rec.to_version == 2u64 && rec.changed == 1u64
+    assert w.count_alive() == 1u64
+    // invalid graphs are rejected and leave the active graph untouched
+    let bad = hemora.script.Builder.new().op(.Jump { node: 9u32 }).build()
+    assert !r.queue(bad, "")
+    assert r.version == 2u64 && r.rejected == 1u64 && r.last_error.len() > 0u64
+    let _ = r.step(mut w)
+    assert (w.position(0u32) ?? math.Vec2.ZERO).x == 11.0
+    // live-patch one op directly, and reject an invalid Jump target
+    assert r.patch_op(0u64, .Move { entity: 0u64, dx: 2.0, dy: 0.0 })
+    let _ = r.step(mut w)
+    assert (w.position(0u32) ?? math.Vec2.ZERO).x == 13.0
+    let bad_jump = hemora.script.Builder.new().op(.Jump { node: 0u32 }).build()
+    let r2 = GraphRuntime.new("g.json", move bad_jump)
+    assert !r2.patch_op(0u64, .Jump { node: 5u32 })
+    assert r2.rejected == 1u64 && r2.version == 1u64
+    assert r2.graph.nodes[0].op is .Jump { node } && node == 0u32
+}
+
+test "graph reloader hot reloads files at tick boundaries and keeps the last good graph" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        remove_tree_if_exists("out/live_reload_test")?
+        std.sys.Fs.make_dir_all("out/live_reload_test")?
+        let path = "out/live_reload_test/patrol.json"
+        let j1 = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":0,\"dx\":2.0,\"dy\":0.0}},\"next\":-1}]}"
+        let b1 = std.bytes.Bytes.new(); b1.push_str(j1)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b1))?
+        let g1 = std.json.decode<hemora.script.Graph>(j1)?
+        let w = hemora.core.World.new()
+        let _ = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffffu32)
+        let r = GraphReloader.new(path, "", move g1, "out/live_reload_test/cache", false)
+        defer r.close()
+        let _ = r.step(mut w)
+        assert (w.position(0u32) ?? math.Vec2.ZERO).x == 2.0
+        // edit the file: poll compiles and queues, step applies at the tick boundary
+        let j2 = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":0,\"dx\":5.0,\"dy\":1.0}},\"next\":-1}]}"
+        let b2 = std.bytes.Bytes.new(); b2.push_str(j2)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b2))?
+        assert r.poll()
+        assert r.runtime.pending is .Some(_) && r.runtime.version == 1u64
+        let _ = r.step(mut w)
+        let p = w.position(0u32) ?? math.Vec2.ZERO
+        assert p.x == 7.0 && p.y == 1.0 && r.runtime.version == 2u64
+        // a broken edit is rejected; the old graph keeps running and the entity survives
+        let bad = std.bytes.Bytes.new(); bad.push_str("{\"entry\":0,\"nodes\":[{\"op\":{\"Jump\":{\"node\":7}},\"next\":-1}]}")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(bad))?
+        assert !r.poll()
+        assert r.last_error.len() > 0u64 && r.runtime.version == 2u64
+        let _ = r.step(mut w)
+        assert (w.position(0u32) ?? math.Vec2.ZERO).x == 12.0
+        // fixing it queues v3
+        let b3 = std.bytes.Bytes.new(); b3.push_str("{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":0,\"dx\":1.0,\"dy\":0.0}},\"next\":-1}]}")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b3))?
+        assert r.poll()
+        let _ = r.step(mut w)
+        assert r.runtime.version == 3u64 && (w.position(0u32) ?? math.Vec2.ZERO).x == 13.0
+        assert r.runtime.reloads == 2u64 && r.runtime.rejected >= 1u64
+        remove_tree_if_exists("out/live_reload_test")?
+    }
+}
+
+test "graph reloader watches packed HGR1 binary alternatives" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        remove_tree_if_exists("out/live_bin_reload")?
+        std.sys.Fs.make_dir_all("out/live_bin_reload")?
+        let json_path = "out/live_bin_reload/patrol.json"
+        let bin_path = "out/live_bin_reload/patrol.hgr"
+        let j1 = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":0,\"dx\":1.0,\"dy\":0.0}},\"next\":-1}]}"
+        let b1 = std.bytes.Bytes.new(); b1.push_str(j1)
+        std.sys.Fs.write(json_path, std.bytes.Bytes.into_vec(b1))?
+        let g1 = std.json.decode<hemora.script.Graph>(j1)?
+        let g2 = hemora.script.Builder.new().op(.Move { entity: 0u64, dx: 6.0, dy: 0.0 }).build()
+        let packed = hemora.script.encode_binary(g2)
+        std.sys.Fs.write(bin_path, packed)?
+        let w = hemora.core.World.new()
+        let _ = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffffu32)
+        let r = GraphReloader.new(json_path, bin_path, move g1, "out/live_bin_reload/cache", false)
+        defer r.close()
+        let g3 = hemora.script.Builder.new().op(.Move { entity: 0u64, dx: 9.0, dy: 0.0 }).build()
+        let packed2 = hemora.script.encode_binary(g3)
+        std.sys.Fs.write(bin_path, packed2)?
+        assert r.poll()
+        let _ = r.step(mut w)
+        assert r.runtime.version == 2u64 && (w.position(0u32) ?? math.Vec2.ZERO).x == 9.0
+        // a broken binary edit is rejected without replacing the active graph
+        let bad = std.bytes.Bytes.new(); bad.push_str("not hgr")
+        std.sys.Fs.write(bin_path, std.bytes.Bytes.into_vec(bad))?
+        assert !r.poll()
+        assert r.last_error.len() > 0u64 && r.runtime.version == 2u64
+        let _ = r.step(mut w)
+        assert (w.position(0u32) ?? math.Vec2.ZERO).x == 18.0
+        remove_tree_if_exists("out/live_bin_reload")?
+    }
+}
+
+test "graph reloader compiles in the background and applies the newest graph" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        remove_tree_if_exists("out/live_bg_reload")?
+        std.sys.Fs.make_dir_all("out/live_bg_reload")?
+        let path = "out/live_bg_reload/patrol.json"
+        let j1 = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":0,\"dx\":1.0,\"dy\":0.0}},\"next\":-1}]}"
+        let b1 = std.bytes.Bytes.new(); b1.push_str(j1)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b1))?
+        let g1 = std.json.decode<hemora.script.Graph>(j1)?
+        let w = hemora.core.World.new()
+        let _ = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffffu32)
+        let r = GraphReloader.new(path, "", move g1, "out/live_bg_reload/cache", true)
+        defer r.close()
+        let j2 = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":0,\"dx\":4.0,\"dy\":0.0}},\"next\":-1}]}"
+        let b2 = std.bytes.Bytes.new(); b2.push_str(j2)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b2))?
+        let queued_now = r.poll()
+        assert !queued_now && r.runtime.pending is .None
+        // wait for the background thread to finish and queue the graph
+        let queued = false
+        let spins: u64 = 0u64
+        while !queued && spins < 500_000u64 {
+            if r.poll() { queued = true }
+            spins += 1u64
+        }
+        assert queued && r.runtime.pending is .Some(_)
+        let _ = r.step(mut w)
+        assert r.runtime.version == 2u64 && (w.position(0u32) ?? math.Vec2.ZERO).x == 4.0
+        remove_tree_if_exists("out/live_bg_reload")?
+    }
+}
+
+test "persistent runtime state resumes an uninterrupted simulation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        remove_tree_if_exists("out/live_resume_test")?
+        std.sys.Fs.make_dir_all("out/live_resume_test")?
+        let g = hemora.script.Builder.new()
+            .op(.Move { entity: 0u64, dx: 1.0, dy: 0.5 })
+            .jump(0)
+            .build()
+        let h = graph_hash(g)
+        let r = GraphRuntime.new("patrol.json", move g)
+        let w = hemora.core.World.new()
+        let _ = w.spawn_sprite(0.0, 0.0, 2.0, -1.0, 10.0, 0u32, 0xffffffffu32)
+        let i: u64 = 0u64
+        while i < 10u64 { let _ = r.step(mut w); i += 1u64 }
+        let assets: Vec<DepStamp> = []
+        let shaders: Vec<DepStamp> = []
+        let path = "out/live_resume_test/state.json"
+        assert save_runtime_state(path, "patrol.json", h, w, 10u64, 10.0 / 60.0, assets, shaders, "")
+        // resume from the saved snapshot and continue
+        let snap = load_compatible_snapshot(path, h, assets, shaders) ?? RuntimeSnapshot {
+            schema: 0u32
+            fingerprint: ""
+            graph_path: ""
+            graph_hash: ""
+            tick: 0u64
+            time: 0.0
+            world: hemora.core.WorldState { entities: [], free: [] }
+            assets: []
+            shaders: []
+            extra: ""
+        }
+        assert snap.tick == 10u64
+        let w2 = hemora.core.World.from_state(snap.world)
+        let r2 = GraphRuntime.new("patrol.json", clone_graph(r.graph))
+        let j: u64 = 0u64
+        while j < 5u64 { let _ = r2.step(mut w2); j += 1u64 }
+        // reference: the same 15 ticks without a restart
+        let wref = hemora.core.World.new()
+        let _ = wref.spawn_sprite(0.0, 0.0, 2.0, -1.0, 10.0, 0u32, 0xffffffffu32)
+        let rref = GraphRuntime.new("patrol.json", clone_graph(r.graph))
+        let k: u64 = 0u64
+        while k < 15u64 { let _ = rref.step(mut wref); k += 1u64 }
+        let pa = w2.position(0u32) ?? math.Vec2.ZERO
+        let pb = wref.position(0u32) ?? math.Vec2.ZERO
+        assert std.f32.abs(pa.x - pb.x) < 0.001 && std.f32.abs(pa.y - pb.y) < 0.001
+        // a changed graph hash invalidates the snapshot and reports why
+        assert load_compatible_snapshot(path, "different-hash", assets, shaders) is .None
+        match RuntimeSnapshot.load(path) {
+            .Some(s2) => assert snapshot_mismatch(s2, "different-hash", assets, shaders) == "graph changed",
+            .None => assert false,
+        }
+        remove_tree_if_exists("out/live_resume_test")?
+    }
+}

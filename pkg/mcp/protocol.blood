@@ -4,7 +4,7 @@ pub const PROTOCOL_VERSION: str = "2024-11-05"
 pub const SERVER_NAME: str = "hemora-mcp"
 pub const SERVER_VERSION: str = "0.1.0"
 
-pub const INSTRUCTIONS: str = "Hemora is an open-source 2D+3D game engine written in Blood. Use graph_inspect, graph_validate, and graph_edit to work on Node Code graphs (for example examples/demo/assets/patrol.json), graph_pack to build HGR1 binary assets, preview_simulate to run headless 2D/3D physics previews, localization_lookup for locale tables, and hemora_info or components_list for engine and component APIs."
+pub const INSTRUCTIONS: str = "Hemora is an open-source 2D+3D game engine written in Blood. Use graph_inspect, graph_validate, and graph_edit to work on Node Code graphs (for example examples/demo/assets/patrol.json), graph_pack to build HGR1 binary assets, preview_simulate to run headless 2D/3D physics previews, localization_lookup for locale tables, live_build/live_deps/live_shader/live_state_info for the incremental build cache, dependency graph, shader hot reload, and persistent runtime state, and hemora_info or components_list for engine and component APIs."
 
 pub const TOOLS_JSON: str = """
 [
@@ -106,6 +106,53 @@ pub const TOOLS_JSON: str = """
         "path": {"type": "string", "description": "Console log path (default out/hemora_console.log)"},
         "limit": {"type": "integer", "description": "Maximum trailing lines to return (default 200, max 2000)"}
       },
+      "additionalProperties": false
+    }
+  }
+  },
+  {
+    "name": "live_build",
+    "description": "Run the incremental build pipeline over the project: graph JSON -> HGR1, WGSL shaders (with #include preprocessing), PNG textures, and OBJ meshes. Uses the persistent build cache and reports compiled/skipped/failed counts plus diagnostics.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "root": {"type": "string", "description": "Repository root (default .)"},
+        "cache_dir": {"type": "string", "description": "Persistent cache directory (default <root>/.hemora/cache)"},
+        "force": {"type": "boolean", "description": "Rebuild every target even when the cache is fresh (default false)"}
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "live_deps",
+    "description": "Read the persistent dependency graph from the build cache and report every target affected by a changed source file, its direct dependencies, and its transitive closure.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cache_dir": {"type": "string", "description": "Persistent cache directory (default .hemora/cache)"},
+        "changed": {"type": "string", "description": "Path of the changed source file"}
+      },
+      "required": ["changed"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "live_shader",
+    "description": "Preprocess a WGSL shader file (resolving #include dependencies), validate it, and return its hash, dependency list, and any error. Used by shader hot reload.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"path": {"type": "string", "description": "Path to the WGSL shader file"}},
+      "required": ["path"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "live_state_info",
+    "description": "Inspect a persistent runtime state snapshot file: build fingerprint, graph hash, tick/time, entity counts, and asset/shader stamps.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"path": {"type": "string", "description": "Path to the runtime state JSON snapshot"}},
+      "required": ["path"],
       "additionalProperties": false
     }
   }
@@ -379,5 +426,53 @@ test "mcp graph tools: inspect, validate, edit, pack, simulate, localization" {
         assert result_text(l3)?.contains("\"locales\":[\"en\",\"id\"]") && result_text(l3)?.contains("\"key_count\":3")
         let l4 = handle_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"localization_lookup\",\"arguments\":{\"path\":\"out/mcp_test_locales.json\",\"locale\":\"fr\",\"key\":\"title\"}}}") ?? ""
         assert result_is_error(l4)? && result_text(l4)?.contains("unknown locale")
+    }
+}
+
+test "mcp live tools: incremental build cache, dependency graph, shader, and state snapshot" {
+    provide { std.sys.Host } {
+        hemora.live.remove_tree_if_exists("out/mcp_live_test")?
+        std.sys.Fs.make_dir_all("out/mcp_live_test")?
+        let build_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"live_build\",\"arguments\":{\"root\":\".\",\"cache_dir\":\"out/mcp_live_test/cache\"}}}"
+        let r1 = handle_message(build_req) ?? ""
+        let t1 = result_text(r1)?
+        let b1 = std.bytes.of_str(t1)
+        let c1 = std.json.Cursor.new(b1.view_of())
+        let compiled = c1.u64_or("compiled", 0u64) catch { std.json.Bad { .. } => 0u64 }
+        let failed = c1.u64_or("failed", 1u64) catch { std.json.Bad { .. } => 1u64 }
+        let targets = c1.u64_or("targets", 0u64) catch { std.json.Bad { .. } => 0u64 }
+        assert compiled > 0u64 && failed == 0u64 && targets >= compiled
+        // a second build hits the persistent cache and skips every unchanged target
+        let r2 = handle_message(build_req) ?? ""
+        let t2 = result_text(r2)?
+        let b2 = std.bytes.of_str(t2)
+        let c2 = std.json.Cursor.new(b2.view_of())
+        let compiled2 = c2.u64_or("compiled", 1u64) catch { std.json.Bad { .. } => 1u64 }
+        let skipped2 = c2.u64_or("skipped", 0u64) catch { std.json.Bad { .. } => 0u64 }
+        assert compiled2 == 0u64 && skipped2 == targets && t2.contains("\"cache_hits\":")
+        // changing an included shader affects both entry shaders via the dependency graph
+        let deps_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"live_deps\",\"arguments\":{\"cache_dir\":\"out/mcp_live_test/cache\",\"changed\":\"shaders/common.wgsl\"}}}"
+        let r3 = handle_message(deps_req) ?? ""
+        let t3 = result_text(r3)?
+        assert t3.contains("shaders/sprite.wgsl") && t3.contains("shaders/mesh.wgsl")
+        // shader validation resolves includes and reports dependencies
+        let sh_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"live_shader\",\"arguments\":{\"path\":\"shaders/sprite.wgsl\"}}}"
+        let r4 = handle_message(sh_req) ?? ""
+        let t4 = result_text(r4)?
+        assert t4.contains("\"valid\":true") && t4.contains("shaders/common.wgsl") && t4.contains("\"hash\":\"")
+        // runtime state snapshot inspection
+        let w = hemora.core.World.new()
+        let _ = w.spawn_sprite(1.0, 2.0, 0.0, 0.0, 10.0, 0u32, 0xffffffffu32)
+        let assets: Vec<hemora.live.DepStamp> = []
+        let shaders: Vec<hemora.live.DepStamp> = []
+        assert hemora.live.save_runtime_state("out/mcp_live_test/state.json", "examples/demo/assets/patrol.json", "abc123", w, 7u64, 0.25, assets, shaders, "")
+        let st_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"live_state_info\",\"arguments\":{\"path\":\"out/mcp_live_test/state.json\"}}}"
+        let r5 = handle_message(st_req) ?? ""
+        let t5 = result_text(r5)?
+        assert t5.contains("\"found\":true") && t5.contains("\"tick\":7") && t5.contains("\"alive\":1") && t5.contains("\"graph_hash\":\"abc123\"")
+        // tools/list exposes the new tools
+        let list = handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}") ?? ""
+        assert list.contains("live_build") && list.contains("live_deps") && list.contains("live_shader") && list.contains("live_state_info")
+        hemora.live.remove_tree_if_exists("out/mcp_live_test")?
     }
 }
