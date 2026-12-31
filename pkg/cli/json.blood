@@ -1,0 +1,150 @@
+namespace hemora.cli
+
+/// Minimal JSON writer for CLI output (single-line JSON documents).
+pub struct Json {
+    b: std.bytes.Bytes
+}
+
+pub fn Json.new() -> Json {
+    Json { b: std.bytes.Bytes.new() }
+}
+
+pub fn Json.raw(mut j: Json, s: str) {
+    j.b.push_str(s)
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, v: u8) {
+    let hi = (v >> 4) & 0x0Fu8
+    let lo = v & 0x0Fu8
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+/// Escapes a string for embedding inside JSON quotes (without adding the quotes).
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 {
+            out.push_str("\\\"")
+        } else if ch == 92u8 {
+            out.push_str("\\\\")
+        } else if ch == 10u8 {
+            out.push_str("\\n")
+        } else if ch == 13u8 {
+            out.push_str("\\r")
+        } else if ch == 9u8 {
+            out.push_str("\\t")
+        } else if ch < 32u8 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, ch)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(out)
+}
+
+pub fn json_quote(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+pub fn Json.str(mut j: Json, s: str) {
+    j.b.push_byte(34u8)
+    j.b.push_str(json_escape(s))
+    j.b.push_byte(34u8)
+}
+
+pub fn Json.key(mut j: Json, k: str) {
+    j.str(k)
+    j.b.push_byte(58u8)
+}
+
+pub fn Json.num(mut j: Json, v: f32) {
+    if std.f32.is_finite(v) {
+        j.b.push_str("${v}")
+    } else {
+        j.b.push_str("0")
+    }
+}
+
+pub fn Json.int(mut j: Json, v: i64) {
+    j.b.push_str("${v}")
+}
+
+pub fn Json.uint(mut j: Json, v: u64) {
+    j.b.push_str("${v}")
+}
+
+pub fn Json.bool(mut j: Json, v: bool) {
+    j.b.push_str(if v { "true" } else { "false" })
+}
+
+pub fn Json.field_str(mut j: Json, k: str, v: str) {
+    j.key(k)
+    j.str(v)
+}
+
+pub fn Json.field_uint(mut j: Json, k: str, v: u64) {
+    j.key(k)
+    j.uint(v)
+}
+
+pub fn Json.field_int(mut j: Json, k: str, v: i64) {
+    j.key(k)
+    j.int(v)
+}
+
+pub fn Json.field_num(mut j: Json, k: str, v: f32) {
+    j.key(k)
+    j.num(v)
+}
+
+pub fn Json.field_bool(mut j: Json, k: str, v: bool) {
+    j.key(k)
+    j.bool(v)
+}
+
+pub fn Json.str_array(mut j: Json, items: Vec<str>) {
+    j.raw("[")
+    for i in 0..items.len() {
+        if i > 0u64 { j.raw(",") }
+        j.str(items[i])
+    }
+    j.raw("]")
+}
+
+pub fn Json.field_str_array(mut j: Json, k: str, items: Vec<str>) {
+    j.key(k)
+    j.str_array(items)
+}
+
+pub fn Json.finish(move j: Json) -> str {
+    std.bytes.Bytes.into_str_lossy(j.b)
+}
+
+pub fn tsv_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 9u8 {
+            out.push_str("\\t")
+        } else if ch == 10u8 {
+            out.push_str("\\n")
+        } else if ch == 13u8 {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(out)
+}
+
+pub fn tsv_row(fields: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        if i > 0u64 { out.push_byte(9u8) }
+        out.push_str(tsv_escape(fields[i]))
+    }
+    std.bytes.Bytes.into_str_lossy(out)
+}

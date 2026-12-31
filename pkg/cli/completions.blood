@@ -1,0 +1,240 @@
+namespace hemora.cli
+
+pub fn completion_shells() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("bash")
+    out.push("zsh")
+    out.push("fish")
+    out.push("powershell")
+    out
+}
+
+pub fn completion_script(shell: str) -> Option<str> {
+    if shell == "bash" {
+        return .Some(r#"# bash completion for hemora
+_hemora_complete() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local cmds="new build deps shader state graph check test run editor open install modules doctor mcp completions info version help"
+  local global_opts="--format --json --tsv --quiet --help"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "${cmds} ${global_opts}" -- "${cur}") )
+    return 0
+  fi
+  case "${COMP_WORDS[1]}" in
+    graph)
+      if [[ ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "validate pack" -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -f -- "${cur}") )
+      fi
+      ;;
+    modules)
+      if [[ ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "list add remove" -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -W "core script components gpu sdl live hotplay native editor mcp" -- "${cur}") )
+      fi
+      ;;
+    install)
+      COMPREPLY=( $(compgen -W "editor demo all" -- "${cur}") )
+      ;;
+    completions)
+      COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${cur}") )
+      ;;
+    *)
+      if [[ "${cur}" == -* ]]; then
+        COMPREPLY=( $(compgen -W "${global_opts}" -- "${cur}") )
+      elif [[ "${prev}" == "--format" ]]; then
+        COMPREPLY=( $(compgen -W "text json tsv" -- "${cur}") )
+      elif [[ "${prev}" == "--project" || "${prev}" == "--cache-dir" || "${prev}" == "--graph" || "${prev}" == "--name" || "${prev}" == "--template" ]]; then
+        COMPREPLY=( $(compgen -d -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -f -- "${cur}") )
+      fi
+      ;;
+  esac
+}
+complete -F _hemora_complete hemora
+"#)
+    }
+    if shell == "zsh" {
+        return .Some(r#"#compdef hemora
+
+_hemora() {
+  local -a commands
+  commands=(
+    'new:Scaffold a game project'
+    'build:Incremental build of graphs, shaders, textures, and meshes'
+    'deps:Report affected targets and dependencies'
+    'shader:Preprocess and validate a WGSL shader'
+    'state:Inspect a persistent runtime snapshot'
+    'graph:Validate or pack a Node Code graph'
+    'check:Run blood check'
+    'test:Run blood test'
+    'run:Run a game entry'
+    'editor:Launch the editor'
+    'open:Open a project graph in the editor'
+    'install:Build/install engine binaries'
+    'modules:List or manage project modules'
+    'doctor:Check the engine environment'
+    'mcp:Build/launch the MCP server'
+    'completions:Generate shell completions'
+    'info:Engine and CLI overview'
+    'version:Print CLI version'
+    'help:Show help'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    return
+  fi
+  case ${words[2]} in
+    graph) compadd validate pack ;;
+    modules) compadd list add remove core script components gpu sdl live hotplay native editor mcp ;;
+    install) compadd editor demo all ;;
+    completions) compadd bash zsh fish powershell ;;
+    new|build|open|editor|modules|install)
+      compadd -- --name --template --project --cache-dir --force --build --dry-run --format --json --tsv --quiet --help
+      _files
+      ;;
+    *)
+      compadd -- --format --json --tsv --quiet --help --filter --changed --show-output --project --cache-dir
+      _files
+      ;;
+  esac
+}
+
+_hemora "$@"
+"#)
+    }
+    if shell == "fish" {
+        return .Some(r#"# fish completion for hemora
+complete -c hemora -f
+complete -c hemora -n '__fish_use_subcommand' -a new -d 'Scaffold a game project'
+complete -c hemora -n '__fish_use_subcommand' -a build -d 'Incremental build of graphs, shaders, textures, and meshes'
+complete -c hemora -n '__fish_use_subcommand' -a deps -d 'Report affected targets and dependencies'
+complete -c hemora -n '__fish_use_subcommand' -a shader -d 'Preprocess and validate a WGSL shader'
+complete -c hemora -n '__fish_use_subcommand' -a state -d 'Inspect a persistent runtime snapshot'
+complete -c hemora -n '__fish_use_subcommand' -a graph -d 'Validate or pack a Node Code graph'
+complete -c hemora -n '__fish_use_subcommand' -a check -d 'Run blood check'
+complete -c hemora -n '__fish_use_subcommand' -a test -d 'Run blood test'
+complete -c hemora -n '__fish_use_subcommand' -a run -d 'Run a game entry'
+complete -c hemora -n '__fish_use_subcommand' -a editor -d 'Launch the editor'
+complete -c hemora -n '__fish_use_subcommand' -a open -d 'Open a project graph in the editor'
+complete -c hemora -n '__fish_use_subcommand' -a install -d 'Build/install engine binaries'
+complete -c hemora -n '__fish_use_subcommand' -a modules -d 'List or manage project modules'
+complete -c hemora -n '__fish_use_subcommand' -a doctor -d 'Check the engine environment'
+complete -c hemora -n '__fish_use_subcommand' -a mcp -d 'Build/launch the MCP server'
+complete -c hemora -n '__fish_use_subcommand' -a completions -d 'Generate shell completions'
+complete -c hemora -n '__fish_use_subcommand' -a info -d 'Engine and CLI overview'
+complete -c hemora -n '__fish_use_subcommand' -a version -d 'Print CLI version'
+complete -c hemora -n '__fish_use_subcommand' -a help -d 'Show help'
+complete -c hemora -n '__fish_seen_subcommand_from graph' -a 'validate pack'
+complete -c hemora -n '__fish_seen_subcommand_from modules' -a 'list add remove core script components gpu sdl live hotplay native editor mcp'
+complete -c hemora -n '__fish_seen_subcommand_from install' -a 'editor demo all'
+complete -c hemora -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
+complete -c hemora -l format -r -a 'text json tsv' -d 'Output format'
+complete -c hemora -l json -d 'JSON output'
+complete -c hemora -l tsv -d 'TSV output'
+complete -c hemora -l quiet -s q -d 'Suppress text output'
+complete -c hemora -l help -s h -d 'Show help'
+complete -c hemora -l project -r -d 'Project directory'
+complete -c hemora -l cache-dir -r -d 'Build cache directory'
+complete -c hemora -l graph -r -d 'Graph JSON path'
+complete -c hemora -l name -r -d 'Project name'
+complete -c hemora -l template -r -a '2d 3d' -d 'Project template'
+complete -c hemora -l build -d 'Build before launching'
+complete -c hemora -l dry-run -d 'Report the command without running it'
+complete -c hemora -l force -d 'Rebuild every target'
+complete -c hemora -l filter -s k -r -d 'Test name filter'
+complete -c hemora -l show-output -d 'Show test output'
+"#)
+    }
+    if shell == "powershell" {
+        return .Some(r#"# PowerShell completion for hemora
+Register-ArgumentCompleter -Native -CommandName hemora -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $commands = @('new','build','deps','shader','state','graph','check','test','run','editor','open','install','modules','doctor','mcp','completions','info','version','help')
+    $globalOptions = @('--format','--json','--tsv','--quiet','--help')
+    $tokens = @()
+    foreach ($el in $commandAst.CommandElements) { $tokens += $el.Extent.Text.Trim("'", '"') }
+    $count = $tokens.Count
+    $sub = if ($count -ge 2) { $tokens[1] } else { '' }
+    $prev = if ($count -ge 2) { $tokens[$count - 1] } else { '' }
+    $word = $wordToComplete.Trim("'", '"')
+    $candidates = @()
+    if ($count -le 1) {
+        $candidates = $commands + $globalOptions
+    } else {
+        switch ($sub) {
+            'graph' { $candidates = @('validate','pack') }
+            'modules' { $candidates = @('list','add','remove','core','script','components','gpu','sdl','live','hotplay','native','editor','mcp') }
+            'install' { $candidates = @('editor','demo','all') }
+            'completions' { $candidates = @('bash','zsh','fish','powershell') }
+            default {
+                if ($word.StartsWith('-')) { $candidates = $globalOptions }
+                elseif ($prev -eq '--format') { $candidates = @('text','json','tsv') }
+                elseif ($prev -eq '--template') { $candidates = @('2d','3d') }
+            }
+        }
+    }
+    $candidates | Where-Object { $_ -like "$word*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"#)
+    }
+    .None
+}
+
+pub fn cmd_completions(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let shell = ""
+    for i in 0..parsed.args.len() {
+        let a = parsed.args[i]
+        if a.starts_with("-") {
+            fail CliError.Message { text: "unexpected argument '${a}'" }
+        }
+        if shell.len() == 0u64 {
+            shell = a.clone()
+        } else {
+            fail CliError.Message { text: "unexpected argument '${a}'" }
+        }
+    }
+    if shell.len() == 0u64 {
+        fail CliError.Message { text: "usage: hemora completions <bash|zsh|fish|powershell>" }
+    }
+    if !completion_shells().contains(shell) {
+        fail CliError.Message { text: "unknown shell '${shell}' (expected ${std.text.join(completion_shells(), ", ")})" }
+    }
+    let script = completion_script(shell) ?? ""
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "completions"); j.raw(","); j.field_bool("ok", true)
+        j.raw(","); j.field_str("shell", shell)
+        j.raw(","); j.field_str("script", script)
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["shell", shell.clone()]))?
+        write_line(tsv_row(["script", script.clone()]))?
+    } else if !parsed.quiet {
+        write_text(script)?
+    }
+    0u8
+}
+
+test "cli completion scripts cover commands and shells" {
+    let shells = completion_shells()
+    assert shells.len() == 4u64 && shells[0] == "bash" && shells[1] == "zsh" && shells[2] == "fish" && shells[3] == "powershell"
+    let bash = completion_script("bash") ?? ""
+    assert bash.contains("complete -F _hemora_complete hemora")
+    assert bash.contains("modules") && bash.contains("completions")
+    let zsh = completion_script("zsh") ?? ""
+    assert zsh.starts_with("#compdef hemora") && zsh.contains("_hemora \"$@\"")
+    let fish = completion_script("fish") ?? ""
+    assert fish.contains("complete -c hemora -n '__fish_use_subcommand' -a new")
+    let ps = completion_script("powershell") ?? ""
+    assert ps.contains("Register-ArgumentCompleter -Native -CommandName hemora")
+    assert completion_script("cmd") is .None
+}

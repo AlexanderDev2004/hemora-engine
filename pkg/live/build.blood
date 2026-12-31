@@ -649,9 +649,20 @@ pub fn is_shader_entry_text(text: str) -> bool {
 /// engine's conventions (`shaders/*.wgsl`, `examples/demo/assets/*`, `examples/editor/assets/*`).
 pub fn project_targets(root: str) -> Vec<BuildTarget> needs { std.sys.Fs } {
     let targets: Vec<BuildTarget> = []
-    let graph = join_path(root, "examples/demo/assets/patrol.json")
-    if std.sys.Fs.exists(graph) catch { std.sys.IoError { .. } => false } {
-        targets.push(BuildTarget { kind: "graph", path: graph })
+    let graph_candidates = [
+        join_path(root, "examples/demo/assets/patrol.json"),
+        join_path(root, "assets/patrol.json"),
+        join_path(root, "assets/graph.json"),
+    ]
+    for gi in 0..graph_candidates.len() {
+        let graph = graph_candidates[gi]
+        if std.sys.Fs.exists(graph) catch { std.sys.IoError { .. } => false } {
+            let seen = false
+            for ti in 0..targets.len() {
+                if targets[ti].path == graph { seen = true }
+            }
+            if !seen { targets.push(BuildTarget { kind: "graph", path: graph.clone() }) }
+        }
     }
     let shader_dir = join_path(root, "shaders")
     let shaders = scan_dir_files(shader_dir, ".wgsl")
@@ -664,7 +675,7 @@ pub fn project_targets(root: str) -> Vec<BuildTarget> needs { std.sys.Fs } {
             targets.push(BuildTarget { kind: "shader", path: shaders[i].clone() })
         }
     }
-    let asset_dirs = [join_path(root, "examples/demo/assets"), join_path(root, "examples/editor/assets")]
+    let asset_dirs = [join_path(root, "examples/demo/assets"), join_path(root, "examples/editor/assets"), join_path(root, "assets")]
     for d in 0..asset_dirs.len() {
         let pngs = scan_dir_files(asset_dirs[d], ".png")
         for i in 0..pngs.len() {

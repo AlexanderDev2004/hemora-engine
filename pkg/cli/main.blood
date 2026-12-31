@@ -1,0 +1,176 @@
+namespace hemora.cli
+
+const CLI_VERSION: str = "0.1.0"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    let parsed = parse_args(args)
+    if parsed.error.len() > 0u64 {
+        return report_error(parsed.format, parsed.quiet, "", parsed.error)
+    }
+    if parsed.help {
+        return try { cmd_help(parsed)? } catch { std.sys.IoError { .. } => 2u8 }
+    }
+    if parsed.args.len() == 0u64 {
+        return try { cmd_help(parsed)? } catch { std.sys.IoError { .. } => 2u8 }
+    }
+    let cmd = parsed.args[0].clone()
+    if cmd == "help" {
+        return try { cmd_help(parsed)? } catch { std.sys.IoError { .. } => 2u8 }
+    }
+    let result: u8 = try {
+        run_command(cmd, parsed)?
+    } catch {
+        CliError.Message { text } => report_error(parsed.format, parsed.quiet, cmd, text),
+        std.sys.IoError { .. } => report_error(parsed.format, parsed.quiet, cmd, "I/O error"),
+    }
+    result
+}
+
+priv fn run_command(cmd: str, parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError, std.sys.IoError } {
+    let sub_args: Vec<str> = []
+    for i in 1..parsed.args.len() {
+        sub_args.push(parsed.args[i].clone())
+    }
+    let sub = ParsedArgs {
+        format: parsed.format,
+        quiet: parsed.quiet,
+        help: parsed.help,
+        args: sub_args,
+        passthrough: clone_strs(parsed.passthrough),
+        error: parsed.error.clone(),
+    }
+    if cmd == "new" { return cmd_new(sub)? }
+    if cmd == "build" { return cmd_build(sub)? }
+    if cmd == "deps" { return cmd_deps(sub)? }
+    if cmd == "shader" { return cmd_shader(sub)? }
+    if cmd == "state" { return cmd_state(sub)? }
+    if cmd == "graph" { return cmd_graph(sub)? }
+    if cmd == "check" { return cmd_check_test(sub, false)? }
+    if cmd == "test" { return cmd_check_test(sub, true)? }
+    if cmd == "run" { return cmd_run(sub)? }
+    if cmd == "editor" { return cmd_editor(sub, "editor", ".")? }
+    if cmd == "open" { return cmd_editor(sub, "open", ".")? }
+    if cmd == "install" { return cmd_install(sub)? }
+    if cmd == "modules" { return cmd_modules(sub)? }
+    if cmd == "doctor" { return cmd_doctor(sub)? }
+    if cmd == "mcp" { return cmd_mcp(sub)? }
+    if cmd == "info" { return cmd_info(sub)? }
+    if cmd == "completions" { return cmd_completions(sub)? }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" { return cmd_version(sub)? }
+    fail CliError.Message { text: "unknown command '${cmd}' (run `hemora help`)" }
+}
+
+fn help_text() -> str {
+    return "hemora ${CLI_VERSION} - engine CLI for 2D/3D game projects\n\nUsage: hemora <command> [options] [-- program args]\n\nProject & game development:\n  new <dir> [--name NAME] [--template 2d|3d]   Scaffold a game project and register it in workspace.blood\n  build [root] [--cache-dir DIR] [--force]    Incremental build of graphs, shaders, textures, meshes\n  run [entry] [--project DIR] [-- args...]    Run a game entry with `blood run`\n  open [project] [--build] [--dry-run]        Open a project graph in the editor\n  editor [--project DIR] [--build] [--dry-run] Launch the editor\n  install <editor|demo|all> [--dry-run]       Build/install engine binaries\n  modules <list|add|remove> ...               List or manage project modules\n\nCI & automation:\n  check [project-dir]                         Run `blood check`\n  test [project-dir] [-k SUBSTR] [--show-output] Run `blood test`\n  deps --changed PATH [--cache-dir DIR]       Report affected targets/dependencies\n  shader PATH                                 Preprocess and validate a WGSL shader\n  state PATH                                  Inspect a persistent runtime snapshot\n  graph validate PATH                         Validate a Node Code graph JSON\n  graph pack IN OUT                           Pack graph JSON into an HGR1 binary asset\n  doctor                                      Check engine checkout, blood, clang, binaries\n  mcp [--build] [--dry-run]                   Build/launch the MCP stdio server\n  info                                        Engine/CLI overview\n  version                                     Print CLI version\n  completions <bash|zsh|fish|powershell>      Print shell completion script
+  help [command]                              Show this help\n\nGlobal options:\n  --format text|json|tsv   Structured output (aliases: --json, --tsv)\n  --quiet, -q              Suppress text output\n  --help, -h               Show help\n  --                       Pass remaining arguments to run/editor/open\n\nExit codes: 0 success, 1 command/build/validation failure, 2 usage or I/O error."
+}
+
+pub fn cmd_help(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let topic = ""
+    for i in 0..parsed.args.len() {
+        let a = parsed.args[i]
+        if a != "help" && topic.len() == 0u64 { topic = a.clone() }
+    }
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "help"); j.raw(","); j.field_bool("ok", true)
+        j.raw(","); j.field_str("name", "hemora")
+        j.raw(","); j.field_str("version", CLI_VERSION)
+        j.raw(","); j.field_str("usage", "hemora <command> [options] [-- program args]")
+        j.raw(","); j.field_str_array("commands", command_names())
+        j.raw(","); j.field_str_array("formats", ["text", "json", "tsv"])
+        j.raw(","); j.field_str_array("exit_codes", ["0 success", "1 command failure", "2 usage or I/O error"])
+        j.raw(","); j.field_str("help", help_text())
+        if topic.len() > 0u64 { j.raw(","); j.field_str("topic", topic) }
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["name", "hemora"]))?
+        write_line(tsv_row(["version", CLI_VERSION]))?
+        for k in 0..command_names().len() { write_line(tsv_row(["command", command_names()[k].clone()]))? }
+        write_line(tsv_row(["formats", "text,json,tsv"]))?
+        write_line(tsv_row(["exit_codes", "0=success,1=failure,2=usage/io"]))?
+    } else if !parsed.quiet {
+        write_line(help_text())?
+    }
+    0u8
+}
+
+pub fn command_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("new")
+    out.push("build")
+    out.push("deps")
+    out.push("shader")
+    out.push("state")
+    out.push("graph")
+    out.push("check")
+    out.push("test")
+    out.push("run")
+    out.push("editor")
+    out.push("open")
+    out.push("install")
+    out.push("modules")
+    out.push("doctor")
+    out.push("mcp")
+    out.push("info")
+    out.push("version")
+    out.push("completions")
+    out.push("help")
+    out
+}
+
+pub fn cmd_info(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let packages: Vec<str> = ["hemora.core", "hemora.gpu", "hemora.sdl", "hemora.script", "hemora.components", "hemora.live", "hemora.hotplay", "hemora.native", "hemora.cli", "hemora.mcp", "hemora.editor", "hemora.demo", "hemora.editorapp"]
+    let formats: Vec<str> = ["text", "json", "tsv"]
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "info"); j.raw(","); j.field_bool("ok", true)
+        j.raw(","); j.field_str("name", "Hemora")
+        j.raw(","); j.field_str("version", CLI_VERSION)
+        j.raw(","); j.field_str("language", "Blood 0.0.28 AOT native (LLVM)")
+        j.raw(","); j.field_str_array("packages", packages)
+        j.raw(","); j.field_str_array("modules", module_names())
+        j.raw(","); j.field_str_array("commands", command_names())
+        j.raw(","); j.field_str_array("formats", formats)
+        j.raw(","); j.field_str_array("exit_codes", ["0 success", "1 command failure", "2 usage or I/O error"])
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["name", "Hemora"]))?
+        write_line(tsv_row(["version", CLI_VERSION]))?
+        write_line(tsv_row(["language", "Blood 0.0.28 AOT native (LLVM)"]))?
+        write_line(tsv_row(["packages", std.text.join(packages, ",")]))?
+        write_line(tsv_row(["modules", std.text.join(module_names(), ",")]))?
+        write_line(tsv_row(["commands", std.text.join(command_names(), ",")]))?
+        write_line(tsv_row(["formats", "text,json,tsv"]))?
+    } else if !parsed.quiet {
+        write_line("Hemora ${CLI_VERSION} - 2D/3D game engine (Blood AOT native)")?
+        write_line("packages: ${std.text.join(packages, ", ")}")?
+        write_line("modules: ${std.text.join(module_names(), ", ")}")?
+        write_line("commands: ${std.text.join(command_names(), ", ")}")?
+        write_line("formats: text, json, tsv; exit codes: 0 ok, 1 failure, 2 usage/io")?
+    }
+    0u8
+}
+
+pub fn cmd_version(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "version"); j.raw(","); j.field_bool("ok", true)
+        j.raw(","); j.field_str("name", "hemora")
+        j.raw(","); j.field_str("version", CLI_VERSION)
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["name", "hemora"]))?
+        write_line(tsv_row(["version", CLI_VERSION]))?
+    } else if !parsed.quiet {
+        write_line("hemora ${CLI_VERSION}")?
+    }
+    0u8
+}

@@ -1,0 +1,416 @@
+namespace hemora.cli
+
+pub fn cmd_build(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let root = "."
+    let cache_arg = ""
+    let force = false
+    let i: u64 = 0u64
+    while i < parsed.args.len() {
+        let a = parsed.args[i]
+        if a == "--cache-dir" && i + 1u64 < parsed.args.len() {
+            i += 1u64
+            cache_arg = parsed.args[i].clone()
+        } else if a == "--force" {
+            force = true
+        } else if !a.starts_with("-") && root == "." {
+            root = a.clone()
+        } else {
+            fail CliError.Message { text: "unexpected argument '${a}'" }
+        }
+        i += 1u64
+    }
+    let cache_dir = if cache_arg.len() > 0u64 {
+        cache_arg
+    } else {
+        match load_manifest(root) {
+            .Some(m) => join_path(root, m.cache_dir),
+            .None => join_path(root, ".hemora/cache"),
+        }
+    }
+    let targets = hemora.live.project_targets(root)
+    let target_count = targets.len()
+    let c = hemora.live.IncrementalCompiler.new(cache_dir)
+    c.options.force = force
+    let report = c.build(targets)
+    let ok = report.failed == 0u64
+    let code: u8 = if ok { 0u8 } else { 1u8 }
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "build"); j.raw(","); j.field_bool("ok", ok)
+        j.raw(","); j.field_str("root", root)
+        j.raw(","); j.field_str("cache_dir", cache_dir)
+        j.raw(","); j.field_bool("force", force)
+        j.raw(","); j.field_uint("targets", target_count)
+        j.raw(","); j.field_uint("compiled", report.compiled)
+        j.raw(","); j.field_uint("skipped", report.skipped)
+        j.raw(","); j.field_uint("failed", report.failed)
+        j.raw(","); j.field_uint("cache_hits", report.cache_hits)
+        j.raw(","); j.key("errors"); j.raw("[")
+        for k in 0..report.errors.len() {
+            if k > 0u64 { j.raw(",") }
+            j.raw("{"); j.field_str("target", report.errors[k].target)
+            j.raw(","); j.field_str("error", report.errors[k].error)
+            j.raw("}")
+        }
+        j.raw("]")
+        j.raw(","); j.field_str_array("keys", report.keys)
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["root", root.clone()]))?
+        write_line(tsv_row(["cache_dir", cache_dir.clone()]))?
+        write_line(tsv_row(["targets", "${target_count}"]))?
+        write_line(tsv_row(["compiled", "${report.compiled}"]))?
+        write_line(tsv_row(["skipped", "${report.skipped}"]))?
+        write_line(tsv_row(["failed", "${report.failed}"]))?
+        write_line(tsv_row(["cache_hits", "${report.cache_hits}"]))?
+        for k in 0..report.errors.len() {
+            write_line(tsv_row(["error.${report.errors[k].target}", report.errors[k].error.clone()]))?
+        }
+    } else if !parsed.quiet {
+        write_line("build: ${target_count} targets (${report.compiled} compiled, ${report.skipped} skipped, ${report.failed} failed, ${report.cache_hits} cache hits)")?
+        for k in 0..report.errors.len() {
+            write_line("  error: ${report.errors[k].target}: ${report.errors[k].error}")?
+        }
+    }
+    code
+}
+
+pub fn cmd_deps(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let cache_arg = ""
+    let changed = ""
+    let i: u64 = 0u64
+    while i < parsed.args.len() {
+        let a = parsed.args[i]
+        if a == "--cache-dir" && i + 1u64 < parsed.args.len() {
+            i += 1u64
+            cache_arg = parsed.args[i].clone()
+        } else if a == "--changed" && i + 1u64 < parsed.args.len() {
+            i += 1u64
+            changed = parsed.args[i].clone()
+        } else {
+            fail CliError.Message { text: "unexpected argument '${a}'" }
+        }
+        i += 1u64
+    }
+    if changed.len() == 0u64 {
+        fail CliError.Message { text: "usage: hemora deps --changed PATH [--cache-dir DIR]" }
+    }
+    let cache_dir = if cache_arg.len() > 0u64 {
+        cache_arg
+    } else {
+        match load_manifest(".") {
+            .Some(m) => m.cache_dir,
+            .None => ".hemora/cache",
+        }
+    }
+    let cache_path = join_path(cache_dir, "build-cache.json")
+    if !path_exists(cache_path) {
+        return report_failure(parsed.format, parsed.quiet, "deps", "build cache not found at ${cache_path} (run hemora build first)", 1u8)
+    }
+    let cache = hemora.live.BuildCache.load(cache_path)
+    let affected = cache.deps.affected(changed)
+    let deps = cache.deps.dependencies(changed)
+    let closure = cache.deps.closure(changed)
+    let entries = cache.entries.len()
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "deps"); j.raw(","); j.field_bool("ok", true)
+        j.raw(","); j.field_str("cache_dir", cache_dir)
+        j.raw(","); j.field_str("changed", changed)
+        j.raw(","); j.field_uint("entries", entries)
+        j.raw(","); j.field_str_array("affected", affected)
+        j.raw(","); j.field_str_array("dependencies", deps)
+        j.raw(","); j.field_str_array("closure", closure)
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["cache_dir", cache_dir.clone()]))?
+        write_line(tsv_row(["changed", changed.clone()]))?
+        write_line(tsv_row(["entries", "${entries}"]))?
+        for k in 0..affected.len() { write_line(tsv_row(["affected", affected[k].clone()]))? }
+        for k in 0..deps.len() { write_line(tsv_row(["dependency", deps[k].clone()]))? }
+        for k in 0..closure.len() { write_line(tsv_row(["closure", closure[k].clone()]))? }
+    } else if !parsed.quiet {
+        write_line("deps: ${changed} (${entries} cached targets)")?
+        for k in 0..affected.len() { write_line("  affected: ${affected[k]}")? }
+        for k in 0..deps.len() { write_line("  depends on: ${deps[k]}")? }
+        for k in 0..closure.len() { write_line("  closure: ${closure[k]}")? }
+    }
+    0u8
+}
+
+pub fn cmd_shader(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let path = ""
+    for i in 0..parsed.args.len() {
+        let a = parsed.args[i]
+        if a.starts_with("-") { fail CliError.Message { text: "unexpected argument '${a}'" } }
+        if path.len() == 0u64 { path = a.clone() } else { fail CliError.Message { text: "unexpected argument '${a}'" } }
+    }
+    if path.len() == 0u64 {
+        fail CliError.Message { text: "usage: hemora shader PATH" }
+    }
+    let r = hemora.live.compile_shader_file(path)
+    let ok = r.ok
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "shader"); j.raw(","); j.field_bool("ok", ok)
+        j.raw(","); j.field_str("path", path)
+        j.raw(","); j.field_bool("valid", ok)
+        j.raw(","); j.field_str("hash", r.hash)
+        j.raw(","); j.field_str_array("deps", r.deps)
+        j.raw(","); j.field_str("error", r.error)
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["path", path.clone()]))?
+        write_line(tsv_row(["valid", if ok { "true" } else { "false" }]))?
+        write_line(tsv_row(["hash", r.hash.clone()]))?
+        write_line(tsv_row(["error", r.error.clone()]))?
+        for k in 0..r.deps.len() { write_line(tsv_row(["dep", r.deps[k].clone()]))? }
+    } else if !parsed.quiet {
+        if ok {
+            write_line("shader: ${path} valid (hash ${r.hash}, ${r.deps.len()} includes)")?
+        } else {
+            write_line("shader: ${path} invalid: ${r.error}")?
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_state(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let path = ""
+    for i in 0..parsed.args.len() {
+        let a = parsed.args[i]
+        if a.starts_with("-") { fail CliError.Message { text: "unexpected argument '${a}'" } }
+        if path.len() == 0u64 { path = a.clone() } else { fail CliError.Message { text: "unexpected argument '${a}'" } }
+    }
+    if path.len() == 0u64 {
+        fail CliError.Message { text: "usage: hemora state PATH" }
+    }
+    let snap = match hemora.live.RuntimeSnapshot.load(path) {
+        .Some(s) => s,
+        .None => return report_failure(parsed.format, parsed.quiet, "state", "runtime snapshot not found or invalid at ${path}", 1u8),
+    }
+    let alive: u64 = 0u64
+    for i in 0..snap.world.entities.len() {
+        if snap.world.entities[i].alive { alive += 1u64 }
+    }
+    let asset_list: Vec<str> = []
+    for i in 0..snap.assets.len() { asset_list.push("${snap.assets[i].path}=${snap.assets[i].hash}") }
+    let shader_list: Vec<str> = []
+    for i in 0..snap.shaders.len() { shader_list.push("${snap.shaders[i].path}=${snap.shaders[i].hash}") }
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", "state"); j.raw(","); j.field_bool("ok", true)
+        j.raw(","); j.field_str("path", path)
+        j.raw(","); j.field_bool("found", true)
+        j.raw(","); j.field_uint("schema", snap.schema.to_u64())
+        j.raw(","); j.field_str("fingerprint", snap.fingerprint)
+        j.raw(","); j.field_str("graph_path", snap.graph_path)
+        j.raw(","); j.field_str("graph_hash", snap.graph_hash)
+        j.raw(","); j.field_uint("tick", snap.tick)
+        j.raw(","); j.field_num("time", snap.time)
+        j.raw(","); j.field_uint("entities", snap.world.entities.len())
+        j.raw(","); j.field_uint("alive", alive)
+        j.raw(","); j.field_str_array("assets", asset_list)
+        j.raw(","); j.field_str_array("shaders", shader_list)
+        j.raw(","); j.field_uint("extra_len", snap.extra.len())
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["path", path.clone()]))?
+        write_line(tsv_row(["found", "true"]))?
+        write_line(tsv_row(["schema", "${snap.schema}"]))?
+        write_line(tsv_row(["fingerprint", snap.fingerprint.clone()]))?
+        write_line(tsv_row(["graph_path", snap.graph_path.clone()]))?
+        write_line(tsv_row(["graph_hash", snap.graph_hash.clone()]))?
+        write_line(tsv_row(["tick", "${snap.tick}"]))?
+        write_line(tsv_row(["time", "${snap.time}"]))?
+        write_line(tsv_row(["entities", "${snap.world.entities.len()}"]))?
+        write_line(tsv_row(["alive", "${alive}"]))?
+        write_line(tsv_row(["extra_len", "${snap.extra.len()}"]))?
+        for k in 0..asset_list.len() { write_line(tsv_row(["asset", asset_list[k].clone()]))? }
+        for k in 0..shader_list.len() { write_line(tsv_row(["shader", shader_list[k].clone()]))? }
+    } else if !parsed.quiet {
+        write_line("state: ${path}")?
+        write_line("  schema=${snap.schema} tick=${snap.tick} time=${snap.time} entities=${snap.world.entities.len()} alive=${alive}")?
+        write_line("  graph=${snap.graph_path} (${snap.graph_hash})")?
+        write_line("  fingerprint=${snap.fingerprint} assets=${snap.assets.len()} shaders=${snap.shaders.len()} extra_len=${snap.extra.len()}")?
+    }
+    0u8
+}
+
+pub fn cmd_graph(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if parsed.args.len() == 0u64 {
+        fail CliError.Message { text: "usage: hemora graph <validate|pack> ..." }
+    }
+    let sub = parsed.args[0].clone()
+    if sub == "validate" {
+        if parsed.args.len() != 2u64 {
+            fail CliError.Message { text: "usage: hemora graph validate PATH" }
+        }
+        let path = parsed.args[1].clone()
+        let text = match read_file_text(path) {
+            .Some(t) => t,
+            .None => return report_failure(parsed.format, parsed.quiet, "graph validate", "cannot read ${path}", 1u8),
+        }
+        let g = std.json.decode<hemora.script.Graph>(text) catch {
+            std.json.Bad { .. } => return report_failure(parsed.format, parsed.quiet, "graph validate", "${path}: invalid graph JSON", 1u8),
+        }
+        let issues = hemora.script.graph_issues(g)
+        let unreachable = hemora.script.unreachable_nodes(g)
+        let errors: Vec<str> = []
+        for k in 0..issues.len() { errors.push(issues[k].message.clone()) }
+        let warnings: Vec<str> = []
+        for k in 0..unreachable.len() { warnings.push("node ${unreachable[k]} is unreachable from the entry") }
+        let ok = issues.len() == 0u64
+        if parsed.format is .Json {
+            let j = Json.new()
+            j.raw("{"); j.field_str("command", "graph validate"); j.raw(","); j.field_bool("ok", ok)
+            j.raw(","); j.field_str("path", path)
+            j.raw(","); j.field_bool("valid", ok)
+            j.raw(","); j.field_uint("entry", g.entry.to_u64())
+            j.raw(","); j.field_uint("nodes", g.nodes.len())
+            j.raw(","); j.field_str_array("errors", errors)
+            j.raw(","); j.field_str_array("warnings", warnings)
+            j.raw(","); j.key("issues"); j.raw("[")
+            for k in 0..issues.len() {
+                if k > 0u64 { j.raw(",") }
+                j.raw("{"); j.field_str("message", issues[k].message)
+                j.raw(","); j.field_int("node", issues[k].node)
+                j.raw("}")
+            }
+            j.raw("]")
+            j.raw(","); j.key("unreachable"); j.raw("[")
+            for k in 0..unreachable.len() {
+                if k > 0u64 { j.raw(",") }
+                j.uint(unreachable[k])
+            }
+            j.raw("]}")
+            write_line(j.finish())?
+        } else if parsed.format is .Tsv {
+            write_line("field\tvalue")?
+            write_line(tsv_row(["path", path.clone()]))?
+            write_line(tsv_row(["valid", if ok { "true" } else { "false" }]))?
+            write_line(tsv_row(["entry", "${g.entry}"]))?
+            write_line(tsv_row(["nodes", "${g.nodes.len()}"]))?
+            for k in 0..errors.len() { write_line(tsv_row(["error", errors[k].clone()]))? }
+            for k in 0..warnings.len() { write_line(tsv_row(["warning", warnings[k].clone()]))? }
+        } else if !parsed.quiet {
+            if ok { write_line("graph: ${path} valid (${g.nodes.len()} nodes, entry ${g.entry})")? }
+            else { write_line("graph: ${path} invalid (${errors.len()} errors, ${warnings.len()} warnings)")? }
+            for k in 0..errors.len() { write_line("  error: ${errors[k]}")? }
+            for k in 0..warnings.len() { write_line("  warning: ${warnings[k]}")? }
+        }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if sub == "pack" {
+        if parsed.args.len() != 3u64 {
+            fail CliError.Message { text: "usage: hemora graph pack IN OUT" }
+        }
+        let in_path = parsed.args[1].clone()
+        let out_path = parsed.args[2].clone()
+        let text = match read_file_text(in_path) {
+            .Some(t) => t,
+            .None => return report_failure(parsed.format, parsed.quiet, "graph pack", "cannot read ${in_path}", 1u8),
+        }
+        let g = std.json.decode<hemora.script.Graph>(text) catch {
+            std.json.Bad { .. } => return report_failure(parsed.format, parsed.quiet, "graph pack", "${in_path}: invalid graph JSON", 1u8),
+        }
+        let errors = hemora.script.validate_graph(g)
+        if errors.len() > 0u64 {
+            return report_failure(parsed.format, parsed.quiet, "graph pack", "${in_path}: ${errors[0]}", 1u8)
+        }
+        let packed = hemora.script.encode_binary(g)
+        ensure_parent(out_path)?
+        std.sys.Fs.write(out_path, packed)?
+        let hash = hemora.live.content_hash(packed.view_of())
+        let size = packed.len()
+        if parsed.format is .Json {
+            let j = Json.new()
+            j.raw("{"); j.field_str("command", "graph pack"); j.raw(","); j.field_bool("ok", true)
+            j.raw(","); j.field_str("in", in_path)
+            j.raw(","); j.field_str("out", out_path)
+            j.raw(","); j.field_uint("nodes", g.nodes.len())
+            j.raw(","); j.field_uint("bytes", size)
+            j.raw(","); j.field_str("hash", hash)
+            j.raw("}")
+            write_line(j.finish())?
+        } else if parsed.format is .Tsv {
+            write_line("field\tvalue")?
+            write_line(tsv_row(["in", in_path.clone()]))?
+            write_line(tsv_row(["out", out_path.clone()]))?
+            write_line(tsv_row(["nodes", "${g.nodes.len()}"]))?
+            write_line(tsv_row(["bytes", "${size}"]))?
+            write_line(tsv_row(["hash", hash.clone()]))?
+        } else if !parsed.quiet {
+            write_line("graph: packed ${g.nodes.len()} nodes -> ${out_path} (${size} bytes, ${hash})")?
+        }
+        return 0u8
+    }
+    fail CliError.Message { text: "unknown graph command '${sub}' (expected validate or pack)" }
+}
+
+pub fn cmd_check_test(parsed: ParsedArgs, test_mode: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { CliError, std.sys.IoError } {
+    let command = if test_mode { "test" } else { "check" }
+    let path = "."
+    let filter = ""
+    let show_output = false
+    let i: u64 = 0u64
+    while i < parsed.args.len() {
+        let a = parsed.args[i]
+        if test_mode && (a == "--filter" || a == "-k") && i + 1u64 < parsed.args.len() {
+            i += 1u64
+            filter = parsed.args[i].clone()
+        } else if test_mode && a == "--show-output" {
+            show_output = true
+        } else if !a.starts_with("-") && path == "." {
+            path = a.clone()
+        } else {
+            fail CliError.Message { text: "unexpected argument '${a}'" }
+        }
+        i += 1u64
+    }
+    let args: Vec<str> = []
+    args.push(command.clone())
+    if test_mode && filter.len() > 0u64 {
+        args.push("-k")
+        args.push(filter.clone())
+    }
+    if test_mode && show_output {
+        args.push("--show-output")
+    }
+    let dir = abs_path(path)
+    let res = run_capture("blood", args, dir)
+    if !res.ran {
+        return report_failure(parsed.format, parsed.quiet, command, "could not run 'blood' (is it on PATH?)", 2u8)
+    }
+    let ok = res.ok
+    let code: u8 = if ok { 0u8 } else { 1u8 }
+    if parsed.format is .Json {
+        let j = Json.new()
+        j.raw("{"); j.field_str("command", command); j.raw(","); j.field_bool("ok", ok)
+        j.raw(","); j.field_str("path", dir)
+        j.raw(","); j.field_int("exit_code", res.code.to_i64())
+        j.raw(","); j.field_str("stdout", res.stdout)
+        j.raw(","); j.field_str("stderr", res.stderr)
+        j.raw("}")
+        write_line(j.finish())?
+    } else if parsed.format is .Tsv {
+        write_line("field\tvalue")?
+        write_line(tsv_row(["ok", if ok { "true" } else { "false" }]))?
+        write_line(tsv_row(["exit_code", "${res.code}"]))?
+        write_line(tsv_row(["path", dir.clone()]))?
+        write_line(tsv_row(["stdout", res.stdout.clone()]))?
+        write_line(tsv_row(["stderr", res.stderr.clone()]))?
+    } else if !parsed.quiet {
+        if res.stdout.len() > 0u64 { write_text(res.stdout)? }
+        if res.stderr.len() > 0u64 { write_text(res.stderr)? }
+    }
+    code
+}

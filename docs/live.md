@@ -211,7 +211,15 @@ blood build hemora.demo.main --export-rt --state-type hemora.hotplay.PlayState -
 ./out/hemora_editor
 ./out/hemora_editor --play2d --cache-dir .hemora/editor
 ./out/hemora_editor --no-live
+
+# CLI equivalents with structured JSON/TSV output for CI and automation
+./out/hemora_cli build --json
+./out/hemora_cli deps --changed shaders/common.wgsl --json
+./out/hemora_cli shader shaders/sprite.wgsl --json
+./out/hemora_cli state .hemora/demo/state.json --json
 ```
+
+See [docs/cli.md](cli.md) for the full CLI reference.
 
 Default cache directories are `.hemora/demo` and `.hemora/editor`. Each contains
 `build-cache.json`, `artifacts/`, and `state.json`; the native demo host also caches hot

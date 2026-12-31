@@ -1,0 +1,106 @@
+namespace hemora.cli
+
+test "cli integration: build, structured output, exit codes, scaffolding, and completions" {
+    provide { std.sys.Host } {
+        let repo = engine_root()
+        let work = "out/cli_integration"
+        hemora.live.remove_tree_if_exists(work)?
+        std.sys.Fs.make_dir_all("out/cli_integration/engine/pkg/core")?
+        let bin_rel = "out/cli_integration/hemora_cli"
+        let bin_abs = join_path(repo, bin_rel)
+        let bargs: Vec<str> = ["build", "hemora.cli.main", "-o", bin_rel]
+        let build = run_capture("blood", bargs, repo)
+        assert build.ok
+
+        let v = run_capture(bin_abs, ["version", "--json"].to_vec(), repo)
+        assert v.ok && v.stdout.contains("\"command\":\"version\"") && v.stdout.contains("\"ok\":true")
+
+        let m = run_capture(bin_abs, ["modules", "list", "--tsv"].to_vec(), repo)
+        assert m.ok && m.stdout.contains("name\tpackage\tfolder\tdescription") && m.stdout.contains("core\themora.core")
+
+        let c = run_capture(bin_abs, ["completions", "bash"].to_vec(), repo)
+        assert c.ok && c.stdout.contains("complete -F _hemora_complete hemora")
+        let cj = run_capture(bin_abs, ["completions", "zsh", "--json"].to_vec(), repo)
+        assert cj.ok && cj.stdout.contains("\"shell\":\"zsh\"")
+        let cp = run_capture(bin_abs, ["completions", "powershell", "--json"].to_vec(), repo)
+        assert cp.ok && cp.stdout.contains("Register-ArgumentCompleter")
+        let cb = run_capture(bin_abs, ["completions", "nope"].to_vec(), repo)
+        assert !cb.ok && cb.code == 2
+
+        let s = run_capture(bin_abs, ["shader", "shaders/sprite.wgsl", "--json"].to_vec(), repo)
+        assert s.ok && s.stdout.contains("\"valid\":true")
+        std.sys.write_text("out/cli_integration/bad.wgsl", "not a shader\n")?
+        let sb = run_capture(bin_abs, ["shader", "out/cli_integration/bad.wgsl", "--json"].to_vec(), repo)
+        assert sb.code == 1 && sb.stdout.contains("\"ok\":false")
+        let su = run_capture(bin_abs, ["shader", "--json"].to_vec(), repo)
+        assert su.code == 2
+
+        std.sys.write_text("out/cli_integration/bad_graph.json", "{\"entry\":0,\"nodes\":[{\"op\":{\"Jump\":{\"node\":9}},\"next\":-1}]}\n")?
+        let gv = run_capture(bin_abs, ["graph", "validate", "out/cli_integration/bad_graph.json", "--json"].to_vec(), repo)
+        assert gv.code == 1 && gv.stdout.contains("\"valid\":false")
+        let gp = run_capture(bin_abs, ["graph", "pack", "examples/demo/assets/patrol.json", "out/cli_integration/patrol.hgr", "--json"].to_vec(), repo)
+        assert gp.ok && path_exists(join_path(repo, "out/cli_integration/patrol.hgr"))
+
+        let cache = join_path(repo, "out/cli_integration/cache")
+        let b1 = run_capture(bin_abs, ["build", "--cache-dir", cache.clone(), "--json"].to_vec(), repo)
+        assert b1.ok && b1.stdout.contains("\"failed\":0")
+        let b2 = run_capture(bin_abs, ["build", "--cache-dir", cache.clone(), "--json"].to_vec(), repo)
+        assert b2.ok && b2.stdout.contains("\"compiled\":0")
+        let d = run_capture(bin_abs, ["deps", "--changed", "shaders/common.wgsl", "--cache-dir", cache.clone(), "--json"].to_vec(), repo)
+        assert d.ok && d.stdout.contains("shaders/sprite.wgsl")
+        let dm = run_capture(bin_abs, ["deps", "--changed", "shaders/common.wgsl", "--cache-dir", "out/cli_integration/missing", "--json"].to_vec(), repo)
+        assert dm.code == 1
+
+        let dr = run_capture(bin_abs, ["doctor", "--json"].to_vec(), repo)
+        assert dr.ok && dr.stdout.contains("\"engine_root\"")
+
+        let engine = join_path(repo, "out/cli_integration/engine")
+        std.sys.write_text(join_path(engine, "workspace.blood"), "Workspace {\n    members: [\"pkg/core\"]\n}\n")?
+        std.sys.write_text(join_path(engine, "pkg/core/package.blood"), "Package { name: \"hemora.core\" }\n")?
+        let nw = run_capture(bin_abs, ["new", "games/test", "--template", "2d", "--json"].to_vec(), engine)
+        assert nw.ok && nw.stdout.contains("\"name\":\"test\"")
+        assert path_exists(join_path(engine, "games/test/hemora.json"))
+        assert path_exists(join_path(engine, "games/test/package.blood"))
+        assert (read_file_text(join_path(engine, "workspace.blood")) ?? "").contains("\"games/test\"")
+        let ma = run_capture(bin_abs, ["modules", "add", "live", "--project", "games/test", "--json"].to_vec(), engine)
+        assert ma.ok && (read_file_text(join_path(engine, "games/test/package.blood")) ?? "").contains("hemora.live")
+        let op = run_capture(bin_abs, ["open", "games/test", "--dry-run", "--json"].to_vec(), engine)
+        assert op.ok && op.stdout.contains("--graph") && op.stdout.contains("would_build")
+
+        // run launch paths: standalone packages under out/ (no workspace member needed)
+        let runpkg = "out/cli_integration/runpkg"
+        std.sys.Fs.make_dir_all(runpkg)?
+        std.sys.write_text(join_path(runpkg, "package.blood"), "Package {\n    name: \"clirun\"\n    version: \"0.1.0\"\n    entry: \"clirun.main\"\n    caps: [.Stdio]\n}\n")?
+        std.sys.write_text(join_path(runpkg, "main.blood"), "namespace clirun\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(\"clirun ok\\n\")?\n}\n")?
+        std.sys.write_text(join_path(runpkg, "hemora.json"), "{\"name\":\"clirun\",\"version\":\"0.1.0\",\"template\":\"2d\",\"entry\":\"clirun.main\",\"graph\":\"\",\"cache_dir\":\".hemora/clirun\",\"modules\":[]}\n")?
+        let rj = run_capture(bin_abs, ["run", "--project", runpkg.clone(), "--json"].to_vec(), repo)
+        assert rj.ok && rj.stdout.contains("clirun ok") && rj.stdout.contains("\"exit_code\":0")
+        let rt = run_capture(bin_abs, ["run", "--project", runpkg.clone()].to_vec(), repo)
+        assert rt.ok && rt.stdout.contains("clirun ok")
+        let failpkg = "out/cli_integration/failpkg"
+        std.sys.Fs.make_dir_all(failpkg)?
+        std.sys.write_text(join_path(failpkg, "package.blood"), "Package {\n    name: \"clirun_fail\"\n    version: \"0.1.0\"\n    entry: \"clirun_fail.main\"\n    caps: []\n}\n")?
+        std.sys.write_text(join_path(failpkg, "main.blood"), "namespace clirun_fail\npub fn main() -> u8 { 3u8 }\n")?
+        let rfj = run_capture(bin_abs, ["run", "clirun_fail.main", "--project", failpkg.clone(), "--json"].to_vec(), repo)
+        assert rfj.code == 1 && rfj.stdout.contains("\"exit_code\":3") && rfj.stdout.contains("\"ok\":false")
+        let rft = run_capture(bin_abs, ["run", "clirun_fail.main", "--project", failpkg.clone()].to_vec(), repo)
+        assert rft.code == 1
+
+        // editor launch paths: build the editor, then launch through editor and open
+        let ebargs: Vec<str> = ["build", "hemora.editorapp.main", "-o", "out/hemora_editor"]
+        let eb = run_capture("blood", ebargs, repo)
+        assert eb.ok
+        let ej = run_capture(bin_abs, ["editor", "--json", "--", "--selftest"].to_vec(), repo)
+        assert ej.ok && ej.stdout.contains("\"command\":\"editor\"") && ej.stdout.contains("\"exit_code\":0") && ej.stdout.contains("selftest ok")
+        let et = run_capture(bin_abs, ["editor", "--", "--selftest"].to_vec(), repo)
+        assert et.ok && et.stdout.contains("selftest ok")
+        let openproj = "out/cli_integration/openproj"
+        std.sys.Fs.make_dir_all(join_path(openproj, "assets"))?
+        std.sys.write_text(join_path(openproj, "assets/patrol.json"), read_file_text("examples/demo/assets/patrol.json") ?? "")?
+        std.sys.write_text(join_path(openproj, "hemora.json"), "{\"name\":\"openproj\",\"version\":\"0.1.0\",\"template\":\"2d\",\"entry\":\"openproj.main\",\"graph\":\"assets/patrol.json\",\"cache_dir\":\".hemora/openproj\",\"modules\":[]}\n")?
+        let oj = run_capture(bin_abs, ["open", openproj.clone(), "--json", "--", "--selftest"].to_vec(), repo)
+        assert oj.ok && oj.stdout.contains("--graph") && oj.stdout.contains("selftest ok")
+
+        hemora.live.remove_tree_if_exists(work)?
+    }
+}
