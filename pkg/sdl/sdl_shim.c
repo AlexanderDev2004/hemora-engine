@@ -5,6 +5,7 @@
 
 static char spike_text[128];
 static int spike_text_len = 0;
+static float spike_wheel_y = 0.0f;
 
 const char* spike_sdl_last_error(void) {
     return SDL_GetError();
@@ -29,7 +30,18 @@ int spike_sdl_poll(SDL_Event* out) {
             spike_text[spike_text_len++] = ev.text.text[i];
         }
     }
+    if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
+        spike_wheel_y += ev.wheel.y;
+    }
     return 1;
+}
+
+// Returns the accumulated vertical wheel delta since the last call (positive = up)
+// and resets the accumulator.
+float spike_sdl_wheel_take(void) {
+    float v = spike_wheel_y;
+    spike_wheel_y = 0.0f;
+    return v;
 }
 
 int spike_sdl_text_take(char* out, int cap) {

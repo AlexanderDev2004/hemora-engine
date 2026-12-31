@@ -13,6 +13,7 @@ pub const COL_SELECT: u32 = 0x1d4ed8ff
 pub const COL_BUTTON: u32 = 0x243244ff
 pub const COL_GOOD: u32 = 0x34d399ff
 pub const COL_WARN: u32 = 0xfbbf24ff
+pub const COL_ERROR: u32 = 0xf87171ff
 pub const COL_NODE: u32 = 0x1b2433ff
 pub const COL_NODE_SEL: u32 = 0x223a5eff
 pub const COL_LINK: u32 = 0x64748bff

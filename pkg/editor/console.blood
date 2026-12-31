@@ -1,0 +1,433 @@
+namespace hemora.editor
+
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Info
+    Warning
+    Error
+}
+
+pub struct LogEntry {
+    pub level: LogLevel
+    pub time: f32
+    pub text: str
+    /// Graph node this message refers to (`-1` = none); click-to-jump selects it.
+    pub node: i64
+    /// Field row of the selected node this message refers to (`-1` = none).
+    pub field: i64
+}
+
+pub const CONSOLE_SEARCH_MAX: u64 = 40u64;
+
+/// Editor console: collects info, warning, and error messages with timestamps, tracks
+/// per-level counts, supports severity filters, text search, and selection, and exports
+/// plain text for the clipboard or an AI assistant (see the MCP `console_read` tool).
+pub struct Console {
+    entries: Vec<LogEntry>
+    pub show_info: bool
+    pub show_warning: bool
+    pub show_error: bool
+    /// Selected absolute entry index, or `-1`.
+    pub selected: i64
+    /// Rows scrolled up from the newest message (`0` = follow the bottom).
+    pub scroll: u64
+    /// Incremented whenever entries change (push/clear), so apps know when to persist.
+    pub revision: u64
+    search_buf: Vec<u8>
+    /// Caret position in `search_buf` (`0..search_buf.len()`).
+    pub search_caret: u64
+}
+
+pub fn Console.new() -> Console {
+    Console {
+        entries: [],
+        show_info: true,
+        show_warning: true,
+        show_error: true,
+        selected: -1i64,
+        scroll: 0u64,
+        revision: 0u64,
+        search_buf: [],
+        search_caret: 0u64,
+    }
+}
+
+pub fn Console.info(mut c: Console, time: f32, text: str) {
+    c.push(.Info, time, text, -1i64, -1i64)
+}
+
+pub fn Console.warn(mut c: Console, time: f32, text: str) {
+    c.push(.Warning, time, text, -1i64, -1i64)
+}
+
+pub fn Console.error(mut c: Console, time: f32, text: str) {
+    c.push(.Error, time, text, -1i64, -1i64)
+}
+
+/// Info message that can jump to graph node `node` (and optionally field row `field`).
+pub fn Console.info_at(mut c: Console, time: f32, text: str, node: i64, field: i64) {
+    c.push(.Info, time, text, node, field)
+}
+
+pub fn Console.warn_at(mut c: Console, time: f32, text: str, node: i64, field: i64) {
+    c.push(.Warning, time, text, node, field)
+}
+
+pub fn Console.error_at(mut c: Console, time: f32, text: str, node: i64, field: i64) {
+    c.push(.Error, time, text, node, field)
+}
+
+priv fn level_shown(c: Console, level: LogLevel) -> bool {
+    if level == .Info {
+        c.show_info
+    } else if level == .Warning {
+        c.show_warning
+    } else {
+        c.show_error
+    }
+}
+
+priv fn ascii_lower(ch: u8) -> u8 {
+    if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+}
+
+/// Case-insensitive substring match against the current search text.
+priv fn Console.matches_search(c: Console, text: str) -> bool {
+    let n = c.search_buf.len()
+    if n == 0u64 { return true }
+    let m = text.len()
+    if n > m { return false }
+    let last = m - n
+    let i: u64 = 0
+    while i <= last {
+        let ok = true
+        let j: u64 = 0
+        while j < n {
+            if ascii_lower(text.byte(i + j)) != ascii_lower(c.search_buf[j]) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn Console.entry_shown(c: Console, i: u64) -> bool {
+    if i >= c.entries.len() { return false }
+    let e = c.entries[i]
+    level_shown(c, e.level) && c.matches_search(e.text)
+}
+
+/// Whether entry `index` passes the current severity and search filters.
+pub fn Console.is_visible_entry(c: Console, index: i64) -> bool {
+    if index < 0i64 { return false }
+    c.entry_shown(index.to_u64())
+}
+
+priv fn Console.search_changed(mut c: Console) {
+    c.scroll = 0u64
+    if c.selected >= 0i64 && !c.entry_shown(c.selected.to_u64()) {
+        c.selected = -1i64
+    }
+}
+
+priv fn Console.push(mut c: Console, level: LogLevel, time: f32, text: str, node: i64, field: i64) {
+    // While reading older messages, keep the same rows on screen as new ones arrive.
+    if c.scroll > 0u64 && level_shown(c, level) && c.matches_search(text) {
+        c.scroll += 1u64
+    }
+    c.entries.push(LogEntry { level, time, text: text.clone(), node, field })
+    c.revision += 1u64
+}
+
+// ---- Search ----
+
+pub fn Console.search_text(c: Console) -> str {
+    std.text.from_utf8_lossy(c.search_buf.view_of())
+}
+
+pub fn Console.has_search(c: Console) -> bool {
+    c.search_buf.len() > 0u64
+}
+
+pub fn Console.search_len(c: Console) -> u64 {
+    c.search_buf.len()
+}
+
+/// Replaces the search query with the printable ASCII bytes of `text` (capped at
+/// `CONSOLE_SEARCH_MAX`) and moves the caret to the end.
+pub fn Console.set_search(mut c: Console, text: str) {
+    c.search_buf.clear()
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch >= 32u8 && ch <= 126u8 && c.search_buf.len() < CONSOLE_SEARCH_MAX {
+            c.search_buf.push(ch)
+        }
+    }
+    c.search_caret = c.search_buf.len()
+    c.search_changed()
+}
+
+pub fn Console.search_clear(mut c: Console) {
+    c.search_buf.clear()
+    c.search_caret = 0u64
+    c.search_changed()
+}
+
+priv fn Console.search_insert(mut c: Console, ch: u8) {
+    let old_len = c.search_buf.len()
+    c.search_buf.push(ch)
+    let i = old_len
+    while i > c.search_caret {
+        c.search_buf[i] = c.search_buf[i - 1u64]
+        i -= 1u64
+    }
+    c.search_buf[c.search_caret] = ch
+    c.search_caret += 1u64
+}
+
+priv fn Console.search_remove_at(mut c: Console, idx: u64) {
+    let len = c.search_buf.len()
+    let i = idx
+    while i + 1u64 < len {
+        c.search_buf[i] = c.search_buf[i + 1u64]
+        i += 1u64
+    }
+    let _ = c.search_buf.try_remove(len - 1u64)
+}
+
+pub fn Console.search_push(mut c: Console, ch: u8) {
+    if ch < 32u8 || ch > 126u8 || c.search_buf.len() >= CONSOLE_SEARCH_MAX { return }
+    c.search_insert(ch)
+    c.search_changed()
+}
+
+pub fn Console.search_backspace(mut c: Console) {
+    if c.search_caret == 0u64 { return }
+    c.search_caret -= 1u64
+    c.search_remove_at(c.search_caret)
+    c.search_changed()
+}
+
+pub fn Console.search_delete(mut c: Console) {
+    if c.search_caret >= c.search_buf.len() { return }
+    c.search_remove_at(c.search_caret)
+    c.search_changed()
+}
+
+pub fn Console.search_left(mut c: Console) {
+    if c.search_caret > 0u64 { c.search_caret -= 1u64 }
+}
+
+pub fn Console.search_right(mut c: Console) {
+    if c.search_caret < c.search_buf.len() { c.search_caret += 1u64 }
+}
+
+pub fn Console.search_home(mut c: Console) {
+    c.search_caret = 0u64
+}
+
+pub fn Console.search_end(mut c: Console) {
+    c.search_caret = c.search_buf.len()
+}
+
+pub fn Console.search_set_caret(mut c: Console, pos: u64) {
+    let len = c.search_buf.len()
+    c.search_caret = if pos > len { len } else { pos }
+}
+
+pub fn Console.count(c: Console) -> u64 {
+    c.entries.len()
+}
+
+pub fn Console.info_count(c: Console) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..c.entries.len() {
+        if c.entries[i].level == .Info { n += 1u64 }
+    }
+    n
+}
+
+pub fn Console.warning_count(c: Console) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..c.entries.len() {
+        if c.entries[i].level == .Warning { n += 1u64 }
+    }
+    n
+}
+
+pub fn Console.error_count(c: Console) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..c.entries.len() {
+        if c.entries[i].level == .Error { n += 1u64 }
+    }
+    n
+}
+
+/// Copy of entry `i` (clamps out-of-range indices to the last entry when non-empty).
+pub fn Console.entry(c: Console, i: u64) -> LogEntry {
+    if c.entries.len() == 0u64 {
+        return LogEntry { level: .Info, time: 0.0, text: "", node: -1i64, field: -1i64 }
+    }
+    let k = if i < c.entries.len() { i } else { c.entries.len() - 1u64 }
+    let e = c.entries[k]
+    LogEntry { level: e.level, time: e.time, text: e.text.clone(), node: e.node, field: e.field }
+}
+
+/// Index of the newest entry whose text contains `needle`, or `-1`.
+pub fn Console.find_contains(c: Console, needle: str) -> i64 {
+    let i = c.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.entries[i].text.contains(needle) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+/// Absolute entry indices passing the severity and search filters, in chronological order.
+pub fn Console.visible(c: Console) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.entries.len() {
+        if c.entry_shown(i) { out.push(i) }
+    }
+    out
+}
+
+pub fn Console.clear(mut c: Console) {
+    c.entries.clear()
+    c.selected = -1i64
+    c.scroll = 0u64
+    c.revision += 1u64
+}
+
+pub fn LogLevel.name(level: LogLevel) -> str {
+    match level {
+        .Info => "INFO",
+        .Warning => "WARN",
+        .Error => "ERROR",
+    }
+}
+
+/// Formats seconds as `SS.cc` (two decimals, e.g. `12.34`).
+pub fn fmt_console_time(t: f32) -> str {
+    let safe = if t > 0.0 && std.f32.is_finite(t) { t } else { 0.0 }
+    let scaled = (safe * 100.0).round().to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Plain-text dump of every entry (regardless of filters), one line per message:
+/// `[12.34] ERROR: message`.
+pub fn Console.plain_text(c: Console) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        b.push_str("[")
+        b.push_str(fmt_console_time(e.time))
+        b.push_str("] ")
+        b.push_str(e.level.name())
+        b.push_str(": ")
+        b.push_str(e.text)
+        b.push_byte(10u8)
+    }
+    std.bytes.Bytes.into_str_lossy(b)
+}
+
+test "console collects, counts, filters, selects, clears, and exports entries" {
+    let c = Console.new()
+    assert c.count() == 0u64 && c.revision == 0u64 && c.selected == -1i64
+    c.info(0.5, "Loaded patrol.json")
+    c.warn(1.25, "node 2 is unreachable")
+    c.error(2.0, "Invalid dx - kept previous value")
+    assert c.count() == 3u64
+    assert c.info_count() == 1u64 && c.warning_count() == 1u64 && c.error_count() == 1u64
+    assert c.revision == 3u64
+    assert c.entry(1u64).level == .Warning && c.entry(1u64).text == "node 2 is unreachable"
+    assert LogLevel.name(.Error) == "ERROR"
+    assert fmt_console_time(12.345) == "12.35" && fmt_console_time(0.0) == "0.00" && fmt_console_time(-3.0) == "0.00"
+    // filters hide levels from the visible list but keep counts
+    c.show_info = false
+    let vis = c.visible()
+    assert vis.len() == 2u64 && vis[0] == 1u64 && vis[1] == 2u64
+    c.show_warning = false
+    let vis2 = c.visible()
+    assert vis2.len() == 1u64 && vis2[0] == 2u64
+    c.show_info = true
+    c.show_warning = true
+    assert c.visible().len() == 3u64
+    // plain text includes every entry with its severity and timestamp
+    let text = c.plain_text()
+    assert text == "[0.50] INFO: Loaded patrol.json\n[1.25] WARN: node 2 is unreachable\n[2.00] ERROR: Invalid dx - kept previous value\n"
+    // messages can carry a jump target (node + optional field row)
+    c.info_at(3.0, "Set dx = 2.5", 0i64, 1i64)
+    c.error_at(3.5, "graph: node 2: jump target 9 is out of range", 2i64, -1i64)
+    assert c.entry(3u64).node == 0i64 && c.entry(3u64).field == 1i64
+    assert c.entry(4u64).node == 2i64 && c.entry(4u64).field == -1i64
+    assert c.entry(0u64).node == -1i64 && c.entry(0u64).field == -1i64
+    assert c.find_contains("Set dx") == 3i64 && c.find_contains("jump target") == 4i64
+    assert c.find_contains("nothing here") == -1i64
+    // plain text ignores jump targets
+    assert c.plain_text().contains("[3.50] ERROR: graph: node 2: jump target 9 is out of range\n")
+    // scrollback stays on the same rows when new visible messages arrive
+    c.scroll = 2u64
+    c.show_warning = false
+    c.warn(4.0, "hidden warning")
+    assert c.scroll == 2u64
+    c.show_warning = true
+    c.info(4.5, "visible info")
+    assert c.scroll == 3u64
+    // search filters case-insensitively, resets scrollback, and clears a hidden selection
+    c.set_search("DX")
+    assert c.search_text() == "DX" && c.search_caret == 2u64 && c.has_search()
+    let hits = c.visible()
+    assert hits.len() == 2u64 && hits[0] == 2u64 && hits[1] == 3u64
+    assert c.scroll == 0u64
+    assert c.is_visible_entry(2i64) && !c.is_visible_entry(0i64) && !c.is_visible_entry(-1i64)
+    c.selected = 2i64
+    c.search_push('x')
+    assert c.search_text() == "DXx" && c.visible().len() == 0u64 && c.selected == -1i64
+    c.search_backspace()
+    assert c.search_text() == "DX" && c.selected == -1i64 && c.visible().len() == 2u64
+    // caret movement, insert, delete, home/end, and the 40-byte cap
+    c.search_home()
+    assert c.search_caret == 0u64
+    c.search_right()
+    c.search_push('y')
+    assert c.search_text() == "DyX" && c.search_caret == 2u64
+    c.search_delete()
+    assert c.search_text() == "Dy" && c.search_caret == 2u64
+    c.search_backspace()
+    assert c.search_text() == "D" && c.search_caret == 1u64
+    c.search_end()
+    assert c.search_caret == 1u64
+    c.set_search("0123456789012345678901234567890123456789EXTRA")
+    assert c.search_len() == CONSOLE_SEARCH_MAX && c.search_text() == "0123456789012345678901234567890123456789"
+    c.set_search("dx")
+    // new messages hidden by the search do not move the scrollback offset
+    c.scroll = 1u64
+    c.info(5.0, "unrelated message")
+    assert c.scroll == 1u64
+    c.info(5.5, "more dx detail")
+    assert c.scroll == 2u64 && c.visible().len() == 3u64
+    c.search_clear()
+    assert !c.has_search() && c.search_text() == "" && c.search_caret == 0u64 && c.visible().len() == 9u64
+    // clear removes entries, resets selection and scrollback, and bumps the revision
+    let rev = c.revision
+    c.selected = 2i64
+    c.scroll = 7u64
+    c.clear()
+    assert c.count() == 0u64 && c.selected == -1i64 && c.scroll == 0u64 && c.revision == rev + 1u64
+    assert c.plain_text() == ""
+    // entry() on an empty console is safe
+    assert c.entry(5u64).text == "" && c.entry(5u64).node == -1i64
+}

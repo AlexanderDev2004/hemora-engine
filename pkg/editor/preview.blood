@@ -12,10 +12,20 @@ pub struct Preview {
     pub world: hemora.core.World
     pub tick: u64
     pub time: f32
+    /// 2D viewport camera rig: follows entity 97 with damping and a dead zone, so the
+    /// editor's 2D play viewport pans smoothly instead of being locked to the origin.
+    pub rig: hemora.components.CameraRig
 }
 
 pub fn Preview.new() -> Preview {
-    let p = Preview { world: hemora.core.World.new(), tick: 0u64, time: 0.0 }
+    let rig = hemora.components.CameraRig.new(math.Vec2.ZERO, PREVIEW_WORLD_W, PREVIEW_WORLD_H)
+    rig.damping = 3.5
+    rig.dead_zone = math.Vec2.new(36.0, 20.0)
+    rig.look_ahead = 0.0
+    rig.zoom = 1.0
+    rig.min_zoom = 0.75
+    rig.max_zoom = 1.5
+    let p = Preview { world: hemora.core.World.new(), tick: 0u64, time: 0.0, rig }
     p.reset()
     p
 }
@@ -26,6 +36,7 @@ pub fn Preview.reset(mut p: Preview) {
     p.world = hemora.core.World.new()
     p.tick = 0u64
     p.time = 0.0
+    p.rig.snap(math.Vec2.ZERO)
     let rng: u64 = 0x9E37_79B9_7F4A_7C15
     let palette = [0x22d3eeffu32, 0xff8a3dffu32, 0xff4f8bffu32, 0x3dffa8ffu32, 0xfacc15ffu32]
     let i: u64 = 0
@@ -56,13 +67,30 @@ pub fn Preview.reset(mut p: Preview) {
     let _ = p.world.spawn_sprite(0.0, -50.0, 0.0, 0.0, 16.0, 2u32, 0xffffffffu32)
 }
 
-/// Advances the preview one tick: world physics + bounce, then the graph's ops.
+/// Advances the preview one tick: world physics + bounce, the graph's ops, then the
+/// viewport camera rig follows entity 97 (damped, dead-zoned, panned within 20% of the world).
 pub fn Preview.step(mut p: Preview, graph: hemora.script.Graph, dt: f32) {
+    let prev97 = match hemora.core.World.position(p.world, PREVIEW_ENTITY.to_u32()) {
+        .Some(v) => v,
+        .None => math.Vec2.ZERO,
+    }
     p.world.step(dt)
     p.world.bounce(math.Vec2.new(PREVIEW_WORLD_W * 0.5, PREVIEW_WORLD_H * 0.5))
     let _ = hemora.script.step(graph, mut p.world)
     p.tick += 1u64
     p.time += dt
+    let cur97 = match hemora.core.World.position(p.world, PREVIEW_ENTITY.to_u32()) {
+        .Some(v) => v,
+        .None => math.Vec2.ZERO,
+    }
+    let vel = if dt > 0.0 {
+        math.Vec2.new((cur97.x - prev97.x) / dt, (cur97.y - prev97.y) / dt)
+    } else {
+        math.Vec2.ZERO
+    }
+    p.rig.follow(cur97, vel, dt)
+    p.rig.position.x = std.f32.clamp(p.rig.position.x, -PREVIEW_WORLD_W * 0.2, PREVIEW_WORLD_W * 0.2)
+    p.rig.position.y = std.f32.clamp(p.rig.position.y, -PREVIEW_WORLD_H * 0.2, PREVIEW_WORLD_H * 0.2)
 }
 
 /// Visible sprites for the current preview, sorted for texture batching.
@@ -72,14 +100,16 @@ pub fn Preview.items(p: Preview) -> Vec<hemora.core.Item> {
     items
 }
 
-/// Camera framing the whole 320x180 world in a viewport with the given aspect (w / h).
-pub fn Preview.camera(aspect: f32) -> hemora.core.Camera {
+/// Camera for the viewport with the given aspect (w / h): uses the `CameraRig` center and
+/// zoom (damped follow of entity 97) and expands `view_h` so the 320-wide world still fits.
+pub fn Preview.camera(p: Preview, aspect: f32) -> hemora.core.Camera {
     let view_h = if aspect > 0.0 {
         std.f32.max(PREVIEW_WORLD_H, PREVIEW_WORLD_W / aspect)
     } else {
         PREVIEW_WORLD_H
     }
-    hemora.core.Camera { center: math.Vec2.ZERO, zoom: 1.0, view_w: PREVIEW_WORLD_W, view_h }
+    let cam = p.rig.camera(math.Vec2.ZERO)
+    hemora.core.Camera { center: cam.center, zoom: cam.zoom, view_w: PREVIEW_WORLD_W, view_h }
 }
 
 test "preview scene matches the demo layout and runs the edited graph" {
@@ -118,10 +148,36 @@ test "preview scene matches the demo layout and runs the edited graph" {
     }
     p.reset()
     assert p.tick == 0u64 && p.time == 0.0 && p.world.count_alive() == 98u64
-    let cam = Preview.camera(744.0 / 642.0)
+    assert p.rig.position.x == 0.0 && p.rig.position.y == 0.0
+    let cam = p.camera(744.0 / 642.0)
     assert cam.view_w == PREVIEW_WORLD_W && cam.view_h > PREVIEW_WORLD_H
-    let wide = Preview.camera(4.0)
+    assert cam.center.x == p.rig.position.x && cam.center.y == p.rig.position.y && cam.zoom == p.rig.zoom
+    let wide = p.camera(4.0)
     assert wide.view_h == PREVIEW_WORLD_H
+}
+
+test "preview camera rig follows entity 97 with damping, dead zone, and world clamps" {
+    let p = Preview.new()
+    let g = hemora.script.Builder.new().op(.Move { entity: 97u64, dx: 4.0, dy: -1.0 }).build()
+    // after one tick entity 97 is at (4, -51): x stays inside the 36 px dead zone, y does not
+    p.step(g, PREVIEW_FIXED_DT)
+    assert p.rig.position.x == 0.0
+    assert p.rig.position.y < 0.0 && p.rig.position.y > -4.0
+    // many steps move the rig toward the entity, clamped to 20% of the world (64 x 36)
+    let i: u64 = 0u64
+    while i < 400u64 {
+        p.step(g, PREVIEW_FIXED_DT)
+        i += 1u64
+    }
+    assert p.rig.position.x >= -PREVIEW_WORLD_W * 0.2 && p.rig.position.x <= PREVIEW_WORLD_W * 0.2
+    assert p.rig.position.y >= -PREVIEW_WORLD_H * 0.2 && p.rig.position.y <= PREVIEW_WORLD_H * 0.2
+    assert p.rig.position.x > 0.0 && p.rig.position.y < 0.0
+    // the viewport camera reads the rig's center and zoom
+    let cam = p.camera(1.16)
+    assert cam.center.x == p.rig.position.x && cam.center.y == p.rig.position.y
+    // reset recenters the rig
+    p.reset()
+    assert p.rig.position.x == 0.0 && p.rig.position.y == 0.0
 }
 
 // ---- 3D play preview ----

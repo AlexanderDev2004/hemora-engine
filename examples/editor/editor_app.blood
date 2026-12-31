@@ -5,6 +5,7 @@ const GRAPH_PATH: str = "examples/demo/assets/patrol.json"
 const GRAPH_NAME: str = "patrol.json"
 const WIDTH: u32 = 1280u32
 const HEIGHT: u32 = 720u32
+const CONSOLE_LOG_PATH: str = "out/hemora_console.log"
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
@@ -71,26 +72,48 @@ priv fn default_graph() -> hemora.script.Graph {
         .build()
 }
 
-priv fn load_graph() -> hemora.script.Graph needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+priv fn load_graph() -> (hemora.script.Graph, str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(GRAPH_PATH) catch {
         _ => {
             emit("editor: ${GRAPH_PATH} missing, using built-in graph\n")?
-            return default_graph()
+            return (default_graph(), "${GRAPH_PATH} missing - using built-in graph")
         },
     }
     let text = std.text.from_utf8(bytes) catch {
         _ => {
             emit("editor: ${GRAPH_PATH}: invalid UTF-8\n")?
-            return default_graph()
+            return (default_graph(), "${GRAPH_PATH}: invalid UTF-8 - using built-in graph")
         },
     }
     let g = std.json.decode<hemora.script.Graph>(text) catch {
         _ => {
             emit("editor: ${GRAPH_PATH}: invalid graph JSON\n")?
-            return default_graph()
+            return (default_graph(), "${GRAPH_PATH}: invalid graph JSON - using built-in graph")
         },
     }
-    g
+    (g, "")
+}
+
+/// Writes the editor console to out/hemora_console.log so the MCP `console_read` tool
+/// (and an AI assistant) can inspect what the editor reported.
+priv fn write_console_log(e: hemora.editor.Editor) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("out")?
+        write_text(CONSOLE_LOG_PATH, e.console.plain_text())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Seeds the console with the load result and any graph validation issues.
+priv fn seed_editor_console(mut e: hemora.editor.Editor, note: str) {
+    if note.len() > 0u64 {
+        e.log_warn(note)
+    } else {
+        e.log_info("Loaded ${e.graph_name} (${e.graph.graph.nodes.len()} nodes)")
+    }
+    let _ = e.check_graph()
 }
 
 priv fn load_font_image() -> Option<hemora.core.Image> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
@@ -456,7 +479,7 @@ priv fn pack_graph(in_path: str, out_path: str) needs { std.sys.Stdio, std.sys.F
 
 priv fn run_selftest() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("out")?
-    let graph = load_graph()?
+    let (graph, load_note) = load_graph()?
     let objects: Vec<hemora.editor.SceneObject> = []
     objects.push(hemora.editor.SceneObject {
         name: "Crate",
@@ -465,6 +488,7 @@ priv fn run_selftest() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoErr
         detail2: "24v 12t - CrateWood",
     })
     let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, "out/patrol_edited.json", "patrol_edited.json", move objects)
+    seed_editor_console(mut e, load_note)
     let canvas = e.graph_canvas()
     let n0 = e.graph.node_rect(0u64)
     // select node 0 and drag it by (+14, +18)
@@ -659,13 +683,204 @@ priv fn run_selftest() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoErr
         emit("selftest: FAILED: packed graph differs after decode\n")?
         return
     }
-    emit("editor: selftest ok - drag + double-click/drag select/caret/clipboard typed field + add/auto-link + undo/redo + 3D physics (crate/cube/pyramid) & 2D play preview + save + reload + packed graph (nodes=${back.nodes.len()}, Move dx=2.25, link 1->2, node0 pos ${back.nodes[0].x},${back.nodes[0].y}, packed=${packed.len()} bytes)\n")?
+    // trigger a real console error: an invalid dx value is rejected and logged
+    let cvs = e.graph_canvas()
+    let nd0 = e.graph.node_rect(0u64)
+    e.mouse_down(cvs.x + nd0.x + 8.0, cvs.y + nd0.y + 8.0)
+    e.mouse_up(cvs.x + nd0.x + 8.0, cvs.y + nd0.y + 8.0)
+    let fr = e.field_row_rect(1u64)
+    e.mouse_down(fr.x + 10.0, fr.y + 4.0)
+    e.mouse_up(fr.x + 10.0, fr.y + 4.0)
+    e.edit_select_all()
+    e.edit_push_char('?')
+    if e.commit_edit() != 0 {
+        emit("selftest: FAILED: invalid dx was accepted\n")?
+        return
+    }
+    // console: info and errors were recorded, the log file is written, Copy/filters/selection/Clear work
+    if e.console.count() == 0u64 || e.console.error_count() < 1u64 || e.console.info_count() == 0u64 {
+        emit("selftest: FAILED: console counts (count=${e.console.count()} errors=${e.console.error_count()} info=${e.console.info_count()})\n")?
+        return
+    }
+    let log_text = e.console.plain_text()
+    if !log_text.contains("Invalid dx - kept previous value") || !log_text.contains("Saved 3 nodes") {
+        emit("selftest: FAILED: console text missing expected entries\n")?
+        return
+    }
+    if !write_console_log(e) {
+        emit("selftest: FAILED: console log file was not written\n")?
+        return
+    }
+    let log_bytes = std.sys.Fs.read(CONSOLE_LOG_PATH)?
+    let log_str = std.text.from_utf8_lossy(log_bytes.view_of())
+    if !log_str.contains("Invalid dx") {
+        emit("selftest: FAILED: console log file missing expected content\n")?
+        return
+    }
+    let copy_btn = e.console_copy_button()
+    e.mouse_down(copy_btn.x + 4.0, copy_btn.y + 4.0)
+    if !e.console_copy_requested {
+        emit("selftest: FAILED: console Copy button\n")?
+        return
+    }
+    e.console_copy_requested = false
+    // toggling a filter resets scrollback to the newest messages
+    e.console_scroll_by(1i64)
+    let info_btn = e.console_info_button()
+    e.mouse_down(info_btn.x + 4.0, info_btn.y + 4.0)
+    if e.console.show_info || e.console.scroll != 0u64 {
+        emit("selftest: FAILED: console Info filter toggle (scroll=${e.console.scroll})\n")?
+        return
+    }
+    e.mouse_down(info_btn.x + 4.0, info_btn.y + 4.0)
+    if !e.console.show_info || e.console.scroll != 0u64 {
+        emit("selftest: FAILED: console Info filter restore (scroll=${e.console.scroll})\n")?
+        return
+    }
+    let cvis = e.console.visible()
+    let max_rows = e.console_max_rows()
+    if cvis.len() == 0u64 || max_rows == 0u64 {
+        emit("selftest: FAILED: console rows (visible=${cvis.len()} max=${max_rows})\n")?
+        return
+    }
+    // clicking the newest error row jumps to node 0 and opens its dx field
+    let last_displayed = if cvis.len() > max_rows { max_rows - 1u64 } else { cvis.len() - 1u64 }
+    let row_r = e.console_row_rect(last_displayed)
+    e.mouse_down(row_r.x + 4.0, row_r.y + 4.0)
+    if e.console.selected != cvis[cvis.len() - 1u64].to_i64() {
+        emit("selftest: FAILED: console row selection (${e.console.selected})\n")?
+        return
+    }
+    if e.graph.selected != 0 || !e.is_editing() || e.graph.editing_field != 1i64 {
+        emit("selftest: FAILED: console click-to-jump (node=${e.graph.selected} editing=${e.is_editing()} field=${e.graph.editing_field})\n")?
+        return
+    }
+    e.graph.cancel_edit()
+    // Up/Down buttons scroll back through older messages and clamp at the bottom
+    if e.console_scroll_max() == 0u64 {
+        emit("selftest: FAILED: console has no scrollback (visible=${cvis.len()} max=${max_rows})\n")?
+        return
+    }
+    let up_btn = e.console_up_button()
+    e.mouse_down(up_btn.x + 4.0, up_btn.y + 4.0)
+    e.mouse_down(up_btn.x + 4.0, up_btn.y + 4.0)
+    if e.console.scroll != 2u64 {
+        emit("selftest: FAILED: console Up scroll (${e.console.scroll})\n")?
+        return
+    }
+    let (wstart, wend) = e.console_window()
+    if wstart + max_rows != wend {
+        emit("selftest: FAILED: console scroll window (${wstart}..${wend}, rows=${max_rows})\n")?
+        return
+    }
+    let down_btn = e.console_down_button()
+    e.mouse_down(down_btn.x + 4.0, down_btn.y + 4.0)
+    e.mouse_down(down_btn.x + 4.0, down_btn.y + 4.0)
+    if e.console.scroll != 0u64 {
+        emit("selftest: FAILED: console Down scroll (${e.console.scroll})\n")?
+        return
+    }
+    // search box filters rows; the x button clears it and Esc leaves the field
+    let search_r = e.console_search_rect()
+    e.mouse_down(search_r.x + 10.0, search_r.y + 9.0)
+    if !e.console_search_focused {
+        emit("selftest: FAILED: console search did not focus\n")?
+        return
+    }
+    e.console.search_push('d')
+    e.console.search_push('x')
+    let matches = e.console.visible()
+    let all_match = true
+    for i in 0..matches.len() {
+        if !e.console.entry(matches[i]).text.contains("dx") {
+            all_match = false
+        }
+    }
+    if e.console.search_text() != "dx" || matches.len() == 0u64 || matches.len() >= cvis.len() || !all_match {
+        emit("selftest: FAILED: console search filter (text=${e.console.search_text()} matches=${matches.len()} all=${cvis.len()})\n")?
+        return
+    }
+    let search_x = e.console_search_clear_rect()
+    e.mouse_down(search_x.x + 4.0, search_x.y + 4.0)
+    if e.console.has_search() || e.console.visible().len() != cvis.len() {
+        emit("selftest: FAILED: console search clear (text=${e.console.search_text()})\n")?
+        return
+    }
+    e.console_search_escape()
+    if e.console_search_focused {
+        emit("selftest: FAILED: console search Esc did not leave the field\n")?
+        return
+    }
+    // dragging the divider above the Console resizes it and the Viewport together
+    let ch0 = e.layout.console.h
+    let vh0 = e.layout.viewport.h
+    let drag_y = e.layout.console.y - 60.0
+    e.mouse_down(400.0, e.layout.console.y)
+    if !e.console_resizing {
+        emit("selftest: FAILED: console resize did not start\n")?
+        return
+    }
+    e.mouse_move(400.0, drag_y)
+    if e.layout.console.h != ch0 + 60.0 || e.layout.viewport.h != vh0 - 60.0 {
+        emit("selftest: FAILED: console resize drag (console=${e.layout.console.h} viewport=${e.layout.viewport.h})\n")?
+        return
+    }
+    e.mouse_up(400.0, drag_y)
+    if e.console_resizing || e.layout.console.h != ch0 + 60.0 || e.console_max_rows() <= max_rows {
+        emit("selftest: FAILED: console resize end (console=${e.layout.console.h} rows=${e.console_max_rows()})\n")?
+        return
+    }
+    e.set_console_height(10.0)
+    if e.layout.console.h != hemora.editor.CONSOLE_MIN_H {
+        emit("selftest: FAILED: console resize minimum (${e.layout.console.h})\n")?
+        return
+    }
+    e.set_console_height(hemora.editor.CONSOLE_H)
+    // dragging the divider between Hierarchy and Tools resizes the left panels only
+    let hier0 = e.layout.hierarchy.h
+    let tools0 = e.layout.tools.h
+    let hdrag_y = e.layout.tools.y + 50.0
+    let console_before = e.layout.console.h
+    e.mouse_down(100.0, e.layout.tools.y)
+    if !e.hierarchy_resizing {
+        emit("selftest: FAILED: hierarchy resize did not start\n")?
+        return
+    }
+    e.mouse_move(100.0, hdrag_y)
+    let hier_moved = e.layout.hierarchy.h - hier0
+    let tools_moved = tools0 - e.layout.tools.h
+    if hier_moved < 49.5 || hier_moved > 50.5 || tools_moved < 49.5 || tools_moved > 50.5 {
+        emit("selftest: FAILED: hierarchy resize drag (hierarchy=${e.layout.hierarchy.h} tools=${e.layout.tools.h})\n")?
+        return
+    }
+    if e.layout.console.h != console_before {
+        emit("selftest: FAILED: hierarchy resize changed Console (${e.layout.console.h})\n")?
+        return
+    }
+    e.mouse_up(100.0, hdrag_y)
+    if e.hierarchy_resizing || e.layout.hierarchy.h <= hier0 {
+        emit("selftest: FAILED: hierarchy resize end (${e.layout.hierarchy.h})\n")?
+        return
+    }
+    e.set_hierarchy_height(10.0)
+    if e.layout.hierarchy.h != hemora.editor.HIERARCHY_MIN_H {
+        emit("selftest: FAILED: hierarchy resize minimum (${e.layout.hierarchy.h})\n")?
+        return
+    }
+    e.set_hierarchy_height(hier0)
+    let clr_btn = e.console_clear_button()
+    e.mouse_down(clr_btn.x + 4.0, clr_btn.y + 4.0)
+    if e.console.count() != 0u64 {
+        emit("selftest: FAILED: console Clear button\n")?
+        return
+    }
+    emit("editor: selftest ok - drag + double-click/drag select/caret/clipboard typed field + add/auto-link + undo/redo + 3D physics (crate/cube/pyramid) & 2D play preview + save + reload + packed graph + console scrollback/search/click-to-jump + resizable splits (nodes=${back.nodes.len()}, Move dx=2.25, link 1->2, node0 pos ${back.nodes[0].x},${back.nodes[0].y}, packed=${packed.len()} bytes)\n")?
 }
 
 // ---- Headless render ----
 
 priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
-    let graph = load_graph()?
+    let (graph, load_note) = load_graph()?
     let font_img = match load_font_image()? {
         .Some(i) => i,
         .None => return,
@@ -737,6 +952,7 @@ priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs
     }
     let hemora.editorapp.ExtraMeshes { cube: cube_mesh, pyramid: pyramid_mesh } = extras
     let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, GRAPH_PATH, GRAPH_NAME, move objects)
+    seed_editor_console(mut e, load_note)
     if play {
         e.toggle_play()
         if play2d {
@@ -755,6 +971,9 @@ priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs
         e.mouse_up(canvas.x + n1.x + 10.0, canvas.y + n1.y + 26.0)
         e.mouse_down(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
         e.mouse_up(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+    }
+    if !write_console_log(e) {
+        emit("editor: could not write ${CONSOLE_LOG_PATH}\n")?
     }
     let items = hemora.editor.Editor.build_items(e)
     let cam2d = hemora.core.Camera.pixels(WIDTH.to_f32(), HEIGHT.to_f32())
@@ -782,7 +1001,7 @@ priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs
         )
     } else if play {
         let preview_items = e.preview_items()
-        let pcam = hemora.editor.Preview.camera(vc.w / vc.h)
+        let pcam = hemora.editor.Preview.camera(e.preview, vc.w / vc.h)
         gpu.render_editor_preview_offscreen(
             sprite_pipeline,
             pcam,
@@ -845,7 +1064,7 @@ priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs
 // ---- Windowed editor ----
 
 priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
-    let graph = load_graph()?
+    let (graph, load_note) = load_graph()?
     let font_img = match load_font_image()? {
         .Some(i) => i,
         .None => return,
@@ -952,16 +1171,17 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
     }
     let hemora.editorapp.ExtraMeshes { cube: cube_mesh, pyramid: pyramid_mesh } = extras
     let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, GRAPH_PATH, GRAPH_NAME, move objects)
+    seed_editor_console(mut e, load_note)
     if play_mode {
         e.toggle_play()
         if play2d {
             e.toggle_play_view()
         }
     }
+    let _ = write_console_log(e)
+    let last_console_rev: u64 = e.console.revision
     let cam2d = hemora.core.Camera.pixels(WIDTH.to_f32(), HEIGHT.to_f32())
-    let vc = hemora.editor.content_rect(e.layout.viewport)
     let light = scene_light()
-    let cam3d = scene_camera(vc.w / vc.h)
     let textures = [white_tex, font_tex]
     let t0 = std.perf.now_ns()
     let last = t0
@@ -981,6 +1201,8 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
     let prev_down = false
     let prev_home = false
     let prev_end = false
+    let prev_pgup = false
+    let prev_pgdn = false
     let prev_a = false
     let prev_c = false
     let prev_x = false
@@ -991,6 +1213,7 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         let now = std.perf.now_ns()
         let dt = (now - last).to_f64() / 1_000_000_000.0
         last = now
+        e.advance_time(std.f32.min(dt.to_f32(), 0.25))
 
         let input = hemora.sdl.Input.poll()
         let down = (input.mouse_buttons & 1u32) != 0u32
@@ -1004,11 +1227,28 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
             e.mouse_move(input.mouse_x, input.mouse_y)
         }
         left_down = down
+        if e.console_copy_requested {
+            hemora.sdl.clipboard_set(e.console.plain_text())
+            e.console_copy_requested = false
+        }
+        let wheel = hemora.sdl.take_wheel()
+        if wheel != 0.0 && hemora.core.Rect.contains(e.layout.console, input.mouse_x, input.mouse_y) {
+            let steps = wheel.round().to_i64()
+            let dir = if wheel > 0.0 { 1i64 } else { -1i64 }
+            let delta = if steps == 0i64 { dir * 2i64 } else { steps * 2i64 }
+            e.console_scroll_by(delta)
+        }
 
         let typed = hemora.sdl.take_text_input()
-        if e.is_editing() && typed.len() > 0u64 {
-            for k in 0..typed.len() {
-                e.edit_push_char(typed.byte(k))
+        if typed.len() > 0u64 {
+            if e.is_editing() {
+                for k in 0..typed.len() {
+                    e.edit_push_char(typed.byte(k))
+                }
+            } else if e.console_search_focused {
+                for k in 0..typed.len() {
+                    e.console.search_push(typed.byte(k))
+                }
             }
         }
 
@@ -1027,6 +1267,8 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         let key_down = hemora.sdl.key_down(hemora.sdl.KEY_DOWN)
         let key_home = hemora.sdl.key_down(hemora.sdl.KEY_HOME)
         let key_end = hemora.sdl.key_down(hemora.sdl.KEY_END)
+        let key_pgup = hemora.sdl.key_down(hemora.sdl.KEY_PAGEUP)
+        let key_pgdn = hemora.sdl.key_down(hemora.sdl.KEY_PAGEDOWN)
         let key_a = hemora.sdl.key_down(hemora.sdl.KEY_A)
         let key_c = hemora.sdl.key_down(hemora.sdl.KEY_C)
         let key_x = hemora.sdl.key_down(hemora.sdl.KEY_X)
@@ -1044,6 +1286,24 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
             if key_right && !prev_right { e.edit_right(shift) }
             if key_home && !prev_home { e.edit_home(shift) }
             if key_end && !prev_end { e.edit_end(shift) }
+        } else if e.console_search_focused {
+            if back && !prev_back { e.console.search_backspace() }
+            if del && !prev_del { e.console.search_delete() }
+            if esc && !prev_esc { e.console_search_escape() }
+            if enter && !prev_enter {
+                e.console_search_focused = false
+                e.status = "Console filter: ${e.console.visible().len()} shown"
+            }
+            if ctrl && key_v && !prev_v {
+                let clip = hemora.sdl.clipboard_get()
+                for k in 0..clip.len() {
+                    e.console.search_push(clip.byte(k))
+                }
+            }
+            if key_left && !prev_left { e.console.search_left() }
+            if key_right && !prev_right { e.console.search_right() }
+            if key_home && !prev_home { e.console.search_home() }
+            if key_end && !prev_end { e.console.search_end() }
         } else {
             if del && !prev_del { e.delete_selected() }
             if esc && !prev_esc { break }
@@ -1056,6 +1316,14 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
             if key_right && !prev_right { e.nudge_selected(3.0, 0.0) }
             if key_up && !prev_up { e.nudge_selected(0.0, -3.0) }
             if key_down && !prev_down { e.nudge_selected(0.0, 3.0) }
+            if key_pgup && !prev_pgup {
+                let page = e.console_page_rows().to_i64()
+                e.console_scroll_by(page)
+            }
+            if key_pgdn && !prev_pgdn {
+                let page = e.console_page_rows().to_i64()
+                e.console_scroll_by(-page)
+            }
         }
         prev_back = back
         prev_enter = enter
@@ -1070,18 +1338,28 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
         prev_down = key_down
         prev_home = key_home
         prev_end = key_end
+        prev_pgup = key_pgup
+        prev_pgdn = key_pgdn
         prev_a = key_a
         prev_c = key_c
         prev_x = key_x
         prev_v = key_v
 
         if e.save_requested {
-            let saved = save_graph(e) catch { std.sys.IoError { .. } => false }
-            if saved {
-                e.mark_saved()
+            if !e.check_graph() {
+                e.mark_save_failed("graph validation failed")
             } else {
-                e.mark_save_failed("write error")
+                let saved = save_graph(e) catch { std.sys.IoError { .. } => false }
+                if saved {
+                    e.mark_saved()
+                } else {
+                    e.mark_save_failed("write error")
+                }
             }
+        }
+        if e.console.revision != last_console_rev {
+            let _ = write_console_log(e)
+            last_console_rev = e.console.revision
         }
         if e.playing {
             e.preview_advance(dt)
@@ -1092,6 +1370,8 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
                 e.fps = (frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64()).to_u32()
             }
         }
+        let vc = hemora.editor.content_rect(e.layout.viewport)
+        let cam3d = scene_camera(vc.w / vc.h)
         let items = hemora.editor.Editor.build_items(e)
         if e.playing {
             if e.play_view_3d {
@@ -1100,7 +1380,7 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { st
                 let _ = r.draw_editor_frame(pcam3d, light, draws3d.view_of(), vc, cam2d, items.view_of(), textures)
             } else {
                 let preview_items = e.preview_items()
-                let pcam = hemora.editor.Preview.camera(vc.w / vc.h)
+                let pcam = hemora.editor.Preview.camera(e.preview, vc.w / vc.h)
                 let _ = r.draw_editor_preview_frame(pcam, preview_items.view_of(), preview_textures.view_of(), vc, cam2d, items.view_of(), textures)
             }
         } else {

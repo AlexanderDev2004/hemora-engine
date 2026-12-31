@@ -38,6 +38,18 @@ pub struct Editor {
     pub last_click_ms: f64
     pub last_click_x: f32
     pub last_click_y: f32
+    /// Editor clock in seconds (advanced by the app), stamped onto console messages.
+    pub time: f32
+    /// Editor console: info/warning/error messages, filters, and selection.
+    pub console: Console
+    /// Set by the Console Copy button; the app copies `console.plain_text()` to the clipboard.
+    pub console_copy_requested: bool
+    /// True while the Console search field has keyboard focus.
+    pub console_search_focused: bool
+    /// True while the divider above the Console is being dragged.
+    pub console_resizing: bool
+    /// True while the divider between Hierarchy and Tools is being dragged.
+    pub hierarchy_resizing: bool
     play_step: hemora.core.FixedStep
 }
 
@@ -75,11 +87,250 @@ pub fn Editor.new(
         last_click_ms: -1.0,
         last_click_x: -1000.0,
         last_click_y: -1000.0,
+        time: 0.0,
+        console: Console.new(),
+        console_copy_requested: false,
+        console_search_focused: false,
+        console_resizing: false,
+        hierarchy_resizing: false,
         play_step: hemora.core.FixedStep.new(1.0 / 60.0, 8),
     }
 }
 
+// ---- Console logging ----
+
+pub fn Editor.log_info(mut e: Editor, text: str) {
+    e.log_info_at(text, -1i64, -1i64)
+}
+
+pub fn Editor.log_warn(mut e: Editor, text: str) {
+    e.log_warn_at(text, -1i64, -1i64)
+}
+
+pub fn Editor.log_error(mut e: Editor, text: str) {
+    e.log_error_at(text, -1i64, -1i64)
+}
+
+/// Logs an info message that click-to-jump can resolve to `node` (and optional field row).
+pub fn Editor.log_info_at(mut e: Editor, text: str, node: i64, field: i64) {
+    e.status = text.clone()
+    e.console.info_at(e.time, text, node, field)
+}
+
+pub fn Editor.log_warn_at(mut e: Editor, text: str, node: i64, field: i64) {
+    e.status = text.clone()
+    e.console.warn_at(e.time, text, node, field)
+}
+
+pub fn Editor.log_error_at(mut e: Editor, text: str, node: i64, field: i64) {
+    e.status = text.clone()
+    e.console.error_at(e.time, text, node, field)
+}
+
+/// Advances the editor clock stamped onto console messages.
+pub fn Editor.advance_time(mut e: Editor, dt: f32) {
+    e.time += dt
+}
+
+/// Validates the edited graph, logging every structural error and unreachable-node warning
+/// to the console with its node index so click-to-jump can select the broken node.
+/// Returns true when the graph has no errors.
+pub fn Editor.check_graph(mut e: Editor) -> bool {
+    let issues = hemora.script.graph_issues(e.graph.graph)
+    for i in 0..issues.len() {
+        let it = issues[i]
+        e.log_error_at("graph: ${it.message}", it.node, -1i64)
+    }
+    let unreachable = hemora.script.unreachable_nodes(e.graph.graph)
+    for i in 0..unreachable.len() {
+        let node = unreachable[i].to_i64()
+        e.log_warn_at("graph: node ${unreachable[i]} is unreachable from the entry", node, -1i64)
+    }
+    issues.len() == 0u64
+}
+
 // ---- Deterministic hit rectangles (shared by drawing and input) ----
+
+pub const CONSOLE_ROW_H: f32 = 16.0;
+
+pub fn Editor.console_clear_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 8.0, c.y + 4.0, 48.0, 18.0)
+}
+
+pub fn Editor.console_info_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 62.0, c.y + 4.0, 44.0, 18.0)
+}
+
+pub fn Editor.console_warn_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 110.0, c.y + 4.0, 44.0, 18.0)
+}
+
+pub fn Editor.console_error_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 158.0, c.y + 4.0, 48.0, 18.0)
+}
+
+pub fn Editor.console_copy_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 212.0, c.y + 4.0, 44.0, 18.0)
+}
+
+pub fn Editor.console_up_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 262.0, c.y + 4.0, 36.0, 18.0)
+}
+
+pub fn Editor.console_down_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 302.0, c.y + 4.0, 44.0, 18.0)
+}
+
+/// Search field at the right end of the Console toolbar.
+pub fn Editor.console_search_rect(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 356.0, c.y + 4.0, std.f32.max(0.0, c.w - 368.0), 18.0)
+}
+
+/// Small `x` button inside the search field, shown while the query is non-empty.
+pub fn Editor.console_search_clear_rect(e: Editor) -> hemora.core.Rect {
+    let r = e.console_search_rect()
+    hemora.core.Rect.new(r.x + r.w - 18.0, r.y + 1.0, 16.0, 16.0)
+}
+
+/// Draggable divider strip on the top edge of the Console panel.
+pub fn Editor.console_resize_handle(e: Editor) -> hemora.core.Rect {
+    let c = e.layout.console
+    hemora.core.Rect.new(c.x, c.y - 4.0, c.w, 8.0)
+}
+
+/// Draggable divider strip between the Hierarchy and Tools panels.
+pub fn Editor.hierarchy_resize_handle(e: Editor) -> hemora.core.Rect {
+    let t = e.layout.tools
+    hemora.core.Rect.new(t.x, t.y - 4.0, t.w, 8.0)
+}
+
+/// Recomputes the layout with the Console panel at `desired` pixels tall (clamped),
+/// keeping the Viewport above it, the Hierarchy/Tools split, and the rest in place.
+pub fn Editor.set_console_height(mut e: Editor, desired: f32) {
+    e.layout = Layout.compute_panels(e.layout.width, e.layout.height, desired, e.layout.hierarchy.h)
+    let max_scroll = e.console_scroll_max()
+    if e.console.scroll > max_scroll {
+        e.console.scroll = max_scroll
+    }
+}
+
+/// Recomputes the layout with the Hierarchy panel at `desired` pixels tall (clamped),
+/// keeping the Tools panel below it, the Console/Viewport split, and the rest in place.
+pub fn Editor.set_hierarchy_height(mut e: Editor, desired: f32) {
+    e.layout = Layout.compute_panels(e.layout.width, e.layout.height, e.layout.console.h, desired)
+}
+
+/// Gives the Console search field focus and places its caret near screen x.
+pub fn Editor.console_search_focus(mut e: Editor, x: f32) {
+    e.console_search_focused = true
+    let r = e.console_search_rect()
+    let rel = std.f32.max(0.0, x - (r.x + 6.0)) / 8.0
+    e.console.search_set_caret(rel.to_u64())
+    e.status = "Console search: type to filter messages, Esc clears"
+}
+
+/// Esc in the search field: clear the query first, then leave the field on a second press.
+pub fn Editor.console_search_escape(mut e: Editor) {
+    if e.console.has_search() {
+        e.console.search_clear()
+        e.status = "Console search cleared"
+    } else {
+        e.console_search_focused = false
+        e.status = "Console search closed"
+    }
+}
+
+/// How many message rows fit in the console list area.
+pub fn Editor.console_max_rows(e: Editor) -> u64 {
+    let c = content_rect(e.layout.console)
+    let list_h = c.h - 26.0 - 22.0
+    if list_h <= 0.0 { 0u64 } else { (list_h / CONSOLE_ROW_H).to_u64() }
+}
+
+pub fn Editor.console_row_rect(e: Editor, row: u64) -> hemora.core.Rect {
+    let c = content_rect(e.layout.console)
+    hemora.core.Rect.new(c.x + 6.0, c.y + 26.0 + row.to_f32() * CONSOLE_ROW_H, c.w - 12.0, CONSOLE_ROW_H)
+}
+
+/// Largest useful scroll offset (rows scrolled up from the newest message).
+pub fn Editor.console_scroll_max(e: Editor) -> u64 {
+    let vis = e.console.visible()
+    let max_rows = e.console_max_rows()
+    if vis.len() > max_rows { vis.len() - max_rows } else { 0u64 }
+}
+
+/// Scrolls the console by `delta` rows (positive = older messages), clamped to 0..max.
+pub fn Editor.console_scroll_by(mut e: Editor, delta: i64) {
+    let max_scroll = e.console_scroll_max()
+    let raw = e.console.scroll.to_i64() + delta
+    if raw <= 0i64 {
+        e.console.scroll = 0u64
+    } else if raw.to_u64() >= max_scroll {
+        e.console.scroll = max_scroll
+    } else {
+        e.console.scroll = raw.to_u64()
+    }
+}
+
+/// Rows moved by one PageUp/PageDown press.
+pub fn Editor.console_page_rows(e: Editor) -> u64 {
+    let max_rows = e.console_max_rows()
+    if max_rows > 1u64 { max_rows - 1u64 } else { 1u64 }
+}
+
+/// Slice `(start, end)` of `console.visible()` shown for the current scroll offset.
+pub fn Editor.console_window(e: Editor) -> (u64, u64) {
+    let vis = e.console.visible()
+    let max_rows = e.console_max_rows()
+    let max_scroll = if vis.len() > max_rows { vis.len() - max_rows } else { 0u64 }
+    let scroll = if e.console.scroll > max_scroll { max_scroll } else { e.console.scroll }
+    let end = vis.len() - scroll
+    let start = if end > max_rows { end - max_rows } else { 0u64 }
+    (start, end)
+}
+
+/// Jumps to the source of a console message: selects the node it refers to and opens the
+/// field for editing when the message carries a field target. Returns false when there is
+/// no valid jump target.
+pub fn Editor.jump_to_log(mut e: Editor, index: i64) -> bool {
+    if index < 0i64 || index.to_u64() >= e.console.count() { return false }
+    let ent = e.console.entry(index.to_u64())
+    if ent.node < 0i64 || ent.node.to_u64() >= e.graph.graph.nodes.len() { return false }
+    e.text_dragging = false
+    e.graph.selected = ent.node
+    if ent.field >= 0i64 {
+        let fields = e.graph.selected_fields()
+        if ent.field.to_u64() < fields.len() {
+            e.graph.begin_edit(ent.field)
+            e.status = "Jumped to node ${ent.node} ${fields[ent.field.to_u64()].label}"
+            return true
+        }
+    }
+    if e.graph.is_editing() { e.graph.cancel_edit() }
+    e.status = "Jumped to node ${ent.node}"
+    true
+}
+
+/// Absolute console entry index under a screen point, or `-1`.
+pub fn Editor.console_row_at(e: Editor, x: f32, y: f32) -> i64 {
+    let vis = e.console.visible()
+    let (start, end) = e.console_window()
+    let shown = end - start
+    for r in 0..shown {
+        if hemora.core.Rect.contains(e.console_row_rect(r), x, y) {
+            return vis[start + r].to_i64()
+        }
+    }
+    -1i64
+}
 
 pub fn Editor.save_button(e: Editor) -> hemora.core.Rect {
     hemora.core.Rect.new(e.layout.width - 104.0, 7.0, 92.0, 20.0)
@@ -217,9 +468,37 @@ pub fn Editor.mouse_down_at(mut e: Editor, x: f32, y: f32, now_ms: f64) {
         }
         let _ = e.commit_edit()
     }
+    if hemora.core.Rect.contains(e.hierarchy_resize_handle(), x, y) {
+        e.console_search_focused = false
+        e.text_dragging = false
+        e.hierarchy_resizing = true
+        e.set_hierarchy_height(y - e.layout.hierarchy.y)
+        e.status = "Resizing Hierarchy"
+        return
+    }
+    if hemora.core.Rect.contains(e.console_resize_handle(), x, y) {
+        e.console_search_focused = false
+        e.text_dragging = false
+        e.console_resizing = true
+        e.set_console_height(e.layout.status.y - y)
+        e.status = "Resizing Console"
+        return
+    }
+    if hemora.core.Rect.contains(e.console_search_rect(), x, y) {
+        e.console_search_focused = true
+        if e.console.has_search() && hemora.core.Rect.contains(e.console_search_clear_rect(), x, y) {
+            e.console.search_clear()
+            e.console.search_set_caret(0u64)
+            e.status = "Console search cleared"
+            return
+        }
+        e.console_search_focus(x)
+        return
+    }
+    e.console_search_focused = false
     if hemora.core.Rect.contains(e.save_button(), x, y) {
         e.save_requested = true
-        e.status = "Saving graph..."
+        e.log_info("Saving graph...")
         return
     }
     if hemora.core.Rect.contains(e.undo_button(), x, y) {
@@ -238,6 +517,44 @@ pub fn Editor.mouse_down_at(mut e: Editor, x: f32, y: f32, now_ms: f64) {
         e.toggle_play_view()
         return
     }
+    if hemora.core.Rect.contains(e.console_clear_button(), x, y) {
+        e.console.clear()
+        return
+    }
+    if hemora.core.Rect.contains(e.console_info_button(), x, y) {
+        e.console.show_info = !e.console.show_info
+        e.console.scroll = 0u64
+        return
+    }
+    if hemora.core.Rect.contains(e.console_warn_button(), x, y) {
+        e.console.show_warning = !e.console.show_warning
+        e.console.scroll = 0u64
+        return
+    }
+    if hemora.core.Rect.contains(e.console_error_button(), x, y) {
+        e.console.show_error = !e.console.show_error
+        e.console.scroll = 0u64
+        return
+    }
+    if hemora.core.Rect.contains(e.console_copy_button(), x, y) {
+        e.console_copy_requested = true
+        e.status = "Copied console log to clipboard"
+        return
+    }
+    if hemora.core.Rect.contains(e.console_up_button(), x, y) {
+        e.console_scroll_by(1i64)
+        return
+    }
+    if hemora.core.Rect.contains(e.console_down_button(), x, y) {
+        e.console_scroll_by(-1i64)
+        return
+    }
+    let log_row = e.console_row_at(x, y)
+    if log_row >= 0 {
+        e.console.selected = log_row
+        let _ = e.jump_to_log(log_row)
+        return
+    }
     for i in 0..e.objects.len() {
         if hemora.core.Rect.contains(e.hierarchy_row(i), x, y) {
             e.selected_object = i.to_i64()
@@ -248,36 +565,36 @@ pub fn Editor.mouse_down_at(mut e: Editor, x: f32, y: f32, now_ms: f64) {
     }
     if hemora.core.Rect.contains(e.add_move_button(), x, y) {
         e.graph.add_op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 })
-        e.status = "Added Move node"
+        e.log_info_at("Added Move node", e.graph.selected, -1i64)
         return
     }
     if hemora.core.Rect.contains(e.add_jump_button(), x, y) {
         e.graph.add_op(.Jump { node: 0u32 })
-        e.status = "Added Jump node"
+        e.log_info_at("Added Jump node", e.graph.selected, -1i64)
         return
     }
     if hemora.core.Rect.contains(e.delete_button(), x, y) {
         if e.graph.selected >= 0 {
             e.graph.delete_selected()
-            e.status = "Deleted node"
+            e.log_info("Deleted node")
         }
         return
     }
     if hemora.core.Rect.contains(e.graph_save_button(), x, y) {
         e.save_requested = true
-        e.status = "Saving graph..."
+        e.log_info("Saving graph...")
         return
     }
     let fields = e.graph.selected_fields()
     for i in 0..fields.len() {
         if hemora.core.Rect.contains(e.field_minus_rect(i), x, y) {
             e.graph.adjust_selected(fields[i].field, -1)
-            e.status = "Edited ${fields[i].label}"
+            e.log_info_at("Edited ${fields[i].label}", e.graph.selected, i.to_i64())
             return
         }
         if hemora.core.Rect.contains(e.field_plus_rect(i), x, y) {
             e.graph.adjust_selected(fields[i].field, 1)
-            e.status = "Edited ${fields[i].label}"
+            e.log_info_at("Edited ${fields[i].label}", e.graph.selected, i.to_i64())
             return
         }
     }
@@ -304,6 +621,14 @@ pub fn Editor.mouse_down_at(mut e: Editor, x: f32, y: f32, now_ms: f64) {
 pub fn Editor.mouse_move(mut e: Editor, x: f32, y: f32) {
     e.mouse_x = x
     e.mouse_y = y
+    if e.hierarchy_resizing {
+        e.set_hierarchy_height(y - e.layout.hierarchy.y)
+        return
+    }
+    if e.console_resizing {
+        e.set_console_height(e.layout.status.y - y)
+        return
+    }
     if e.text_dragging && e.graph.is_editing() {
         e.edit_drag_to_x(x)
         return
@@ -317,6 +642,16 @@ pub fn Editor.mouse_move(mut e: Editor, x: f32, y: f32) {
 pub fn Editor.mouse_up(mut e: Editor, x: f32, y: f32) {
     e.mouse_x = x
     e.mouse_y = y
+    if e.hierarchy_resizing {
+        e.hierarchy_resizing = false
+        e.status = "Hierarchy height ${e.layout.hierarchy.h.to_u32()} px"
+        return
+    }
+    if e.console_resizing {
+        e.console_resizing = false
+        e.status = "Console height ${e.layout.console.h.to_u32()} px"
+        return
+    }
     if e.text_dragging {
         e.graph.finish_caret_drag()
         e.text_dragging = false
@@ -327,7 +662,7 @@ pub fn Editor.mouse_up(mut e: Editor, x: f32, y: f32) {
     e.graph.canvas_h = canvas.h
     e.graph.mouse_up(x - canvas.x, y - canvas.y)
     if e.graph.dirty && e.status == "Selected node ${e.graph.selected}" {
-        e.status = "Moved or linked node ${e.graph.selected}"
+        e.log_info_at("Moved or linked node ${e.graph.selected}", e.graph.selected, -1i64)
     }
 }
 
@@ -335,7 +670,7 @@ pub fn Editor.delete_selected(mut e: Editor) {
     if e.graph.is_editing() { return }
     if e.graph.selected >= 0 {
         e.graph.delete_selected()
-        e.status = "Deleted node"
+        e.log_info("Deleted node")
     }
 }
 
@@ -351,17 +686,17 @@ pub fn Editor.nudge_selected(mut e: Editor, dx: f32, dy: f32) {
 
 pub fn Editor.undo(mut e: Editor) {
     if e.graph.undo() {
-        e.status = "Undo (${e.graph.undo_stack.len()} more)"
+        e.log_info_at("Undo (${e.graph.undo_stack.len()} more)", e.graph.selected, -1i64)
     } else {
-        e.status = "Nothing to undo"
+        e.log_warn("Nothing to undo")
     }
 }
 
 pub fn Editor.redo(mut e: Editor) {
     if e.graph.redo() {
-        e.status = "Redo (${e.graph.redo_stack.len()} more)"
+        e.log_info_at("Redo (${e.graph.redo_stack.len()} more)", e.graph.selected, -1i64)
     } else {
-        e.status = "Nothing to redo"
+        e.log_warn("Nothing to redo")
     }
 }
 
@@ -470,7 +805,7 @@ pub fn Editor.edit_cancel(mut e: Editor) {
     e.text_dragging = false
     if e.graph.is_editing() {
         e.graph.cancel_edit()
-        e.status = "Edit cancelled"
+        e.log_info("Edit cancelled")
     }
 }
 
@@ -485,11 +820,13 @@ pub fn Editor.commit_edit(mut e: Editor) -> i32 {
     } else {
         "field"
     }
+    let node = e.graph.selected
+    let value = e.graph.edit_text()
     let r = e.graph.commit_edit()
     if r == 1 {
-        e.status = "Set ${label}"
+        e.log_info_at("Set ${label} = ${value}", node, row)
     } else if r == 0 {
-        e.status = "Invalid ${label} - kept previous value"
+        e.log_error_at("Invalid ${label} - kept previous value", node, row)
     }
     r
 }
@@ -502,9 +839,9 @@ pub fn Editor.toggle_play(mut e: Editor) {
         e.preview.reset()
         e.preview3d.reset()
         e.play_step = hemora.core.FixedStep.new(1.0 / 60.0, 8)
-        e.status = "Play: the edited graph drives the preview scene"
+        e.log_info("Play: the edited graph drives the preview scene")
     } else {
-        e.status = "Stopped play preview"
+        e.log_info("Stopped play preview")
     }
 }
 
@@ -512,9 +849,9 @@ pub fn Editor.toggle_play(mut e: Editor) {
 pub fn Editor.toggle_play_view(mut e: Editor) {
     e.play_view_3d = !e.play_view_3d
     if e.play_view_3d {
-        e.status = "Play view: 3D scene"
+        e.log_info("Play view: 3D scene")
     } else {
-        e.status = "Play view: 2D scene"
+        e.log_info("Play view: 2D scene")
     }
 }
 
@@ -554,12 +891,12 @@ pub fn Editor.graph_json(e: Editor) -> str {
 pub fn Editor.mark_saved(mut e: Editor) {
     e.save_requested = false
     e.graph.dirty = false
-    e.status = "Saved ${e.graph.graph.nodes.len()} nodes to ${e.graph_name}"
+    e.log_info("Saved ${e.graph.graph.nodes.len()} nodes to ${e.graph_name}")
 }
 
 pub fn Editor.mark_save_failed(mut e: Editor, reason: str) {
     e.save_requested = false
-    e.status = "Save failed: ${reason}"
+    e.log_error("Save failed: ${reason}")
 }
 
 // ---- Drawing ----
@@ -702,6 +1039,9 @@ priv fn Editor.draw_into(e: Editor, mut c: Canvas) {
     } else {
         c.text(font, row.x, top + 96.0, "(select a node in the graph)", COL_TEXT_DIM, 1.0)
     }
+    // draggable divider grip between Hierarchy and Tools
+    let hgrip_hot = e.hierarchy_resizing || hemora.core.Rect.contains(e.hierarchy_resize_handle(), e.mouse_x, e.mouse_y)
+    c.rect(LEFT_W * 0.5 - 24.0, e.layout.tools.y - 1.0, 48.0, 3.0, if hgrip_hot { COL_ACCENT } else { COL_LINK })
 
     // ---- Viewport (3D scene or play preview is rendered by the GPU inside this panel's content rect) ----
     let vr = l.viewport
@@ -744,6 +1084,106 @@ priv fn Editor.draw_into(e: Editor, mut c: Canvas) {
     let hw = font.text_width(hint, 1.0)
     c.rect(vc.x + vc.w - hw - 22.0, vc.y + 10.0, hw + 12.0, 20.0, COL_PILL)
     c.text(font, vc.x + vc.w - hw - 16.0, vc.y + 12.0, hint, COL_TEXT_DIM, 1.0)
+
+    // ---- Console ----
+    let cr = l.console
+    let vis = e.console.visible()
+    let con_right = if e.console.has_search() {
+        "${vis.len()} shown  |  ${e.console.error_count()} errors  ${e.console.warning_count()} warnings  ${e.console.info_count()} info"
+    } else {
+        "${e.console.error_count()} errors  ${e.console.warning_count()} warnings  ${e.console.info_count()} info"
+    }
+    draw_panel(mut c, font, cr, "CONSOLE", con_right, true)
+    // draggable divider grip on the top edge of the Console panel
+    let grip_hot = e.console_resizing || hemora.core.Rect.contains(e.console_resize_handle(), e.mouse_x, e.mouse_y)
+    c.rect(cr.x + cr.w * 0.5 - 24.0, cr.y - 1.0, 48.0, 3.0, if grip_hot { COL_ACCENT } else { COL_LINK })
+    draw_button(mut c, font, e.console_clear_button(), "Clear", false)
+    draw_button(mut c, font, e.console_info_button(), "Info", e.console.show_info)
+    draw_button(mut c, font, e.console_warn_button(), "Warn", e.console.show_warning)
+    draw_button(mut c, font, e.console_error_button(), "Error", e.console.show_error)
+    draw_button(mut c, font, e.console_copy_button(), "Copy", e.console_copy_requested)
+    let max_scroll = e.console_scroll_max()
+    draw_button(mut c, font, e.console_up_button(), "Up", e.console.scroll < max_scroll)
+    draw_button(mut c, font, e.console_down_button(), "Down", e.console.scroll > 0u64)
+    // search field on the right side of the toolbar
+    let sr = e.console_search_rect()
+    c.rect(sr.x, sr.y, sr.w, sr.h, COL_BG)
+    c.frame(sr, if e.console_search_focused { COL_ACCENT } else { COL_BORDER }, 1.0)
+    let stext = e.console.search_text()
+    let clear_pad = if e.console.has_search() { 28.0 } else { 10.0 }
+    if stext.len() == 0u64 {
+        if !e.console_search_focused {
+            c.text_max(font, sr.x + 6.0, sr.y + 1.0, "Search messages...", COL_TEXT_DIM, 1.0, sr.w - 10.0)
+        }
+    } else {
+        c.text_max(font, sr.x + 6.0, sr.y + 1.0, stext, COL_TEXT, 1.0, sr.w - clear_pad)
+        let xr = e.console_search_clear_rect()
+        c.rect(xr.x, xr.y, xr.w, xr.h, COL_BUTTON)
+        c.frame(xr, COL_BORDER, 1.0)
+        c.text(font, xr.x + 4.0, xr.y, "x", COL_TEXT_DIM, 1.0)
+    }
+    if e.console_search_focused {
+        let cx = sr.x + 6.0 + e.console.search_caret.to_f32() * 8.0
+        let caret_right = if e.console.has_search() { 24.0 } else { 8.0 }
+        c.rect(std.f32.min(cx, sr.x + sr.w - caret_right), sr.y + 3.0, 2.0, 12.0, COL_ACCENT)
+    }
+    let cc = content_rect(cr)
+    let max_rows = e.console_max_rows()
+    let (start, end) = e.console_window()
+    let shown = end - start
+    for r in 0..shown {
+        let idx = vis[start + r]
+        let ent = e.console.entry(idx)
+        let rr = e.console_row_rect(r)
+        if e.console.selected == idx.to_i64() {
+            c.rect(rr.x, rr.y, rr.w, rr.h, COL_NODE_SEL)
+        } else if hemora.core.Rect.contains(rr, e.mouse_x, e.mouse_y) {
+            c.rect(rr.x, rr.y, rr.w, rr.h, COL_BUTTON)
+        }
+        let col = if ent.level == .Error { COL_ERROR } else if ent.level == .Warning { COL_WARN } else { COL_TEXT_DIM }
+        let jumpable = ent.node >= 0i64 && ent.node.to_u64() < e.graph.graph.nodes.len()
+        let line = "[${ent.level.name()}] ${ent.text}"
+        if jumpable {
+            c.text(font, rr.x + 4.0, rr.y, ">", COL_ACCENT, 1.0)
+            c.text_max(font, rr.x + 14.0, rr.y, line, col, 1.0, rr.w - 18.0)
+        } else {
+            c.text_max(font, rr.x + 4.0, rr.y, line, col, 1.0, rr.w - 8.0)
+        }
+    }
+    if vis.len() == 0u64 {
+        let empty_label = if e.console.has_search() { "(no matching messages)" } else { "(no messages)" }
+        c.text(font, cc.x + 8.0, cc.y + 28.0, empty_label, COL_TEXT_DIM, 1.0)
+    }
+    // scrollbar track + thumb when the filtered log is longer than the window
+    let list_top = cc.y + 26.0
+    let list_h = max_rows.to_f32() * CONSOLE_ROW_H
+    if max_scroll > 0u64 && vis.len() > 0u64 {
+        let track_x = cc.x + cc.w - 12.0
+        c.rect(track_x, list_top, 4.0, list_h, COL_PANEL_HEADER)
+        let thumb_h = std.f32.max(14.0, list_h * max_rows.to_f32() / vis.len().to_f32())
+        let scroll = if e.console.scroll > max_scroll { max_scroll } else { e.console.scroll }
+        let frac = (max_scroll - scroll).to_f32() / max_scroll.to_f32()
+        let thumb_y = list_top + (list_h - thumb_h) * frac
+        c.rect(track_x, thumb_y, 4.0, thumb_h, COL_ACCENT_DIM)
+    }
+    let detail_y = cc.y + cc.h - 20.0
+    c.rect(cc.x + 6.0, detail_y - 2.0, cc.w - 12.0, 1.0, COL_BORDER)
+    if e.console.selected >= 0 && e.console.is_visible_entry(e.console.selected) {
+        let sel = e.console.entry(e.console.selected.to_u64())
+        let hint = if sel.node >= 0i64 && sel.node.to_u64() < e.graph.graph.nodes.len() {
+            if sel.field >= 0i64 {
+                "  -> node ${sel.node} field ${sel.field} (click to jump)"
+            } else {
+                "  -> node ${sel.node} (click to jump)"
+            }
+        } else {
+            ""
+        }
+        let detail = "[${fmt_console_time(sel.time)}s] ${sel.level.name()}: ${sel.text}${hint}"
+        c.text_max(font, cc.x + 8.0, detail_y, detail, COL_TEXT, 1.0, cc.w - 16.0)
+    } else {
+        c.text_max(font, cc.x + 8.0, detail_y, "click a message to jump - drag the top edge to resize - Copy copies all messages", COL_TEXT_DIM, 1.0, cc.w - 16.0)
+    }
 
     // ---- Node Graph ----
     let gr = l.node_graph
@@ -1174,4 +1614,309 @@ test "editor: double-click selects a word in a field" {
     e.mouse_down_at(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0, 4100.0)
     e.mouse_up(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
     assert !e.is_editing() && e.graph.selected == 0
+}
+
+test "editor console: scrollback, filtering, and click-to-jump" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .op(.Jump { node: 0u32 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    let e = Editor.new(1280.0, 720.0, move graph, "examples/demo/assets/patrol.json", "patrol.json", move objects)
+    assert e.console_max_rows() == 5u64 && e.console_page_rows() == 4u64
+    assert e.console_scroll_max() == 0u64
+    assert e.console_row_at(300.0, 600.0) == -1i64
+
+    // 8 messages: more than the 5 rows that fit at 720p
+    e.log_info_at("startup", -1i64, -1i64)
+    e.log_info_at("open field", 0i64, 1i64)
+    e.log_warn_at("node 1 is unreachable", 1i64, -1i64)
+    e.log_error_at("bad field target", 0i64, 9i64)
+    e.log_info_at("note", -1i64, -1i64)
+    e.log_error_at("deleted node", 99i64, -1i64)
+    e.log_error_at("Invalid dx - kept previous value", 0i64, 1i64)
+    e.log_info("done")
+    assert e.console.count() == 8u64 && e.console.visible().len() == 8u64
+    assert e.console_scroll_max() == 3u64
+    let (s0, e0) = e.console_window()
+    assert s0 == 3u64 && e0 == 8u64
+    let row0 = e.console_row_rect(0u64)
+    assert e.console_row_at(row0.x + 4.0, row0.y + 4.0) == 3i64
+    let row4 = e.console_row_rect(4u64)
+    assert e.console_row_at(row4.x + 4.0, row4.y + 4.0) == 7i64
+
+    // scroll offset clamps and shifts the row -> entry mapping
+    e.console_scroll_by(2i64)
+    assert e.console.scroll == 2u64
+    let (s1, e1) = e.console_window()
+    assert s1 == 1u64 && e1 == 6u64
+    let row_top = e.console_row_rect(0u64)
+    assert e.console_row_at(row_top.x + 4.0, row_top.y + 4.0) == 1i64
+    e.console_scroll_by(99i64)
+    assert e.console.scroll == 3u64
+    let (s2, e2) = e.console_window()
+    assert s2 == 0u64 && e2 == 5u64
+    e.console_scroll_by(-99i64)
+    assert e.console.scroll == 0u64
+
+    // Up/Down buttons scroll one row and clamp at the ends
+    let up = e.console_up_button()
+    e.mouse_down(up.x + 4.0, up.y + 4.0)
+    e.mouse_down(up.x + 4.0, up.y + 4.0)
+    assert e.console.scroll == 2u64
+    let down = e.console_down_button()
+    e.mouse_down(down.x + 4.0, down.y + 4.0)
+    assert e.console.scroll == 1u64
+
+    // new messages keep the rows being read on screen
+    let (s3, e3) = e.console_window()
+    assert s3 == 2u64 && e3 == 7u64
+    e.log_info("arrived while reading")
+    assert e.console.scroll == 2u64
+    let (s4, e4) = e.console_window()
+    assert s4 == s3 && e4 == e3
+    assert e.console.visible()[s4] == 2u64
+
+    // toggling a filter resets scrollback
+    let info_btn = e.console_info_button()
+    e.mouse_down(info_btn.x + 4.0, info_btn.y + 4.0)
+    assert !e.console.show_info && e.console.scroll == 0u64
+    e.mouse_down(info_btn.x + 4.0, info_btn.y + 4.0)
+    assert e.console.show_info && e.console.scroll == 0u64
+    let (s5, e5) = e.console_window()
+    assert s5 == 4u64 && e5 == 9u64
+
+    // clicking a message without a target selects it but leaves the node alone
+    let canvas = e.graph_canvas()
+    let n1 = e.graph.node_rect(1u64)
+    e.mouse_down(canvas.x + n1.x + 8.0, canvas.y + n1.y + 8.0)
+    assert e.graph.selected == 1
+    let r0 = e.console_row_rect(0u64)
+    e.mouse_down(r0.x + 4.0, r0.y + 4.0)
+    assert e.console.selected == 4i64
+    assert e.graph.selected == 1 && !e.is_editing()
+
+    // clicking an error row jumps to its node and opens the offending field
+    let r2 = e.console_row_rect(2u64)
+    e.mouse_down(r2.x + 4.0, r2.y + 4.0)
+    assert e.console.selected == 6i64
+    assert e.graph.selected == 0 && e.is_editing() && e.graph.editing_field == 1i64
+    assert e.graph.edit_text() == "1.5" && e.status.contains("Jumped to node 0")
+    e.edit_cancel()
+
+    // a node target with an out-of-range field still selects the node
+    let n1b = e.graph.node_rect(1u64)
+    e.mouse_down(canvas.x + n1b.x + 8.0, canvas.y + n1b.y + 8.0)
+    assert e.graph.selected == 1
+    assert e.jump_to_log(3i64) && e.graph.selected == 0 && !e.is_editing()
+    assert e.jump_to_log(2i64) && e.graph.selected == 1 && !e.is_editing()
+
+    // invalid indices and targets for deleted nodes do nothing
+    let sel_before = e.graph.selected
+    assert !e.jump_to_log(-1i64) && !e.jump_to_log(99i64) && !e.jump_to_log(5i64)
+    assert e.graph.selected == sel_before
+
+    // click-to-jump maps the row under the cursor through the scroll window
+    e.console_scroll_by(99i64)
+    assert e.console.scroll == 5u64
+    let (s6, e6) = e.console_window()
+    assert s6 == 0u64 && e6 == 5u64
+    let rt = e.console_row_rect(1u64)
+    e.mouse_down(rt.x + 4.0, rt.y + 4.0)
+    assert e.console.selected == 1i64
+    assert e.graph.selected == 0 && e.is_editing() && e.graph.editing_field == 1i64
+    e.edit_cancel()
+
+    // Clear empties the console, resets scrollback and selection
+    let clr = e.console_clear_button()
+    e.mouse_down(clr.x + 4.0, clr.y + 4.0)
+    assert e.console.count() == 0u64 && e.console.scroll == 0u64 && e.console.selected == -1i64
+    let (s7, e7) = e.console_window()
+    assert s7 == 0u64 && e7 == 0u64
+    assert e.console_row_at(rt.x + 4.0, rt.y + 4.0) == -1i64
+}
+
+test "editor console: search field filters rows and click-to-jump uses filtered rows" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .op(.Jump { node: 0u32 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    let e = Editor.new(1280.0, 720.0, move graph, "examples/demo/assets/patrol.json", "patrol.json", move objects)
+    e.log_info_at("startup", -1i64, -1i64)
+    e.log_info_at("open dx field", 0i64, 1i64)
+    e.log_warn_at("node 1 is unreachable", 1i64, -1i64)
+    e.log_error_at("bad field target", 0i64, 9i64)
+    e.log_info_at("note", -1i64, -1i64)
+    e.log_error_at("deleted node", 99i64, -1i64)
+    e.log_error_at("Invalid dx - kept previous value", 0i64, 1i64)
+    e.log_info("done")
+
+    // the search box sits to the right of the console buttons
+    let sr = e.console_search_rect()
+    let down = e.console_down_button()
+    assert sr.x > down.x + down.w && sr.y == down.y && sr.h == 18.0 && sr.w > 100.0
+    e.mouse_down(sr.x + 10.0, sr.y + 9.0)
+    assert e.console_search_focused && e.status.contains("Console search")
+    e.console.search_push('d')
+    e.console.search_push('x')
+    assert e.console.search_text() == "dx" && e.console.search_caret == 2u64
+    let hits = e.console.visible()
+    assert hits.len() == 2u64 && hits[0] == 1u64 && hits[1] == 6u64
+    assert e.console_scroll_max() == 0u64
+    let (s0, e0) = e.console_window()
+    assert s0 == 0u64 && e0 == 2u64
+    let r0 = e.console_row_rect(0u64)
+    assert e.console_row_at(r0.x + 4.0, r0.y + 4.0) == 1i64
+    // clicking a filtered row jumps to the entry behind it and leaves the search field
+    e.mouse_down(r0.x + 4.0, r0.y + 4.0)
+    assert e.console.selected == 1i64 && !e.console_search_focused
+    assert e.graph.selected == 0 && e.is_editing() && e.graph.editing_field == 1i64
+    assert e.status.contains("Jumped to node 0 dx")
+    e.graph.cancel_edit()
+
+    // the small x button clears the query; empty results map to no row
+    e.mouse_down(sr.x + 10.0, sr.y + 9.0)
+    assert e.console_search_focused
+    e.console.set_search("zzz")
+    assert e.console.visible().len() == 0u64
+    assert e.console_row_at(r0.x + 4.0, r0.y + 4.0) == -1i64
+    let xr = e.console_search_clear_rect()
+    e.mouse_down(xr.x + 4.0, xr.y + 4.0)
+    assert e.console_search_focused && !e.console.has_search()
+    assert e.console.search_text() == "" && e.console.visible().len() == 8u64
+    assert e.status.contains("search cleared")
+
+    // Esc clears the query first, then leaves the field on a second press
+    e.console.set_search("dx")
+    e.console_search_escape()
+    assert !e.console.has_search() && e.console_search_focused
+    e.console_search_escape()
+    assert !e.console_search_focused
+
+    // clicking elsewhere drops focus; clicking the search box commits an active field edit
+    e.mouse_down(sr.x + 10.0, sr.y + 9.0)
+    assert e.console_search_focused
+    let canvas = e.graph_canvas()
+    e.mouse_down(canvas.x + 4.0, canvas.y + 4.0)
+    assert !e.console_search_focused
+    e.graph.selected = 0
+    e.graph.begin_edit(1)
+    e.mouse_down(sr.x + 10.0, sr.y + 9.0)
+    assert !e.is_editing() && e.console_search_focused
+    assert e.console.count() == 9u64 && e.console.search_text() == ""
+}
+
+test "editor console: resize handle changes layout and clamps height" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    let e = Editor.new(1280.0, 720.0, move graph, "examples/demo/assets/patrol.json", "patrol.json", move objects)
+    let body_h = 720.0 - TOOLBAR_H - STATUS_H
+    assert e.layout.console.h == CONSOLE_H && e.layout.viewport.h == body_h - CONSOLE_H
+    let handle = e.console_resize_handle()
+    assert handle.y == e.layout.console.y - 4.0 && handle.h == 8.0 && handle.w == e.layout.console.w
+    let ng_h = e.layout.node_graph.h
+    let tools_h = e.layout.tools.h
+    let selected_before = e.graph.selected
+
+    // grabbing the divider at the panel edge keeps the height, dragging up grows the Console
+    e.mouse_down(400.0, e.layout.console.y)
+    assert e.console_resizing && e.layout.console.h == CONSOLE_H && !e.console_search_focused
+    e.mouse_move(400.0, 442.0)
+    assert e.layout.console.h == 256.0 && e.layout.viewport.h == 408.0
+    assert e.layout.console.y == 442.0 && e.layout.viewport.y + e.layout.viewport.h == e.layout.console.y
+    assert e.layout.node_graph.h == ng_h && e.layout.tools.h == tools_h
+    assert e.console_max_rows() == 11u64 && e.graph.selected == selected_before
+    e.mouse_up(400.0, 442.0)
+    assert !e.console_resizing && e.status.contains("256 px")
+    assert e.console_resize_handle().y == 438.0
+
+    // dragging below the minimum or above the maximum clamps and keeps the Viewport usable
+    e.mouse_down(400.0, e.layout.console.y)
+    e.mouse_move(400.0, 690.0)
+    assert e.layout.console.h == CONSOLE_MIN_H && e.layout.viewport.h == body_h - CONSOLE_MIN_H
+    e.mouse_move(400.0, 40.0)
+    assert e.layout.console.h == body_h - VIEWPORT_MIN_H && e.layout.viewport.h == VIEWPORT_MIN_H
+    e.mouse_up(400.0, 40.0)
+    assert !e.console_resizing
+
+    // scrollback clamps when a taller panel fits more rows
+    e.set_console_height(156.0)
+    assert e.layout.console.h == 156.0
+    for i in 0..15u64 {
+        e.log_info("message ${i}")
+    }
+    assert e.console_scroll_max() == 10u64
+    e.console_scroll_by(99i64)
+    assert e.console.scroll == 10u64
+    e.set_console_height(300.0)
+    assert e.console_max_rows() == 14u64 && e.console.scroll == 1u64
+    e.set_console_height(9999.0)
+    assert e.layout.console.h == body_h - VIEWPORT_MIN_H && e.layout.viewport.h == VIEWPORT_MIN_H
+    e.set_console_height(1.0)
+    assert e.layout.console.h == CONSOLE_MIN_H
+}
+
+test "editor panels: hierarchy/tools divider resizes both panels independently" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    objects.push(SceneObject { name: "Crate", kind: "glTF Mesh", detail: "crate.glb", detail2: "24v 12t" })
+    objects.push(SceneObject { name: "Sun", kind: "Light", detail: "intensity 1.1", detail2: "ambient 0.25" })
+    objects.push(SceneObject { name: "Camera", kind: "Camera3D", detail: "fov 50", detail2: "near 0.1" })
+    let e = Editor.new(1280.0, 720.0, move graph, "examples/demo/assets/patrol.json", "patrol.json", move objects)
+    let body_h = 720.0 - TOOLBAR_H - STATUS_H
+    let hier0 = body_h * 0.42
+    assert e.layout.hierarchy.h == hier0 && e.layout.tools.h == body_h - hier0
+    assert e.layout.tools.y == e.layout.hierarchy.y + e.layout.hierarchy.h
+    let handle = e.hierarchy_resize_handle()
+    assert handle.x == 0.0 && handle.w == LEFT_W && handle.y == e.layout.tools.y - 4.0 && handle.h == 8.0
+    let console_h = e.layout.console.h
+    let viewport_h = e.layout.viewport.h
+    let node_graph_h = e.layout.node_graph.h
+    let selected_before = e.graph.selected
+
+    // grabbing the divider at the split keeps the height; dragging down grows Hierarchy
+    e.mouse_down(100.0, e.layout.tools.y)
+    assert e.hierarchy_resizing && e.layout.hierarchy.h == hier0 && !e.console_resizing
+    assert !e.console_search_focused && e.graph.selected == selected_before
+    e.mouse_move(100.0, 434.0)
+    assert e.layout.hierarchy.h == 400.0 && e.layout.tools.h == 264.0
+    assert e.layout.tools.y == 434.0 && e.layout.tools.y + e.layout.tools.h == e.layout.status.y
+    assert e.layout.hierarchy.y + e.layout.hierarchy.h == e.layout.tools.y
+    assert e.layout.console.h == console_h && e.layout.viewport.h == viewport_h
+    assert e.layout.node_graph.h == node_graph_h && e.layout.tools.w == LEFT_W
+    let last_field = e.field_row_rect(3u64)
+    assert last_field.y + 18.0 <= e.layout.tools.y + e.layout.tools.h
+    e.mouse_up(100.0, 434.0)
+    assert !e.hierarchy_resizing && e.status.contains("400 px")
+    assert e.hierarchy_resize_handle().y == 430.0
+
+    // dragging below the minimum or above the maximum clamps and keeps rows visible
+    e.mouse_down(100.0, e.layout.tools.y)
+    e.mouse_move(100.0, 50.0)
+    assert e.layout.hierarchy.h == HIERARCHY_MIN_H && e.layout.tools.h == body_h - HIERARCHY_MIN_H
+    let last_scene = e.hierarchy_row(2u64)
+    assert last_scene.y + last_scene.h <= e.layout.hierarchy.y + e.layout.hierarchy.h
+    e.mouse_move(100.0, 690.0)
+    assert e.layout.hierarchy.h == body_h - TOOLS_MIN_H && e.layout.tools.h == TOOLS_MIN_H
+    let field4 = e.field_row_rect(3u64)
+    assert field4.y + 18.0 <= e.layout.tools.y + e.layout.tools.h
+    e.mouse_up(100.0, 690.0)
+    assert !e.hierarchy_resizing && e.status.contains("${(body_h - TOOLS_MIN_H).to_u32()} px")
+
+    // the two splits are independent: resizing one preserves the other
+    e.set_hierarchy_height(300.0)
+    assert e.layout.hierarchy.h == 300.0 && e.layout.tools.h == body_h - 300.0
+    e.set_console_height(260.0)
+    assert e.layout.hierarchy.h == 300.0 && e.layout.console.h == 260.0
+    e.set_hierarchy_height(350.0)
+    assert e.layout.console.h == 260.0 && e.layout.hierarchy.h == 350.0
+    e.set_hierarchy_height(1.0)
+    assert e.layout.hierarchy.h == HIERARCHY_MIN_H
+    e.set_hierarchy_height(9999.0)
+    assert e.layout.hierarchy.h == body_h - TOOLS_MIN_H && e.layout.tools.h == TOOLS_MIN_H
 }

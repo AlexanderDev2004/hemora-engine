@@ -65,6 +65,7 @@ pub extern service SdlShim {
     fn spike_sdl_text_take(mut out: [u8], cap: u32) -> u32 = "spike_sdl_text_take"
     fn spike_sdl_clipboard_set(@ptr text: [u8], len: u64) = "spike_sdl_clipboard_set"
     fn spike_sdl_clipboard_get(mut out: [u8], cap: u32) -> u32 = "spike_sdl_clipboard_get"
+    fn spike_sdl_wheel_take() -> f32 = "spike_sdl_wheel_take"
 }
 
 /// Initializes SDL video, audio, and gamepad subsystems.

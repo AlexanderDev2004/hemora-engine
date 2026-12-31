@@ -7,6 +7,7 @@ pub enum PanelId {
     Hierarchy
     Tools
     Viewport
+    Console
     NodeGraph
     StatusBar
 }
@@ -15,6 +16,11 @@ pub const TOOLBAR_H: f32 = 34.0
 pub const STATUS_H: f32 = 22.0
 pub const LEFT_W: f32 = 236.0
 pub const RIGHT_W: f32 = 300.0
+pub const CONSOLE_H: f32 = 156.0
+pub const CONSOLE_MIN_H: f32 = 96.0
+pub const VIEWPORT_MIN_H: f32 = 160.0
+pub const HIERARCHY_MIN_H: f32 = 112.0
+pub const TOOLS_MIN_H: f32 = 240.0
 pub const TITLE_H: f32 = 22.0
 pub const PAD: f32 = 8.0
 
@@ -27,24 +33,64 @@ pub struct Layout {
     pub hierarchy: hemora.core.Rect
     pub tools: hemora.core.Rect
     pub viewport: hemora.core.Rect
+    pub console: hemora.core.Rect
     pub node_graph: hemora.core.Rect
     pub status: hemora.core.Rect
 }
 
-/// Splits a window into toolbar, left column (Hierarchy over Tools), center Viewport,
-/// right Node Graph, and a bottom status bar.
-pub fn Layout.compute(w: f32, h: f32) -> Layout {
+/// Allowed `(min, max)` Console panel heights for a window height `h`. The minimum keeps
+/// the title bar, toolbar, one message row, and the detail strip visible; the maximum
+/// leaves at least `VIEWPORT_MIN_H` for the Viewport above it.
+pub fn Layout.console_height_limits(h: f32) -> (f32, f32) {
+    let body_h = std.f32.max(0.0, h - TOOLBAR_H - STATUS_H)
+    let min_h = std.f32.min(CONSOLE_MIN_H, body_h * 0.45)
+    let max_h = std.f32.max(min_h, std.f32.min(body_h, body_h - VIEWPORT_MIN_H))
+    (min_h, max_h)
+}
+
+/// Allowed `(min, max)` Hierarchy panel heights for a window height `h`. The minimum keeps
+/// the title bar and the first scene rows visible; the maximum leaves at least
+/// `TOOLS_MIN_H` for the Tools/Inspector panel below it.
+pub fn Layout.hierarchy_height_limits(h: f32) -> (f32, f32) {
+    let body_h = std.f32.max(0.0, h - TOOLBAR_H - STATUS_H)
+    let min_h = std.f32.min(HIERARCHY_MIN_H, body_h * 0.42)
+    let max_h = std.f32.max(min_h, std.f32.min(body_h, body_h - TOOLS_MIN_H))
+    (min_h, max_h)
+}
+
+/// Splits the window like `compute`, but with explicit (clamped) Console and Hierarchy
+/// panel heights. The center and left columns resize independently.
+pub fn Layout.compute_panels(w: f32, h: f32, desired_console_h: f32, desired_hierarchy_h: f32) -> Layout {
     let toolbar = hemora.core.Rect.new(0.0, 0.0, w, TOOLBAR_H)
     let body_y = TOOLBAR_H
     let body_h = std.f32.max(0.0, h - TOOLBAR_H - STATUS_H)
-    let hier_h = body_h * 0.42
+    let (hmin, hmax) = Layout.hierarchy_height_limits(h)
+    let hier_h = std.f32.min(std.f32.max(desired_hierarchy_h, hmin), hmax)
     let hierarchy = hemora.core.Rect.new(0.0, body_y, LEFT_W, hier_h)
     let tools = hemora.core.Rect.new(0.0, body_y + hier_h, LEFT_W, body_h - hier_h)
     let center_w = std.f32.max(0.0, w - LEFT_W - RIGHT_W)
-    let viewport = hemora.core.Rect.new(LEFT_W, body_y, center_w, body_h)
+    let (min_h, max_h) = Layout.console_height_limits(h)
+    let console_h = std.f32.min(std.f32.max(desired_console_h, min_h), max_h)
+    let viewport_h = std.f32.max(0.0, body_h - console_h)
+    let viewport = hemora.core.Rect.new(LEFT_W, body_y, center_w, viewport_h)
+    let console = hemora.core.Rect.new(LEFT_W, body_y + viewport_h, center_w, console_h)
     let node_graph = hemora.core.Rect.new(w - RIGHT_W, body_y, RIGHT_W, body_h)
     let status = hemora.core.Rect.new(0.0, h - STATUS_H, w, STATUS_H)
-    Layout { width: w, height: h, toolbar, hierarchy, tools, viewport, node_graph, status }
+    Layout { width: w, height: h, toolbar, hierarchy, tools, viewport, console, node_graph, status }
+}
+
+/// Splits the window like `compute`, but with an explicit (clamped) Console panel height.
+pub fn Layout.compute_console(w: f32, h: f32, desired_console_h: f32) -> Layout {
+    let body_h = std.f32.max(0.0, h - TOOLBAR_H - STATUS_H)
+    Layout.compute_panels(w, h, desired_console_h, body_h * 0.42)
+}
+
+/// Splits a window into toolbar, left column (Hierarchy over Tools), center column
+/// (Viewport over Console), right Node Graph, and a bottom status bar.
+pub fn Layout.compute(w: f32, h: f32) -> Layout {
+    let body_h = std.f32.max(0.0, h - TOOLBAR_H - STATUS_H)
+    let desired = std.f32.min(CONSOLE_H, body_h * 0.45)
+    Layout.compute_console(w, h, desired)
 }
 
 /// Content rectangle of a panel (below its title bar).
@@ -63,6 +109,7 @@ pub fn panel_title(id: PanelId) -> str {
         .Hierarchy => "HIERARCHY",
         .Tools => "TOOLS / INSPECTOR",
         .Viewport => "VIEWPORT",
+        .Console => "CONSOLE",
         .NodeGraph => "NODE GRAPH",
         .StatusBar => "STATUS",
     }
@@ -76,7 +123,40 @@ test "layout splits the window into non-overlapping panels" {
     assert l.tools.y + l.tools.h == l.status.y
     assert l.viewport.x == LEFT_W && l.viewport.x + l.viewport.w == l.node_graph.x
     assert l.node_graph.x + l.node_graph.w == 1280.0
-    assert l.viewport.y == TOOLBAR_H && l.viewport.h == l.hierarchy.h + l.tools.h
+    assert l.viewport.y == TOOLBAR_H && l.viewport.h + l.console.h == l.hierarchy.h + l.tools.h
+    assert l.console.y == l.viewport.y + l.viewport.h && l.console.h == CONSOLE_H
+    assert l.console.x == l.viewport.x && l.console.w == l.viewport.w
     assert content_rect(l.viewport).y == TOOLBAR_H + TITLE_H
+    assert panel_title(.Console) == "CONSOLE"
     assert panel_title(.Hierarchy) == "HIERARCHY"
+    // resizing the Console keeps the center column contiguous and clamps its height
+    let body_h = 720.0 - TOOLBAR_H - STATUS_H
+    let tall = Layout.compute_console(1280.0, 720.0, 260.0)
+    assert tall.console.h == 260.0 && tall.viewport.h == body_h - 260.0
+    assert tall.console.y == tall.viewport.y + tall.viewport.h
+    assert tall.viewport.y == l.viewport.y && tall.console.x == l.console.x
+    assert tall.node_graph.h == l.node_graph.h && tall.tools.h == l.tools.h
+    assert Layout.compute_console(1280.0, 720.0, 10.0).console.h == CONSOLE_MIN_H
+    let biggest = Layout.compute_console(1280.0, 720.0, 9999.0)
+    assert biggest.console.h == body_h - VIEWPORT_MIN_H && biggest.viewport.h == VIEWPORT_MIN_H
+    let (min_h, max_h) = Layout.console_height_limits(720.0)
+    assert min_h == CONSOLE_MIN_H && max_h == body_h - VIEWPORT_MIN_H
+    // tiny windows keep both panels non-negative and within the body
+    let tiny = Layout.compute_console(800.0, 160.0, 400.0)
+    assert tiny.console.h >= 0.0 && tiny.viewport.h >= 0.0 && tiny.console.h + tiny.viewport.h == 160.0 - TOOLBAR_H - STATUS_H
+    // resizing the Hierarchy/Tools split leaves the center column alone and clamps both panels
+    let left = Layout.compute_panels(1280.0, 720.0, 156.0, 400.0)
+    assert left.hierarchy.h == 400.0 && left.tools.h == body_h - 400.0
+    assert left.tools.y == left.hierarchy.y + left.hierarchy.h
+    assert left.tools.y + left.tools.h == left.status.y
+    assert left.console.h == l.console.h && left.viewport.h == l.viewport.h && left.hierarchy.w == LEFT_W
+    assert Layout.compute_panels(1280.0, 720.0, 156.0, 10.0).hierarchy.h == HIERARCHY_MIN_H
+    let full_tools = Layout.compute_panels(1280.0, 720.0, 156.0, 9999.0)
+    assert full_tools.hierarchy.h == body_h - TOOLS_MIN_H && full_tools.tools.h == TOOLS_MIN_H
+    let (hmin, hmax) = Layout.hierarchy_height_limits(720.0)
+    assert hmin == HIERARCHY_MIN_H && hmax == body_h - TOOLS_MIN_H
+    // both splits can be resized independently in one layout
+    let both = Layout.compute_panels(1280.0, 720.0, 260.0, 350.0)
+    assert both.console.h == 260.0 && both.hierarchy.h == 350.0
+    assert both.viewport.h == body_h - 260.0 && both.tools.h == body_h - 350.0
 }

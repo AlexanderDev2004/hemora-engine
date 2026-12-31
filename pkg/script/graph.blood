@@ -343,6 +343,79 @@ pub fn decode_binary(bytes: [u8]) -> Graph fails { GraphError } {
     Graph { entry, nodes }
 }
 
+/// A structural graph problem and the node it refers to (`-1` for graph-level issues).
+pub struct GraphIssue {
+    pub message: str
+    pub node: i64
+}
+
+/// Structural problems that make a graph unrunnable (entry, links, jump targets, positions),
+/// each tagged with its node index so editors can jump to it.
+pub fn graph_issues(g: Graph) -> Vec<GraphIssue> {
+    let out: Vec<GraphIssue> = []
+    if g.nodes.len() == 0u64 {
+        if g.entry != 0u32 {
+            out.push(GraphIssue { message: "entry ${g.entry} is invalid for an empty graph", node: -1i64 })
+        }
+    } else if g.entry.to_u64() >= g.nodes.len() {
+        out.push(GraphIssue { message: "entry ${g.entry} is out of range (0..${g.nodes.len() - 1u64})", node: -1i64 })
+    }
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.next < -1i64 || n.next >= g.nodes.len().to_i64() {
+            out.push(GraphIssue { message: "node ${i}: next ${n.next} is out of range", node: i.to_i64() })
+        }
+        if !std.f32.is_finite(n.x) || !std.f32.is_finite(n.y) {
+            out.push(GraphIssue { message: "node ${i}: editor position is not finite", node: i.to_i64() })
+        }
+        if n.op is .Jump { node } {
+            if node.to_u64() >= g.nodes.len() {
+                out.push(GraphIssue { message: "node ${i}: jump target ${node} is out of range", node: i.to_i64() })
+            }
+        }
+    }
+    out
+}
+
+/// Structural problems that make a graph unrunnable (entry, links, jump targets, positions).
+pub fn validate_graph(g: Graph) -> Vec<str> {
+    let errors: Vec<str> = []
+    let issues = graph_issues(g)
+    for i in 0..issues.len() {
+        errors.push(issues[i].message.clone())
+    }
+    errors
+}
+
+/// Nodes that cannot be reached from the entry by following `next` or `Jump` links.
+pub fn unreachable_nodes(g: Graph) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if g.nodes.len() == 0u64 { return out }
+    let seen = Vec.filled(g.nodes.len(), false)
+    let stack: Vec<u64> = []
+    if g.entry.to_u64() < g.nodes.len() {
+        stack.push(g.entry.to_u64())
+    }
+    while stack.len() > 0u64 {
+        let i = stack.pop() ?? 0u64
+        if seen[i] { continue }
+        seen[i] = true
+        let n = g.nodes[i]
+        if n.next >= 0i64 && n.next.to_u64() < g.nodes.len() {
+            stack.push(n.next.to_u64())
+        }
+        if n.op is .Jump { node } {
+            if node.to_u64() < g.nodes.len() {
+                stack.push(node.to_u64())
+            }
+        }
+    }
+    for i in 0..g.nodes.len() {
+        if !seen[i] { out.push(i) }
+    }
+    out
+}
+
 test "builder links nodes linearly and jump loops" {
     let g = Builder.new().op(.SetVel { entity: 0, vx: 10.0, vy: 0.0 }).op(.SetColor { entity: 0, color: 0x11223344 }).jump(0).build()
     assert g.entry == 0 && g.nodes.len() == 3
@@ -506,4 +579,36 @@ test "set_next and remove_node rewire links, jumps, and entry" {
     assert g.nodes[0].next == 1
     assert g.nodes[1].op is .Jump { node } && node == 0
     assert !remove_node(mut g, 5)
+}
+
+test "validate_graph and unreachable_nodes flag structural problems" {
+    let g = Builder.new()
+        .op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 })
+        .op(.SetColor { entity: 1u64, color: 0xffffffffu32 })
+        .op(.Jump { node: 0u32 })
+        .build()
+    assert validate_graph(g).len() == 0u64
+    assert unreachable_nodes(g).len() == 0u64
+    // node 1 is bypassed by node 0 linking straight to node 2
+    let skipped = Builder.new()
+        .op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 })
+        .op(.SetColor { entity: 1u64, color: 0xffffffffu32 })
+        .op(.Jump { node: 0u32 })
+        .build()
+    assert set_next(mut skipped, 0, 2)
+    assert unreachable_nodes(skipped).len() == 1u64 && unreachable_nodes(skipped)[0] == 1u64
+    // broken link, broken jump, and broken entry are errors
+    let broken = Builder.new().op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 }).jump(9).build()
+    let n = broken.nodes[0]
+    n.next = 7i64
+    broken.nodes[0] = n
+    broken.entry = 5u32
+    let errs = validate_graph(broken)
+    assert errs.len() == 3u64
+    // graph_issues tags each issue with its node (-1 for graph-level entry errors)
+    let issues = graph_issues(broken)
+    assert issues.len() == 3u64
+    assert issues[0].node == -1i64 && issues[0].message.contains("entry")
+    assert issues[1].node == 0i64 && issues[1].message.contains("next")
+    assert issues[2].node == 1i64 && issues[2].message.contains("jump target")
 }

@@ -96,6 +96,18 @@ pub const TOOLS_JSON: str = """
       "required": ["path"],
       "additionalProperties": false
     }
+  },
+  {
+    "name": "console_read",
+    "description": "Read the Hemora editor console log (errors, warnings, info messages; default out/hemora_console.log) so an agent can diagnose what the editor reported and fix it. Returns the last `limit` lines.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "description": "Console log path (default out/hemora_console.log)"},
+        "limit": {"type": "integer", "description": "Maximum trailing lines to return (default 200, max 2000)"}
+      },
+      "additionalProperties": false
+    }
   }
 ]
 """
@@ -258,6 +270,26 @@ test "mcp protocol: initialize, tools/list, ping, notifications, errors" {
         let comps = handle_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"components_list\"}}") ?? ""
         let comps_text = result_text(comps)?
         assert comps_text.contains("\"input\"") && comps_text.contains("\"localization\"") && comps_text.contains("\"animation\"")
+    }
+}
+
+test "mcp console_read returns trailing console lines" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("out")?
+        let path = "out/mcp_test_console.log"
+        let text = "[0.10] INFO: Loaded patrol.json (2 nodes)\n[1.25] WARN: graph: node 2 is unreachable\n[2.50] ERROR: Invalid dx - kept previous value\n"
+        let b = std.bytes.Bytes.new()
+        b.push_str(text)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b))?
+        let all = handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"console_read\",\"arguments\":{\"path\":\"out/mcp_test_console.log\"}}}") ?? ""
+        let at = result_text(all)?
+        assert !result_is_error(all)? && at.contains("\"line_count\":3") && at.contains("\"shown\":3")
+        assert at.contains("Invalid dx - kept previous value")
+        let last = handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"console_read\",\"arguments\":{\"path\":\"out/mcp_test_console.log\",\"limit\":1}}}") ?? ""
+        let lt = result_text(last)?
+        assert lt.contains("\"shown\":1") && lt.contains("ERROR: Invalid dx") && !lt.contains("WARN:")
+        let missing = handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"console_read\",\"arguments\":{\"path\":\"out/no_such_console.log\"}}}") ?? ""
+        assert result_is_error(missing)? && result_text(missing)?.contains("cannot read console log")
     }
 }
 

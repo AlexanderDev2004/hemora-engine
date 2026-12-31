@@ -167,62 +167,6 @@ pub fn graph_summary_json(g: hemora.script.Graph) -> str {
     j.finish()
 }
 
-/// Structural problems that make a graph unrunnable (entry, links, jump targets, positions).
-pub fn validate_graph(g: hemora.script.Graph) -> Vec<str> {
-    let errors: Vec<str> = []
-    if g.nodes.len() == 0u64 {
-        if g.entry != 0u32 {
-            errors.push("entry ${g.entry} is invalid for an empty graph")
-        }
-    } else if g.entry.to_u64() >= g.nodes.len() {
-        errors.push("entry ${g.entry} is out of range (0..${g.nodes.len() - 1u64})")
-    }
-    for i in 0..g.nodes.len() {
-        let n = g.nodes[i]
-        if n.next < -1i64 || n.next >= g.nodes.len().to_i64() {
-            errors.push("node ${i}: next ${n.next} is out of range")
-        }
-        if !std.f32.is_finite(n.x) || !std.f32.is_finite(n.y) {
-            errors.push("node ${i}: editor position is not finite")
-        }
-        if n.op is .Jump { node } {
-            if node.to_u64() >= g.nodes.len() {
-                errors.push("node ${i}: jump target ${node} is out of range")
-            }
-        }
-    }
-    errors
-}
-
-/// Nodes that cannot be reached from the entry by following `next` or `Jump` links.
-pub fn unreachable_nodes(g: hemora.script.Graph) -> Vec<u64> {
-    let out: Vec<u64> = []
-    if g.nodes.len() == 0u64 { return out }
-    let seen = Vec.filled(g.nodes.len(), false)
-    let stack: Vec<u64> = []
-    if g.entry.to_u64() < g.nodes.len() {
-        stack.push(g.entry.to_u64())
-    }
-    while stack.len() > 0u64 {
-        let i = stack.pop() ?? 0u64
-        if seen[i] { continue }
-        seen[i] = true
-        let n = g.nodes[i]
-        if n.next >= 0i64 && n.next.to_u64() < g.nodes.len() {
-            stack.push(n.next.to_u64())
-        }
-        if n.op is .Jump { node } {
-            if node.to_u64() < g.nodes.len() {
-                stack.push(node.to_u64())
-            }
-        }
-    }
-    for i in 0..g.nodes.len() {
-        if !seen[i] { out.push(i) }
-    }
-    out
-}
-
 priv fn op_from_args(kind: str, a: std.json.Cursor) -> Option<hemora.script.Op> {
     if kind == "Move" {
         .Some(.Move { entity: arg_u64(a, "entity", 0u64), dx: arg_f32(a, "dx", 1.0), dy: arg_f32(a, "dy", 0.0) })
@@ -273,8 +217,8 @@ priv fn tool_graph_validate(args: std.json.Cursor) -> ToolResult needs { std.sys
     let loaded = load_graph_file(path)
     if !loaded.ok { return err_text(loaded.error) }
     let g = loaded.graph
-    let errors = validate_graph(g)
-    let unreachable = unreachable_nodes(g)
+    let errors = hemora.script.validate_graph(g)
+    let unreachable = hemora.script.unreachable_nodes(g)
     let warnings: Vec<str> = []
     for i in 0..unreachable.len() {
         warnings.push("node ${unreachable[i]} is unreachable from the entry")
@@ -368,7 +312,7 @@ priv fn tool_graph_edit(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs 
         applied += 1u64
         el = it.next_elem() catch { std.json.Bad { .. } => .None }
     }
-    let errors = validate_graph(g)
+    let errors = hemora.script.validate_graph(g)
     if errors.len() > 0u64 {
         return err_text("graph validation failed: ${errors[0]}")
     }
@@ -400,7 +344,7 @@ priv fn tool_graph_pack(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs 
     let loaded = load_graph_file(in_path)
     if !loaded.ok { return err_text(loaded.error) }
     let g = loaded.graph
-    let errors = validate_graph(g)
+    let errors = hemora.script.validate_graph(g)
     if errors.len() > 0u64 {
         return err_text("graph validation failed: ${errors[0]}")
     }
@@ -468,7 +412,7 @@ priv fn tool_preview_simulate(args: std.json.Cursor) -> ToolResult needs { std.s
         let loaded = load_graph_file(path)
         if !loaded.ok { return err_text(loaded.error) }
         graph = loaded.graph
-        let errors = validate_graph(graph)
+        let errors = hemora.script.validate_graph(graph)
         if errors.len() > 0u64 {
             return err_text("graph validation failed: ${errors[0]}")
         }
@@ -579,6 +523,48 @@ priv fn tool_localization_lookup(args: std.json.Cursor) -> ToolResult needs { st
     ok_json(j.finish())
 }
 
+// ---- Console log tool ----
+
+/// Reads the editor console log (default `out/hemora_console.log`), returning the last
+/// `limit` lines so an AI agent can see what the editor reported and fix the cause.
+priv fn tool_console_read(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let path = arg_str(args, "path", "out/hemora_console.log")
+    let limit = std.num.min(arg_u64(args, "limit", 200u64), 2000u64)
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return err_text("cannot read console log at ${path} (run the editor first or pass 'path')"),
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return err_text("${path} is not valid UTF-8"),
+    }
+    let lines: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == 10u8 {
+            lines.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+        } else if ch != 13u8 {
+            cur.push_byte(ch)
+        }
+    }
+    if cur.len() > 0u64 {
+        lines.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    let total = lines.len()
+    let from = if total > limit { total - limit } else { 0u64 }
+    let j = Json.new()
+    j.raw("{"); j.key("path"); j.str(path)
+    j.raw(","); j.key("line_count"); j.uint(total)
+    j.raw(","); j.key("shown"); j.uint(total - from)
+    j.raw(","); j.key("lines"); j.raw("[")
+    for i in from..total {
+        if i > from { j.raw(",") }
+        j.str(lines[i])
+    }
+    j.raw("]}")
+    ok_json(j.finish())
+}
+
 // ---- Static engine/component information ----
 
 pub const COMPONENTS_JSON: str = """
@@ -621,7 +607,7 @@ priv fn tool_hemora_info() -> ToolResult {
     j.raw(","); j.key("hero_max_velocity"); j.num(hemora.editor.PREVIEW3D_HERO_MAX_VEL)
     j.raw("}}")
     j.raw(","); j.key("components"); j.raw("[\"input\",\"events\",\"effects\",\"localization\",\"camera_rig\",\"animation\",\"timer\",\"random\"]")
-    j.raw(","); j.key("mcp_tools"); j.raw("[\"hemora_info\",\"components_list\",\"graph_inspect\",\"graph_validate\",\"graph_edit\",\"graph_pack\",\"preview_simulate\",\"localization_lookup\"]")
+    j.raw(","); j.key("mcp_tools"); j.raw("[\"hemora_info\",\"components_list\",\"graph_inspect\",\"graph_validate\",\"graph_edit\",\"graph_pack\",\"preview_simulate\",\"localization_lookup\",\"console_read\"]")
     j.raw(","); j.key("commands"); j.raw("{\"test\":\"blood test\",\"check\":\"blood check\",\"editor\":\"blood build hemora.editorapp.main -o out/hemora_editor\",\"mcp\":\"blood build hemora.mcp.main -o out/hemora_mcp\",\"pack_graph\":\"out/hemora_editor --pack-graph in.json out.hgr\",\"release\":\"scripts/package-release.sh hemora.demo.main out/release/hemora_demo\"}")
     j.raw("}")
     ok_json(j.finish())
@@ -637,5 +623,6 @@ pub fn call_tool(name: str, args: std.json.Cursor) -> ToolResult needs { std.sys
     if name == "graph_pack" { return tool_graph_pack(args) }
     if name == "preview_simulate" { return tool_preview_simulate(args) }
     if name == "localization_lookup" { return tool_localization_lookup(args) }
+    if name == "console_read" { return tool_console_read(args) }
     err_text("unknown tool: ${name}")
 }

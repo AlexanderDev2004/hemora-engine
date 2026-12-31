@@ -19,7 +19,9 @@ pub const KEY_TAB: i32 = 43
 pub const KEY_SPACE: i32 = 44
 pub const KEY_DELETE: i32 = 76
 pub const KEY_HOME: i32 = 74
+pub const KEY_PAGEUP: i32 = 75
 pub const KEY_END: i32 = 77
+pub const KEY_PAGEDOWN: i32 = 78
 pub const KEY_RIGHT: i32 = 79
 pub const KEY_LEFT: i32 = 80
 pub const KEY_DOWN: i32 = 81
@@ -67,6 +69,11 @@ pub fn ctrl_down() -> bool needs { Sdl3 } {
 
 pub fn shift_down() -> bool needs { Sdl3 } {
     (mod_state() & 0x0003u16) != 0u16
+}
+
+/// Vertical mouse wheel delta accumulated since the last call (positive = scroll up).
+pub fn take_wheel() -> f32 needs { SdlShim } {
+    SdlShim.spike_sdl_wheel_take()
 }
 
 /// Drains UTF-8 text typed since the last call (from SDL text input events).
