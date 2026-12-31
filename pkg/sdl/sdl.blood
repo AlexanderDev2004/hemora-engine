@@ -1,0 +1,123 @@
+namespace hemora.sdl
+
+/// Opaque SDL3 window handle.
+@repr(transparent)
+@derive(Copy)
+pub struct Window {
+    priv raw: u64
+}
+
+/// Opaque SDL3 audio stream handle.
+@repr(transparent)
+@derive(Copy)
+pub struct AudioStream {
+    priv raw: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct AudioSpec {
+    pub format: i32
+    pub channels: i32
+    pub freq: i32
+}
+
+/// First field of SDL_Event (a 128-byte union); `kind` is the event type.
+@repr(C)
+pub struct SdlEvent {
+    pub kind: u32
+    pub pad: [u8; 124]
+}
+
+pub const EVENT_QUIT: u32 = 0x100u32
+pub const EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x210u32
+
+/// SDL3 functions used by the engine platform layer.
+pub extern service Sdl3 {
+    fn SDL_Init(flags: u32) -> bool = "SDL_Init"
+    fn SDL_Quit() = "SDL_Quit"
+    fn SDL_GetError() -> std.ffi.CStr = "SDL_GetError"
+    fn SDL_CreateWindow(title: std.ffi.CStr, w: i32, h: i32, flags: u32) -> Option<Window> = "SDL_CreateWindow"
+    fn SDL_DestroyWindow(window: Window) = "SDL_DestroyWindow"
+    fn SDL_GetWindowSize(window: Window, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize"
+    fn SDL_GetWindowProperties(window: Window) -> u32 = "SDL_GetWindowProperties"
+    fn SDL_GetPointerProperty(props: u32, name: std.ffi.CStr, @ptr default_value: Option<[u8]>) -> Option<std.ffi.MutPtr<u8>> = "SDL_GetPointerProperty"
+    fn SDL_GetNumberProperty(props: u32, name: std.ffi.CStr, default_value: i64) -> i64 = "SDL_GetNumberProperty"
+    fn SDL_PumpEvents() = "SDL_PumpEvents"
+    fn SDL_PollEvent(mut event: SdlEvent) -> bool = "SDL_PollEvent"
+    fn SDL_GetMouseState(mut x: f32, mut y: f32) -> u32 = "SDL_GetMouseState"
+    fn SDL_GetModState() -> u16 = "SDL_GetModState"
+    fn SDL_StartTextInput(window: Window) -> bool = "SDL_StartTextInput"
+    fn SDL_StopTextInput(window: Window) -> bool = "SDL_StopTextInput"
+    fn SDL_GetNumAudioDrivers() -> i32 = "SDL_GetNumAudioDrivers"
+    fn SDL_GetCurrentAudioDriver() -> Option<std.ffi.CStr> = "SDL_GetCurrentAudioDriver"
+    fn SDL_OpenAudioDeviceStream(devid: u32, spec: AudioSpec, callback: Option<std.ffi.MutPtr<u8>>, userdata: Option<std.ffi.MutPtr<u8>>) -> Option<AudioStream> = "SDL_OpenAudioDeviceStream"
+    fn SDL_ResumeAudioStreamDevice(stream: AudioStream) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn SDL_PutAudioStreamData(stream: AudioStream, @ptr buf: [i16], len: i32) -> bool = "SDL_PutAudioStreamData"
+    fn SDL_DestroyAudioStream(stream: AudioStream) = "SDL_DestroyAudioStream"
+}
+
+/// Small C helpers that read pointer-returning SDL3 APIs safely.
+pub extern service SdlShim {
+    fn spike_sdl_key_down(scancode: i32) -> bool = "spike_sdl_key_down"
+    fn spike_sdl_last_error() -> std.ffi.CStr = "spike_sdl_last_error"
+    fn spike_sdl_poll(mut event: SdlEvent) -> bool = "spike_sdl_poll"
+    fn spike_sdl_text_take(mut out: [u8], cap: u32) -> u32 = "spike_sdl_text_take"
+    fn spike_sdl_clipboard_set(@ptr text: [u8], len: u64) = "spike_sdl_clipboard_set"
+    fn spike_sdl_clipboard_get(mut out: [u8], cap: u32) -> u32 = "spike_sdl_clipboard_get"
+}
+
+/// Initializes SDL video, audio, and gamepad subsystems.
+pub fn init() -> bool needs { Sdl3 } {
+    Sdl3.SDL_Init(0x20u32 | 0x10u32 | 0x2000u32)
+}
+
+pub fn quit() needs { Sdl3 } {
+    Sdl3.SDL_Quit()
+}
+
+pub fn create_window(title: std.ffi.CStr, width: u32, height: u32) -> Option<Window> needs { Sdl3 } {
+    Sdl3.SDL_CreateWindow(title, width.to_i32(), height.to_i32(), 0u32)
+}
+
+pub fn destroy_window(win: Window) needs { Sdl3 } {
+    Sdl3.SDL_DestroyWindow(win)
+}
+
+/// Pumps SDL events; returns false when the user asked to quit or close the window.
+/// Text input events are buffered by the shim and read with `take_text_input`.
+pub fn pump_events() -> bool needs { Sdl3, SdlShim } {
+    Sdl3.SDL_PumpEvents()
+    let open: bool = true
+    let ev = SdlEvent { kind: 0u32, pad: [0u8; 124] }
+    while SdlShim.spike_sdl_poll(mut ev) {
+        if ev.kind == EVENT_QUIT || ev.kind == EVENT_WINDOW_CLOSE_REQUESTED { open = false }
+    }
+    open
+}
+
+/// Enables SDL text input events for `win` (disabled by default in SDL3).
+pub fn start_text_input(win: Window) -> bool needs { Sdl3 } {
+    Sdl3.SDL_StartTextInput(win)
+}
+
+pub fn stop_text_input(win: Window) -> bool needs { Sdl3 } {
+    Sdl3.SDL_StopTextInput(win)
+}
+
+/// Raw X11 handles behind an SDL3 window: (Display*, Window XID).
+pub fn x11_handles(win: Window) -> Option<(u64, u64)> needs { Sdl3 } {
+    let props = Sdl3.SDL_GetWindowProperties(win)
+    let display = match Sdl3.SDL_GetPointerProperty(props, c"SDL.window.x11.display", .None) {
+        .Some(p) => p.raw(),
+        .None => return .None,
+    }
+    let xwin = Sdl3.SDL_GetNumberProperty(props, c"SDL.window.x11.window", 0i64)
+    if xwin == 0i64 { return .None }
+    .Some((display, xwin.to_u64()))
+}
+
+test "sdl event is 128 bytes and event constants are distinct" {
+    assert std.mem.size_of<SdlEvent>() == 128
+    assert EVENT_QUIT != EVENT_WINDOW_CLOSE_REQUESTED
+}

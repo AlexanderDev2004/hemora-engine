@@ -1,0 +1,26 @@
+namespace hemora.sdl
+
+/// An SDL3 playback stream for 16-bit mono PCM at 44.1 kHz.
+@derive(Copy)
+pub struct AudioDevice {
+    stream: AudioStream
+}
+
+pub fn AudioDevice.open() -> Option<AudioDevice> needs { Sdl3 } {
+    let spec = AudioSpec { format: 0x8010, channels: 1, freq: 44100 }
+    match Sdl3.SDL_OpenAudioDeviceStream(0xFFFF_FFFFu32, spec, .None, .None) {
+        .Some(stream) => {
+            let _ = Sdl3.SDL_ResumeAudioStreamDevice(stream)
+            .Some(AudioDevice { stream })
+        }
+        .None => .None,
+    }
+}
+
+pub fn AudioDevice.play(a: AudioDevice, samples: [i16]) -> bool needs { Sdl3 } {
+    Sdl3.SDL_PutAudioStreamData(a.stream, samples, (samples.len() * 2).to_i32())
+}
+
+pub fn AudioDevice.close(move a: AudioDevice) needs { Sdl3 } {
+    Sdl3.SDL_DestroyAudioStream(a.stream)
+}

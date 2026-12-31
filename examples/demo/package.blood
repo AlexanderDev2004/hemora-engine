@@ -1,0 +1,13 @@
+Package {
+    name: "hemora.demo"
+    version: "0.1.0"
+    entry: "hemora.demo.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep { name: "hemora.core" },
+        Dep { name: "hemora.script" },
+        Dep { name: "hemora.gpu", allow_ffi: true },
+        Dep { name: "hemora.sdl", allow_ffi: true },
+    ]
+}

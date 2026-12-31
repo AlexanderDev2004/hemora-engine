@@ -1,0 +1,334 @@
+namespace hemora.core
+
+/// Mesh vertex: position, normal, UV (32 bytes, matches the 3D vertex layout).
+@repr(C)
+@derive(Copy)
+pub struct MeshVertex {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub nx: f32
+    pub ny: f32
+    pub nz: f32
+    pub u: f32
+    pub v: f32
+}
+
+pub struct Mesh {
+    pub vertices: Vec<MeshVertex>
+    pub indices: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct ObjError {
+    pub message: str
+}
+
+@derive(Copy)
+pub struct Camera3D {
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    pub up: math.Vec3
+    pub fov_y: f32
+    pub near: f32
+    pub far: f32
+    pub aspect: f32
+}
+
+pub fn Camera3D.new(eye: math.Vec3, target: math.Vec3, aspect: f32) -> Camera3D {
+    Camera3D {
+        eye,
+        target,
+        up: math.Vec3.new(0.0, 1.0, 0.0),
+        fov_y: 1.0471976,
+        near: 0.1,
+        far: 100.0,
+        aspect,
+    }
+}
+
+pub fn Camera3D.view_proj(c: Camera3D) -> math.Mat4 {
+    let view = math.Mat4.look_at_rh(c.eye, c.target, c.up)
+    let proj = math.Mat4.perspective_rh_zo(c.fov_y, c.aspect, c.near, c.far)
+    math.Mat4.mul(proj, view)
+}
+
+@derive(Copy)
+pub struct DirectionalLight {
+    pub dir: math.Vec3
+    pub color: math.Vec3
+    pub intensity: f32
+    pub ambient: math.Vec3
+}
+
+/// Packs the 52-float uniform block: view_proj, model, light_dir, light_color, ambient, tint,
+/// and params (x = normal map strength).
+/// Matches the WGSL `Scene` struct (208 bytes, std140-compatible).
+pub fn pack_scene_uniform(view_proj: math.Mat4, model: math.Mat4, light: DirectionalLight, tint: math.Vec3) -> Vec<f32> {
+    pack_scene_uniform_ex(view_proj, model, light, tint, 1.0)
+}
+
+pub fn pack_scene_uniform_ex(view_proj: math.Mat4, model: math.Mat4, light: DirectionalLight, tint: math.Vec3, normal_scale: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(52)
+    push_mat4(mut out, view_proj)
+    push_mat4(mut out, model)
+    out.push(light.dir.x)
+    out.push(light.dir.y)
+    out.push(light.dir.z)
+    out.push(0.0)
+    out.push(light.color.x)
+    out.push(light.color.y)
+    out.push(light.color.z)
+    out.push(light.intensity)
+    out.push(light.ambient.x)
+    out.push(light.ambient.y)
+    out.push(light.ambient.z)
+    out.push(0.0)
+    out.push(tint.x)
+    out.push(tint.y)
+    out.push(tint.z)
+    out.push(1.0)
+    out.push(normal_scale)
+    out.push(0.0)
+    out.push(0.0)
+    out.push(0.0)
+    out
+}
+
+priv fn push_mat4(mut out: Vec<f32>, m: math.Mat4) {
+    out.push(m.x_axis.x)
+    out.push(m.x_axis.y)
+    out.push(m.x_axis.z)
+    out.push(m.x_axis.w)
+    out.push(m.y_axis.x)
+    out.push(m.y_axis.y)
+    out.push(m.y_axis.z)
+    out.push(m.y_axis.w)
+    out.push(m.z_axis.x)
+    out.push(m.z_axis.y)
+    out.push(m.z_axis.z)
+    out.push(m.z_axis.w)
+    out.push(m.w_axis.x)
+    out.push(m.w_axis.y)
+    out.push(m.w_axis.z)
+    out.push(m.w_axis.w)
+}
+
+/// WGSL mesh shader: textured + normal-mapped, Lambert lighting.
+/// Group 0 is the per-object scene uniform; group 1 is the material
+/// (base color texture, tangent-space normal map, sampler). Tangents come from
+/// screen-space derivatives, so meshes need only position/normal/UV.
+/// `scene.params.x` scales the normal map (0 disables it).
+pub const MESH_WGSL: str = """
+struct Scene {
+  view_proj: mat4x4f,
+  model: mat4x4f,
+  light_dir: vec4f,
+  light_color: vec4f,
+  ambient: vec4f,
+  tint: vec4f,
+  params: vec4f,
+};
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(1) @binding(0) var base_tex: texture_2d<f32>;
+@group(1) @binding(1) var normal_tex: texture_2d<f32>;
+@group(1) @binding(2) var mat_sampler: sampler;
+
+struct VsIn {
+  @location(0) pos: vec3f,
+  @location(1) normal: vec3f,
+  @location(2) uv: vec2f,
+};
+
+struct VsOut {
+  @builtin(position) pos: vec4f,
+  @location(0) normal: vec3f,
+  @location(1) uv: vec2f,
+  @location(2) world_pos: vec3f,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+  var out: VsOut;
+  let world = scene.model * vec4f(in.pos, 1.0);
+  out.pos = scene.view_proj * world;
+  out.normal = (scene.model * vec4f(in.normal, 0.0)).xyz;
+  out.uv = in.uv;
+  out.world_pos = world.xyz;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+  let base = textureSample(base_tex, mat_sampler, in.uv) * vec4f(scene.tint.rgb, 1.0);
+  let n = normalize(in.normal);
+
+  // Cotangent frame from derivatives: T follows +u, B follows +v (image down).
+  // WebGPU's dpdy points down the framebuffer, which flips both axes relative
+  // to the usual GL-style frame, so negate T and B to get T = +u, B = +v.
+  let dp1 = dpdx(in.world_pos);
+  let dp2 = dpdy(in.world_pos);
+  let duv1 = dpdx(in.uv);
+  let duv2 = dpdy(in.uv);
+  let dp2perp = cross(dp2, n);
+  let dp1perp = cross(n, dp1);
+  let t_raw = dp2perp * duv1.x + dp1perp * duv2.x;
+  let b_raw = dp2perp * duv1.y + dp1perp * duv2.y;
+  let invmax = inverseSqrt(max(max(dot(t_raw, t_raw), dot(b_raw, b_raw)), 1e-7));
+  let t = -t_raw * invmax;
+  let b = -b_raw * invmax;
+
+  // glTF normal maps use +Y up; B points down the image, so negate Y.
+  let nm = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - 1.0;
+  let nxy = nm.xy * scene.params.x;
+  let nt = normalize(t * nxy.x - b * nxy.y + n * nm.z);
+
+  let l = normalize(-scene.light_dir.xyz);
+  let ndl = max(dot(nt, l), 0.0);
+  let lit = scene.ambient.rgb + scene.light_color.rgb * scene.light_color.a * ndl;
+  return vec4f(base.rgb * lit, 1.0);
+}
+"""
+
+priv fn obj_fail(message: str) -> ObjError {
+    ObjError { message: message.clone() }
+}
+
+priv fn obj_float(tok: str) -> f32 fails { ObjError } {
+    std.num.parse_f32(tok) catch {
+        _ => fail obj_fail("invalid number in OBJ"),
+    }
+}
+
+/// Resolves a 1-based (or negative, relative) OBJ index into a 0-based index.
+priv fn obj_index(tok: str, count: u64) -> u64 fails { ObjError } {
+    let raw = std.num.parse_i64(tok) catch {
+        _ => fail obj_fail("invalid index in OBJ"),
+    }
+    if raw > 0 {
+        let i = raw.to_u64() - 1
+        if i >= count { fail obj_fail("OBJ index out of range") }
+        i
+    } else if raw < 0 {
+        let back = (-raw).to_u64()
+        if back > count { fail obj_fail("OBJ relative index out of range") }
+        count - back
+    } else {
+        fail obj_fail("OBJ index zero")
+    }
+}
+
+/// Parses Wavefront OBJ text: `v`, `vt`, `vn`, and `f` faces (triangulated as fans).
+/// Supports `v`, `v/vt`, `v//vn`, and `v/vt/vn` corner forms plus negative indices.
+pub fn parse_obj(text: str) -> Mesh fails { ObjError } {
+    let positions: Vec<math.Vec3> = []
+    let texcoords: Vec<(f32, f32)> = []
+    let normals: Vec<math.Vec3> = []
+    let vertices: Vec<MeshVertex> = []
+    let indices: Vec<u32> = []
+
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let toks = trimmed.split(" ").filter { t => !t.is_empty() }
+        if toks.len() == 0 { continue }
+        if toks[0] == "v" {
+            if toks.len() < 4 { fail obj_fail("OBJ v needs 3 coordinates") }
+            positions.push(math.Vec3.new(obj_float(toks[1])?, obj_float(toks[2])?, obj_float(toks[3])?))
+        } else if toks[0] == "vt" {
+            if toks.len() < 3 { fail obj_fail("OBJ vt needs 2 coordinates") }
+            texcoords.push((obj_float(toks[1])?, obj_float(toks[2])?))
+        } else if toks[0] == "vn" {
+            if toks.len() < 4 { fail obj_fail("OBJ vn needs 3 coordinates") }
+            normals.push(math.Vec3.new(obj_float(toks[1])?, obj_float(toks[2])?, obj_float(toks[3])?))
+        } else if toks[0] == "f" {
+            if toks.len() < 4 { fail obj_fail("OBJ face needs at least 3 corners") }
+            let corners: Vec<(u64, u64, u64)> = []
+            for ci in 1..toks.len() {
+                let parts = toks[ci].split("/")
+                let vi = obj_index(parts[0], positions.len())?
+                let ti: u64 = if parts.len() > 1 && !parts[1].is_empty() { obj_index(parts[1], texcoords.len())? + 1 } else { 0 }
+                let ni: u64 = if parts.len() > 2 && !parts[2].is_empty() { obj_index(parts[2], normals.len())? + 1 } else { 0 }
+                corners.push((vi, ti, ni))
+            }
+            for k in 1..corners.len() - 1 {
+                emit_triangle(mut vertices, mut indices, positions.view_of(), texcoords.view_of(), normals.view_of(), corners[0], corners[k], corners[k + 1])
+            }
+        }
+    }
+    if vertices.len() == 0 || indices.len() == 0 { fail obj_fail("OBJ has no faces") }
+    Mesh { vertices, indices }
+}
+
+priv fn emit_triangle(
+    mut vertices: Vec<MeshVertex>,
+    mut indices: Vec<u32>,
+    positions: [math.Vec3],
+    texcoords: [(f32, f32)],
+    normals: [math.Vec3],
+    c0: (u64, u64, u64),
+    c1: (u64, u64, u64),
+    c2: (u64, u64, u64),
+) {
+    let p0 = positions[c0.0]
+    let p1 = positions[c1.0]
+    let p2 = positions[c2.0]
+    let face_n = math.Vec3.normalize_or_zero(math.Vec3.cross(math.Vec3.sub(p1, p0), math.Vec3.sub(p2, p0)))
+    emit_corner(mut vertices, mut indices, positions, texcoords, normals, c0, face_n)
+    emit_corner(mut vertices, mut indices, positions, texcoords, normals, c1, face_n)
+    emit_corner(mut vertices, mut indices, positions, texcoords, normals, c2, face_n)
+}
+
+priv fn emit_corner(
+    mut vertices: Vec<MeshVertex>,
+    mut indices: Vec<u32>,
+    positions: [math.Vec3],
+    texcoords: [(f32, f32)],
+    normals: [math.Vec3],
+    c: (u64, u64, u64),
+    face_n: math.Vec3,
+) {
+    let p = positions[c.0]
+    let n = if c.2 > 0 { normals[c.2 - 1] } else { face_n }
+    let uv: (f32, f32) = if c.1 > 0 { texcoords[c.1 - 1] } else { (0.0, 0.0) }
+    let idx = vertices.len().to_u32()
+    vertices.push(MeshVertex { x: p.x, y: p.y, z: p.z, nx: n.x, ny: n.y, nz: n.z, u: uv.0, v: uv.1 })
+    indices.push(idx)
+}
+
+test "obj: parses a quad with computed normals and fan triangulation" {
+    let text = "# quad\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n"
+    let mesh = parse_obj(text)?
+    assert mesh.vertices.len() == 6 && mesh.indices.len() == 6
+    assert mesh.vertices[0].x == 0.0 && mesh.vertices[1].x == 1.0 && mesh.vertices[2].y == 1.0
+    assert mesh.vertices[0].nz == 1.0 && mesh.vertices[0].ny == 0.0
+    assert mesh.vertices[1].u == 1.0 && mesh.vertices[1].v == 0.0
+    assert mesh.indices[0] == 0 && mesh.indices[5] == 5
+}
+
+test "obj: supports v//vn, negative indices, and rejects bad input" {
+    let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf -3//1 -2//1 -1//1\n"
+    let mesh = parse_obj(text)?
+    assert mesh.vertices.len() == 3
+    assert mesh.vertices[0].nz == 1.0 && mesh.vertices[2].y == 1.0
+    let bad = try { parse_obj("f 1 2 3")? }
+    assert bad.is_err()
+    let bad2 = try { parse_obj("v 0 0 0\nf 1 2 3")? }
+    assert bad2.is_err()
+}
+
+test "camera3d and scene uniform pack" {
+    let cam = Camera3D.new(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.new(0.0, 0.0, 0.0), 1.0)
+    let vp = cam.view_proj()
+    let clip = math.Mat4.mul_vec4(vp, math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 })
+    assert clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w
+    let light = DirectionalLight { dir: math.Vec3.new(-0.4, -1.0, -0.5), color: math.Vec3.new(1.0, 0.95, 0.85), intensity: 1.1, ambient: math.Vec3.new(0.25, 0.28, 0.35) }
+    let data = pack_scene_uniform(vp, math.Mat4.IDENTITY, light, math.Vec3.new(0.9, 0.5, 0.25))
+    assert data.len() == 52
+    assert data[0] == vp.x_axis.x && data[15] == vp.w_axis.w
+    assert data[32] == -0.4 && data[39] == 1.1 && data[43] == 0.0
+    assert data[44] == 0.9 && data[47] == 1.0 && data[48] == 1.0
+    let scaled = pack_scene_uniform_ex(vp, math.Mat4.IDENTITY, light, math.Vec3.new(0.9, 0.5, 0.25), 0.5)
+    assert scaled.len() == 52 && scaled[48] == 0.5
+    assert std.mem.size_of<MeshVertex>() == 32
+}

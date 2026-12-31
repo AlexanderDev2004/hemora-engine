@@ -1,0 +1,82 @@
+namespace hemora.editor
+
+/// Panel identifiers of the editor shell.
+@derive(Copy, Eq)
+pub enum PanelId {
+    Toolbar
+    Hierarchy
+    Tools
+    Viewport
+    NodeGraph
+    StatusBar
+}
+
+pub const TOOLBAR_H: f32 = 34.0
+pub const STATUS_H: f32 = 22.0
+pub const LEFT_W: f32 = 236.0
+pub const RIGHT_W: f32 = 300.0
+pub const TITLE_H: f32 = 22.0
+pub const PAD: f32 = 8.0
+
+/// Pixel rectangles of every editor panel for one window size.
+@derive(Copy)
+pub struct Layout {
+    pub width: f32
+    pub height: f32
+    pub toolbar: hemora.core.Rect
+    pub hierarchy: hemora.core.Rect
+    pub tools: hemora.core.Rect
+    pub viewport: hemora.core.Rect
+    pub node_graph: hemora.core.Rect
+    pub status: hemora.core.Rect
+}
+
+/// Splits a window into toolbar, left column (Hierarchy over Tools), center Viewport,
+/// right Node Graph, and a bottom status bar.
+pub fn Layout.compute(w: f32, h: f32) -> Layout {
+    let toolbar = hemora.core.Rect.new(0.0, 0.0, w, TOOLBAR_H)
+    let body_y = TOOLBAR_H
+    let body_h = std.f32.max(0.0, h - TOOLBAR_H - STATUS_H)
+    let hier_h = body_h * 0.42
+    let hierarchy = hemora.core.Rect.new(0.0, body_y, LEFT_W, hier_h)
+    let tools = hemora.core.Rect.new(0.0, body_y + hier_h, LEFT_W, body_h - hier_h)
+    let center_w = std.f32.max(0.0, w - LEFT_W - RIGHT_W)
+    let viewport = hemora.core.Rect.new(LEFT_W, body_y, center_w, body_h)
+    let node_graph = hemora.core.Rect.new(w - RIGHT_W, body_y, RIGHT_W, body_h)
+    let status = hemora.core.Rect.new(0.0, h - STATUS_H, w, STATUS_H)
+    Layout { width: w, height: h, toolbar, hierarchy, tools, viewport, node_graph, status }
+}
+
+/// Content rectangle of a panel (below its title bar).
+pub fn content_rect(r: hemora.core.Rect) -> hemora.core.Rect {
+    hemora.core.Rect.new(r.x, r.y + TITLE_H, r.w, std.f32.max(0.0, r.h - TITLE_H))
+}
+
+/// Shrinks a rectangle by `pad` on every side.
+pub fn inner_rect(r: hemora.core.Rect, pad: f32) -> hemora.core.Rect {
+    hemora.core.Rect.new(r.x + pad, r.y + pad, std.f32.max(0.0, r.w - pad * 2.0), std.f32.max(0.0, r.h - pad * 2.0))
+}
+
+pub fn panel_title(id: PanelId) -> str {
+    match id {
+        .Toolbar => "HEMORA EDITOR",
+        .Hierarchy => "HIERARCHY",
+        .Tools => "TOOLS / INSPECTOR",
+        .Viewport => "VIEWPORT",
+        .NodeGraph => "NODE GRAPH",
+        .StatusBar => "STATUS",
+    }
+}
+
+test "layout splits the window into non-overlapping panels" {
+    let l = Layout.compute(1280.0, 720.0)
+    assert l.toolbar.h == TOOLBAR_H && l.status.h == STATUS_H
+    assert l.hierarchy.x == 0.0 && l.hierarchy.w == LEFT_W
+    assert l.tools.y == l.hierarchy.y + l.hierarchy.h
+    assert l.tools.y + l.tools.h == l.status.y
+    assert l.viewport.x == LEFT_W && l.viewport.x + l.viewport.w == l.node_graph.x
+    assert l.node_graph.x + l.node_graph.w == 1280.0
+    assert l.viewport.y == TOOLBAR_H && l.viewport.h == l.hierarchy.h + l.tools.h
+    assert content_rect(l.viewport).y == TOOLBAR_H + TITLE_H
+    assert panel_title(.Hierarchy) == "HIERARCHY"
+}

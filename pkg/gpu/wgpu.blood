@@ -1,0 +1,275 @@
+namespace hemora.gpu
+
+// ---- Opaque wgpu-native handles (C pointers) ----
+@repr(transparent)
+@derive(Copy)
+pub struct Instance { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Adapter { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Device { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Queue { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Buffer { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Texture { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct TextureView { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct ShaderModule { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct RenderPipeline { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct CommandEncoder { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct CommandBuffer { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Surface { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct RenderPassEncoder { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Sampler { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct BindGroup { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct BindGroupLayout { priv raw: u64 }
+
+// ---- Enum / flag values from webgpu.h ----
+pub const TEXTURE_FORMAT_RGBA8_UNORM: u32 = 22u32
+pub const TEXTURE_FORMAT_DEPTH32_FLOAT: u32 = 48u32
+pub const TEXTURE_FORMAT_BGRA8_UNORM: u32 = 27u32
+pub const TEXTURE_DIMENSION_2D: u32 = 2u32
+pub const TEXTURE_USAGE_COPY_SRC: u64 = 1u64
+pub const TEXTURE_USAGE_COPY_DST: u64 = 2u64
+pub const TEXTURE_USAGE_TEXTURE_BINDING: u64 = 4u64
+pub const TEXTURE_USAGE_RENDER_ATTACHMENT: u64 = 16u64
+pub const ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 1u32
+pub const FILTER_MODE_LINEAR: u32 = 2u32
+pub const MIPMAP_FILTER_MODE_NEAREST: u32 = 1u32
+pub const BUFFER_USAGE_MAP_READ: u64 = 1u64
+pub const BUFFER_USAGE_COPY_DST: u64 = 8u64
+pub const BUFFER_USAGE_INDEX: u64 = 16u64
+pub const BUFFER_USAGE_VERTEX: u64 = 32u64
+pub const BUFFER_USAGE_UNIFORM: u64 = 64u64
+pub const INDEX_FORMAT_UINT32: u32 = 2u32
+pub const VERTEX_FORMAT_FLOAT32X2: u32 = 29u32
+pub const VERTEX_FORMAT_FLOAT32X4: u32 = 31u32
+pub const LOAD_OP_LOAD: u32 = 1u32
+pub const LOAD_OP_CLEAR: u32 = 2u32
+pub const COMPOSITE_ALPHA_MODE_AUTO: u32 = 0u32
+pub const PRESENT_MODE_FIFO: u32 = 1u32
+pub const SURFACE_STATUS_OUTDATED: u32 = 4u32
+
+// ---- Flat descriptor structs mirrored from webgpu.h ----
+@repr(C)
+@derive(Copy)
+pub struct StringView {
+    pub data: u64
+    pub length: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BufferDescriptor {
+    pub next_in_chain: u64
+    pub label: StringView
+    pub usage: u64
+    pub size: u64
+    pub mapped_at_creation: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Extent3d {
+    pub width: u32
+    pub height: u32
+    pub depth_or_array_layers: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Origin3d {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+@repr(C)
+pub struct TextureDescriptor {
+    pub next_in_chain: u64
+    pub label: StringView
+    pub usage: u64
+    pub dimension: u32
+    pub size: Extent3d
+    pub format: u32
+    pub mip_level_count: u32
+    pub sample_count: u32
+    pub view_format_count: u64
+    pub view_formats: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TexelCopyTextureInfo {
+    pub texture: Texture
+    pub mip_level: u32
+    pub origin: Origin3d
+    pub aspect: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TexelCopyBufferLayout {
+    pub offset: u64
+    pub bytes_per_row: u32
+    pub rows_per_image: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TexelCopyBufferInfo {
+    pub layout: TexelCopyBufferLayout
+    pub buffer: Buffer
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SurfaceConfiguration {
+    pub next_in_chain: u64
+    pub device: Device
+    pub format: u32
+    pub usage: u64
+    pub width: u32
+    pub height: u32
+    pub view_format_count: u64
+    pub view_formats: u64
+    pub alpha_mode: u32
+    pub present_mode: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SamplerDescriptor {
+    pub next_in_chain: u64
+    pub label: StringView
+    pub address_mode_u: u32
+    pub address_mode_v: u32
+    pub address_mode_w: u32
+    pub mag_filter: u32
+    pub min_filter: u32
+    pub mipmap_filter: u32
+    pub lod_min_clamp: f32
+    pub lod_max_clamp: f32
+    pub compare: u32
+    pub max_anisotropy: u16
+}
+
+/// Vertex attribute description passed to the pipeline builder.
+@repr(C)
+@derive(Copy)
+pub struct VertexAttr {
+    pub format: u32
+    pub offset: u64
+    pub shader_location: u32
+}
+
+/// wgpu-native C API functions called from Blood.
+pub extern service Wgpu {
+    fn wgpuInstanceProcessEvents(instance: Instance) = "wgpuInstanceProcessEvents"
+    fn wgpuDevicePoll(device: Device, wait: u32, @ptr submission_index: Option<[u8]>) -> u32 = "wgpuDevicePoll"
+    fn wgpuDeviceGetQueue(device: Device) -> Queue = "wgpuDeviceGetQueue"
+    fn wgpuDeviceCreateBuffer(device: Device, descriptor: BufferDescriptor) -> Option<Buffer> = "wgpuDeviceCreateBuffer"
+    fn wgpuDeviceCreateTexture(device: Device, descriptor: TextureDescriptor) -> Texture = "wgpuDeviceCreateTexture"
+    fn wgpuTextureCreateView(texture: Texture, @ptr descriptor: Option<[u8]>) -> TextureView = "wgpuTextureCreateView"
+    fn wgpuDeviceCreateCommandEncoder(device: Device, @ptr descriptor: Option<[u8]>) -> CommandEncoder = "wgpuDeviceCreateCommandEncoder"
+    fn wgpuDeviceCreateSampler(device: Device, descriptor: SamplerDescriptor) -> Option<Sampler> = "wgpuDeviceCreateSampler"
+    fn wgpuQueueWriteTexture(queue: Queue, destination: TexelCopyTextureInfo, @ptr data: [u8], data_size: u64, data_layout: TexelCopyBufferLayout, write_size: Extent3d) = "wgpuQueueWriteTexture"
+    fn wgpuRenderPassEncoderSetBindGroup(encoder: RenderPassEncoder, group_index: u32, group: BindGroup, dynamic_offset_count: u64, @ptr dynamic_offsets: Option<[u32]>) = "wgpuRenderPassEncoderSetBindGroup"
+    fn wgpuRenderPassEncoderSetPipeline(encoder: RenderPassEncoder, pipeline: RenderPipeline) = "wgpuRenderPassEncoderSetPipeline"
+    fn wgpuRenderPassEncoderSetVertexBuffer(encoder: RenderPassEncoder, slot: u32, buffer: Buffer, offset: u64, size: u64) = "wgpuRenderPassEncoderSetVertexBuffer"
+    fn wgpuRenderPassEncoderDraw(encoder: RenderPassEncoder, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) = "wgpuRenderPassEncoderDraw"
+    fn wgpuRenderPassEncoderEnd(encoder: RenderPassEncoder) = "wgpuRenderPassEncoderEnd"
+    fn wgpuCommandEncoderFinish(encoder: CommandEncoder, @ptr descriptor: Option<[u8]>) -> CommandBuffer = "wgpuCommandEncoderFinish"
+    fn wgpuCommandEncoderCopyTextureToBuffer(encoder: CommandEncoder, source: TexelCopyTextureInfo, destination: TexelCopyBufferInfo, copy_size: Extent3d) = "wgpuCommandEncoderCopyTextureToBuffer"
+    fn wgpuQueueSubmit(queue: Queue, count: u64, @ptr commands: [CommandBuffer]) = "wgpuQueueSubmit"
+    fn wgpuQueueWriteBuffer(queue: Queue, buffer: Buffer, offset: u64, @ptr data: [hemora.core.SpriteVertex], size: u64) = "wgpuQueueWriteBuffer"
+    fn wgpuQueueWriteFloats(queue: Queue, buffer: Buffer, offset: u64, @ptr data: [f32], size: u64) = "wgpuQueueWriteBuffer"
+    fn wgpuQueueWriteU32s(queue: Queue, buffer: Buffer, offset: u64, @ptr data: [u32], size: u64) = "wgpuQueueWriteBuffer"
+    fn wgpuQueueWriteMeshVertices(queue: Queue, buffer: Buffer, offset: u64, @ptr data: [hemora.core.MeshVertex], size: u64) = "wgpuQueueWriteBuffer"
+    fn wgpuRenderPassEncoderSetIndexBuffer(encoder: RenderPassEncoder, buffer: Buffer, format: u32, offset: u64, size: u64) = "wgpuRenderPassEncoderSetIndexBuffer"
+    fn wgpuRenderPassEncoderDrawIndexed(encoder: RenderPassEncoder, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) = "wgpuRenderPassEncoderDrawIndexed"
+    fn wgpuRenderPassEncoderSetViewport(encoder: RenderPassEncoder, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) = "wgpuRenderPassEncoderSetViewport"
+    fn wgpuRenderPassEncoderSetScissorRect(encoder: RenderPassEncoder, x: u32, y: u32, width: u32, height: u32) = "wgpuRenderPassEncoderSetScissorRect"
+    fn wgpuSurfaceConfigure(surface: Surface, config: SurfaceConfiguration) = "wgpuSurfaceConfigure"
+    fn wgpuSurfacePresent(surface: Surface) -> u32 = "wgpuSurfacePresent"
+    fn wgpuBufferRelease(buffer: Buffer) = "wgpuBufferRelease"
+    fn wgpuTextureRelease(texture: Texture) = "wgpuTextureRelease"
+    fn wgpuTextureViewRelease(view: TextureView) = "wgpuTextureViewRelease"
+    fn wgpuShaderModuleRelease(module: ShaderModule) = "wgpuShaderModuleRelease"
+    fn wgpuSamplerRelease(sampler: Sampler) = "wgpuSamplerRelease"
+    fn wgpuBindGroupRelease(group: BindGroup) = "wgpuBindGroupRelease"
+    fn wgpuBindGroupLayoutRelease(layout: BindGroupLayout) = "wgpuBindGroupLayoutRelease"
+    fn wgpuRenderPipelineRelease(pipeline: RenderPipeline) = "wgpuRenderPipelineRelease"
+    fn wgpuCommandEncoderRelease(encoder: CommandEncoder) = "wgpuCommandEncoderRelease"
+    fn wgpuCommandBufferRelease(buffer: CommandBuffer) = "wgpuCommandBufferRelease"
+    fn wgpuRenderPassEncoderRelease(encoder: RenderPassEncoder) = "wgpuRenderPassEncoderRelease"
+    fn wgpuSurfaceRelease(surface: Surface) = "wgpuSurfaceRelease"
+    fn wgpuQueueRelease(queue: Queue) = "wgpuQueueRelease"
+    fn wgpuDeviceRelease(device: Device) = "wgpuDeviceRelease"
+    fn wgpuAdapterRelease(adapter: Adapter) = "wgpuAdapterRelease"
+    fn wgpuInstanceRelease(instance: Instance) = "wgpuInstanceRelease"
+}
+
+/// Synchronous trampolines and nested-descriptor builders in wgpu_shim.c.
+pub extern service WgpuShim {
+    fn spike_wgpu_last_error() -> std.ffi.CStr = "spike_wgpu_last_error"
+    fn spike_wgpu_create_instance() -> Option<Instance> = "spike_wgpu_create_instance"
+    fn spike_wgpu_request_adapter(instance: Instance, surface: Option<Surface>) -> Option<Adapter> = "spike_wgpu_request_adapter"
+    fn spike_wgpu_request_device(instance: Instance, adapter: Adapter) -> Option<Device> = "spike_wgpu_request_device"
+    fn spike_wgpu_map_read(device: Device, buffer: Buffer, offset: u64, size: u64, mut dst: [u8]) -> bool = "spike_wgpu_map_read"
+    fn spike_wgpu_create_surface_xlib(instance: Instance, display: u64, window: u64) -> Option<Surface> = "spike_wgpu_create_surface_xlib"
+    fn spike_wgpu_create_shader_module(device: Device, @ptr code: [u8], len: u64) -> ShaderModule = "spike_wgpu_create_shader_module"
+    fn spike_wgpu_next_texture(surface: Surface, mut status: u32) -> Option<Texture> = "spike_wgpu_next_texture"
+    fn spike_wgpu_pick_format(surface: Surface, adapter: Adapter) -> u32 = "spike_wgpu_pick_format"
+    fn spike_wgpu_create_sprite_bind_group_layout(device: Device) -> BindGroupLayout = "spike_wgpu_create_sprite_bind_group_layout"
+    fn spike_wgpu_create_bind_group(device: Device, layout: BindGroupLayout, view: TextureView, sampler: Sampler) -> BindGroup = "spike_wgpu_create_bind_group"
+    fn spike_wgpu_create_pipeline(device: Device, module: ShaderModule, format: u32, attrs: [VertexAttr], stride: u64, layout: BindGroupLayout) -> RenderPipeline = "spike_wgpu_create_pipeline"
+    fn spike_wgpu_begin_pass(encoder: CommandEncoder, view: TextureView, r: f64, g: f64, b: f64, a: f64, load_op: u32) -> RenderPassEncoder = "spike_wgpu_begin_pass"
+    fn spike_wgpu_create_mesh_bind_group_layout(device: Device) -> BindGroupLayout = "spike_wgpu_create_mesh_bind_group_layout"
+    fn spike_wgpu_create_mesh_bind_group(device: Device, layout: BindGroupLayout, buffer: Buffer, offset: u64, size: u64) -> BindGroup = "spike_wgpu_create_mesh_bind_group"
+    fn spike_wgpu_create_material_bind_group_layout(device: Device) -> BindGroupLayout = "spike_wgpu_create_material_bind_group_layout"
+    fn spike_wgpu_create_material_bind_group(device: Device, layout: BindGroupLayout, base_view: TextureView, normal_view: TextureView, sampler: Sampler) -> BindGroup = "spike_wgpu_create_material_bind_group"
+    fn spike_wgpu_create_mesh_pipeline(device: Device, module: ShaderModule, color_format: u32, depth_format: u32, scene_layout: BindGroupLayout, material_layout: BindGroupLayout) -> RenderPipeline = "spike_wgpu_create_mesh_pipeline"
+    fn spike_wgpu_begin_pass_depth(encoder: CommandEncoder, color_view: TextureView, depth_view: TextureView, r: f64, g: f64, b: f64, a: f64, load_op: u32) -> RenderPassEncoder = "spike_wgpu_begin_pass_depth"
+}
+
+test "wgpu struct layouts match the C header" {
+    assert std.mem.size_of<StringView>() == 16
+    assert std.mem.size_of<BufferDescriptor>() == 48
+    assert std.mem.size_of<Extent3d>() == 12
+    assert std.mem.size_of<Origin3d>() == 12
+    assert std.mem.size_of<TextureDescriptor>() == 80
+    assert std.mem.size_of<TexelCopyTextureInfo>() == 32
+    assert std.mem.size_of<TexelCopyBufferLayout>() == 16
+    assert std.mem.size_of<TexelCopyBufferInfo>() == 24
+    assert std.mem.size_of<SurfaceConfiguration>() == 64
+    assert std.mem.size_of<VertexAttr>() == 24
+    assert std.mem.size_of<SamplerDescriptor>() == 64
+    assert std.mem.size_of<Instance>() == 8
+}

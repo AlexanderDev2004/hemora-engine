@@ -1,0 +1,321 @@
+namespace hemora.core
+
+@derive(Eq, Show)
+pub struct PngError {
+    pub message: str
+}
+
+/// Decoded RGBA8 image (straight alpha, rows top to bottom).
+pub struct Image {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+priv fn png_error(message: str) -> PngError {
+    PngError { message: message.clone() }
+}
+
+priv fn tag_eq(data: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[at] == a && data[at + 1] == b && data[at + 2] == c && data[at + 3] == d
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = abs_i32(p - a.to_i32())
+    let pb = abs_i32(p - b.to_i32())
+    let pc = abs_i32(p - c.to_i32())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+/// Decodes a non-interlaced PNG (8-bit gray/RGB/RGBA/gray+alpha and 1/2/4/8-bit palette or gray)
+/// into RGBA8 pixels. Ancillary chunks are skipped; CRCs are not verified.
+pub fn decode_png(data: [u8]) -> Image fails { PngError } {
+    if data.len() < 8 { fail png_error("PNG too short") }
+    let sig = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0..8 {
+        if data[i] != sig[i] { fail png_error("bad PNG signature") }
+    }
+
+    let pos: u64 = 8
+    let width: u32 = 0
+    let height: u32 = 0
+    let bit_depth: u8 = 0
+    let color_type: u8 = 0
+    let has_ihdr: bool = false
+    let has_iend: bool = false
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+
+    while pos + 12 <= data.len() && !has_iend {
+        let len = std.bytes.load_u32_be(data, pos).to_u64()
+        if len > data.len() - pos - 12 { fail png_error("PNG chunk overruns file") }
+        let body = pos + 8
+        if tag_eq(data, pos + 4, 'I', 'H', 'D', 'R') {
+            if len != 13 { fail png_error("bad IHDR length") }
+            if has_ihdr { fail png_error("duplicate IHDR") }
+            width = std.bytes.load_u32_be(data, body)
+            height = std.bytes.load_u32_be(data, body + 4)
+            bit_depth = data[body + 8]
+            color_type = data[body + 9]
+            let compression = data[body + 10]
+            let filter = data[body + 11]
+            let interlace = data[body + 12]
+            if compression != 0 || filter != 0 { fail png_error("unsupported PNG compression or filter") }
+            if interlace != 0 { fail png_error("interlaced PNG is not supported") }
+            if width == 0 || height == 0 { fail png_error("empty PNG dimensions") }
+            if width.to_u64() * height.to_u64() > 16_777_216u64 { fail png_error("PNG too large") }
+            let ok_bits = match color_type {
+                0u8 => bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8,
+                2u8 => bit_depth == 8,
+                3u8 => bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8,
+                4u8 => bit_depth == 8,
+                6u8 => bit_depth == 8,
+                _ => false,
+            }
+            if !ok_bits { fail png_error("unsupported PNG color type or bit depth") }
+            has_ihdr = true
+        } else if tag_eq(data, pos + 4, 'P', 'L', 'T', 'E') {
+            if len % 3 != 0 || len > 768 { fail png_error("bad PLTE chunk") }
+            let i: u64 = 0
+            while i < len {
+                palette.push(data[body + i])
+                i += 1
+            }
+        } else if tag_eq(data, pos + 4, 't', 'R', 'N', 'S') {
+            let i: u64 = 0
+            while i < len && i < 256 {
+                trns.push(data[body + i])
+                i += 1
+            }
+        } else if tag_eq(data, pos + 4, 'I', 'D', 'A', 'T') {
+            let i: u64 = 0
+            while i < len {
+                idat.push(data[body + i])
+                i += 1
+            }
+        } else if tag_eq(data, pos + 4, 'I', 'E', 'N', 'D') {
+            has_iend = true
+        }
+        pos = body + len + 4
+    }
+    if !has_ihdr { fail png_error("PNG has no IHDR") }
+    if idat.len() == 0 { fail png_error("PNG has no IDAT") }
+    if color_type == 3u8 && palette.len() < 3 { fail png_error("indexed PNG has no palette") }
+
+    let channels: u64 = match color_type {
+        0u8 => 1,
+        2u8 => 3,
+        3u8 => 1,
+        4u8 => 2,
+        _ => 4,
+    }
+    let bd = bit_depth.to_u64()
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = (w * channels * bd + 7) / 8
+    let expected = h * (1 + row_bytes)
+    let opts = std.compress.deflate.Options { max_out: expected, size_hint: expected }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), opts) catch {
+        _ => fail png_error("bad zlib stream in IDAT")
+    }
+    if raw.len() != expected { fail png_error("PNG pixel data has wrong length") }
+
+    // Unfilter scanlines (filters 0..4).
+    let pixels = Vec.filled(h * row_bytes, 0u8)
+    let bpp = if channels * bd >= 8 { (channels * bd) / 8 } else { 1 }
+    let y: u64 = 0
+    while y < h {
+        let src = y * (1 + row_bytes) + 1
+        let dst = y * row_bytes
+        let ftype = raw[src - 1]
+        let i: u64 = 0
+        while i < row_bytes {
+            let x = raw[src + i]
+            let a: u8 = if i >= bpp { pixels[dst + i - bpp] } else { 0 }
+            let b: u8 = if y > 0 { pixels[dst - row_bytes + i] } else { 0 }
+            let c: u8 = if y > 0 && i >= bpp { pixels[dst - row_bytes + i - bpp] } else { 0 }
+            let add: u8 = match ftype {
+                0u8 => 0,
+                1u8 => a,
+                2u8 => b,
+                3u8 => ((a.to_u32() + b.to_u32()) / 2).to_u8(),
+                4u8 => paeth(a, b, c),
+                _ => fail png_error("unknown PNG filter type"),
+            }
+            pixels[dst + i] = (x.to_u32() + add.to_u32()).to_u8()
+            i += 1
+        }
+        y += 1
+    }
+
+    let rgba = Vec.with_capacity(w * h * 4)
+    let max_val: u32 = (1u32 << bd.to_u32()) - 1u32
+    let py: u64 = 0
+    while py < h {
+        let row = py * row_bytes
+        let px: u64 = 0
+        while px < w {
+            if color_type == 6u8 {
+                let o = row + px * 4
+                rgba.push(pixels[o])
+                rgba.push(pixels[o + 1])
+                rgba.push(pixels[o + 2])
+                rgba.push(pixels[o + 3])
+            } else if color_type == 2u8 {
+                let o = row + px * 3
+                rgba.push(pixels[o])
+                rgba.push(pixels[o + 1])
+                rgba.push(pixels[o + 2])
+                rgba.push(255u8)
+            } else if color_type == 4u8 {
+                let o = row + px * 2
+                let g = pixels[o]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(pixels[o + 1])
+            } else if color_type == 0u8 {
+                let g: u8 = if bd == 8 {
+                    pixels[row + px]
+                } else {
+                    let bit = px * bd
+                    let byte = pixels[row + bit / 8]
+                    let shift = (8 - bd - (bit % 8)).to_u32()
+                    let v = (byte.to_u32() >> shift) & max_val
+                    ((v * 255u32) / max_val).to_u8()
+                }
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(255u8)
+            } else {
+                let idx: u64 = if bd == 8 {
+                    pixels[row + px].to_u64()
+                } else {
+                    let bit = px * bd
+                    let byte = pixels[row + bit / 8]
+                    let shift = (8 - bd - (bit % 8)).to_u32()
+                    ((byte.to_u32() >> shift) & max_val).to_u64()
+                }
+                let p = idx * 3
+                if p + 2 >= palette.len() { fail png_error("palette index out of range") }
+                rgba.push(palette[p])
+                rgba.push(palette[p + 1])
+                rgba.push(palette[p + 2])
+                let alpha: u8 = if idx < trns.len() { trns[idx] } else { 255u8 }
+                rgba.push(alpha)
+            }
+            px += 1
+        }
+        py += 1
+    }
+    Image { width, height, rgba }
+}
+
+// ---- test helpers: build PNG bytes in memory ----
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn push_chunk(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8, body: [u8]) {
+    push_u32_be(mut out, body.len().to_u32())
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out.push(d)
+    for i in 0..body.len() {
+        out.push(body[i])
+    }
+    push_u32_be(mut out, 0u32)
+}
+
+priv fn test_png(width: u32, height: u32, color_type: u8, bit_depth: u8, raw: [u8], palette: [u8], trns: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let sig = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0..8 {
+        out.push(sig[i])
+    }
+    let ihdr: Vec<u8> = []
+    push_u32_be(mut ihdr, width)
+    push_u32_be(mut ihdr, height)
+    ihdr.push(bit_depth)
+    ihdr.push(color_type)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    push_chunk(mut out, 'I', 'H', 'D', 'R', ihdr.view_of())
+    if palette.len() > 0 {
+        push_chunk(mut out, 'P', 'L', 'T', 'E', palette)
+    }
+    if trns.len() > 0 {
+        push_chunk(mut out, 't', 'R', 'N', 'S', trns)
+    }
+    let z = std.compress.deflate.deflate_zlib(raw)
+    push_chunk(mut out, 'I', 'D', 'A', 'T', z.view_of())
+    let empty: Vec<u8> = []
+    push_chunk(mut out, 'I', 'E', 'N', 'D', empty.view_of())
+    out
+}
+
+test "png: decodes rgba8 with filter 0" {
+    let raw = [0u8, 10u8, 20u8, 30u8, 255u8, 200u8, 100u8, 50u8, 128u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let empty: Vec<u8> = []
+    let png = test_png(2, 2, 6, 8, raw, empty.view_of(), empty.view_of())
+    let img = decode_png(png.view_of())?
+    assert img.width == 2 && img.height == 2
+    assert img.rgba.len() == 16
+    assert img.rgba[0] == 10 && img.rgba[1] == 20 && img.rgba[2] == 30 && img.rgba[3] == 255
+    assert img.rgba[4] == 200 && img.rgba[7] == 128
+    assert img.rgba[15] == 8
+}
+
+test "png: decodes rgb8 and gray8" {
+    let raw_rgb = [0u8, 1u8, 2u8, 3u8]
+    let empty: Vec<u8> = []
+    let png = test_png(1, 1, 2, 8, raw_rgb, empty.view_of(), empty.view_of())
+    let img = decode_png(png.view_of())?
+    assert img.rgba[0] == 1 && img.rgba[1] == 2 && img.rgba[2] == 3 && img.rgba[3] == 255
+    let raw_gray = [0u8, 77u8, 128u8]
+    let png2 = test_png(2, 1, 0, 8, raw_gray, empty.view_of(), empty.view_of())
+    let img2 = decode_png(png2.view_of())?
+    assert img2.rgba[0] == 77 && img2.rgba[3] == 255 && img2.rgba[4] == 128 && img2.rgba[7] == 255
+}
+
+test "png: decodes indexed palette with transparency" {
+    let raw = [0u8, 0u8, 1u8]
+    let palette = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8]
+    let trns = [128u8, 255u8]
+    let png = test_png(2, 1, 3, 8, raw, palette, trns)
+    let img = decode_png(png.view_of())?
+    assert img.rgba[0] == 255 && img.rgba[1] == 0 && img.rgba[3] == 128
+    assert img.rgba[4] == 0 && img.rgba[5] == 255 && img.rgba[7] == 255
+}
+
+test "png: unfilters sub and up rows" {
+    // 2x2 RGBA: top row (10,20,30,255) (15,25,35,255) with Sub; bottom row same as top with Up.
+    let raw = [
+        1u8, 10u8, 20u8, 30u8, 255u8, 5u8, 5u8, 5u8, 0u8,
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let empty: Vec<u8> = []
+    let png = test_png(2, 2, 6, 8, raw, empty.view_of(), empty.view_of())
+    let img = decode_png(png.view_of())?
+    assert img.rgba[0] == 10 && img.rgba[4] == 15 && img.rgba[5] == 25 && img.rgba[6] == 35
+    assert img.rgba[8] == 10 && img.rgba[12] == 15 && img.rgba[15] == 255
+}
+
+test "png: rejects bad signature" {
+    let bytes = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    let r = try { decode_png(bytes)? }
+    assert r.is_err()
+}

@@ -1,0 +1,19 @@
+namespace hemora.demo
+
+/// Writes tightly packed RGBA8 pixels as a binary PPM (P6).
+pub fn write_ppm_rgba(path: str, rgba: [u8], w: u64, h: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ppm = std.bytes.Bytes.with_capacity(w * h * 3 + 32)
+    ppm.push_str("P6\n")
+    ppm.push_u64(w)
+    ppm.push_str(" ")
+    ppm.push_u64(h)
+    ppm.push_str("\n255\n")
+    let i: u64 = 0
+    while i < w * h {
+        ppm.push_byte(rgba[i * 4])
+        ppm.push_byte(rgba[i * 4 + 1])
+        ppm.push_byte(rgba[i * 4 + 2])
+        i += 1
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(ppm))?
+}

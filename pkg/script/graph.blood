@@ -1,0 +1,509 @@
+namespace hemora.script
+
+/// One script node. Code mode builds these through `Builder`; Node Code stores them as JSON.
+@derive(std.Json, Copy)
+pub enum Op {
+    Move { entity: u64, dx: f32, dy: f32 },
+    SetVel { entity: u64, vx: f32, vy: f32 },
+    SetColor { entity: u64, color: u32 },
+    Spawn { x: f32, y: f32, vx: f32, vy: f32, tex: u32, color: u32 },
+    Despawn { entity: u64 },
+    Jump { node: u32 },
+}
+
+/// A node with its operation and the next node index (`-1` ends the tick).
+/// `x`/`y` are the node's position on the graph editor canvas; they default to
+/// zero so graphs saved before the editor existed still decode.
+@derive(std.Json, Copy)
+pub struct Node {
+    pub op: Op
+    pub next: i64
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// A script graph: an entry node plus nodes linked by `next` pointers.
+@derive(std.Json)
+pub struct Graph {
+    pub entry: u32
+    pub nodes: Vec<Node>
+}
+
+/// Code-mode builder: appends nodes and links them linearly.
+pub struct Builder {
+    nodes: Vec<Node>
+}
+
+pub fn Builder.new() -> Builder {
+    Builder { nodes: [] }
+}
+
+pub fn Builder.op(move b: Builder, op: Op) -> Builder {
+    let i = b.nodes.len().to_i64()
+    if b.nodes.len() > 0 {
+        let last = b.nodes.len() - 1
+        let n = b.nodes[last]
+        n.next = i
+        b.nodes[last] = n
+    }
+    b.nodes.push(Node { op, next: -1i64 })
+    b
+}
+
+pub fn Builder.jump(move b: Builder, target: u32) -> Builder {
+    b.op(.Jump { node: target })
+}
+
+pub fn Builder.build(move b: Builder) -> Graph {
+    Graph { entry: 0u32, nodes: b.nodes }
+}
+
+/// Points `from`'s `next` at `to` (`-1` ends the chain). Out-of-range indices are rejected.
+pub fn set_next(mut g: Graph, from: u64, to: i64) -> bool {
+    if from >= g.nodes.len() { return false }
+    if to < -1i64 || to >= g.nodes.len().to_i64() { return false }
+    let n = g.nodes[from]
+    n.next = to
+    g.nodes[from] = n
+    true
+}
+
+/// Removes node `index` and rewires every `next` pointer, `Jump` target, and the entry.
+pub fn remove_node(mut g: Graph, index: u64) -> bool {
+    if index >= g.nodes.len() { return false }
+    let _ = g.nodes.try_remove(index)
+    let idx = index.to_i64()
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.next == idx {
+            n.next = -1i64
+        } else if n.next > idx {
+            n.next -= 1i64
+        }
+        if n.op is .Jump { node } {
+            let target = node.to_i64()
+            if target == idx {
+                n.op = .Jump { node: 0u32 }
+            } else if target > idx {
+                n.op = .Jump { node: (target - 1i64).to_u32() }
+            }
+        }
+        g.nodes[i] = n
+    }
+    let entry = g.entry.to_i64()
+    if entry == idx {
+        g.entry = 0u32
+    } else if entry > idx {
+        g.entry = (entry - 1i64).to_u32()
+    }
+    true
+}
+
+/// Runs one tick of `graph` against `w`, following `next` pointers. At most 64 nodes run per tick.
+pub fn step(graph: Graph, mut w: hemora.core.World) -> u64 {
+    let pc = graph.entry.to_u64()
+    let executed: u64 = 0
+    while pc < graph.nodes.len() && executed < 64u64 {
+        let n = graph.nodes[pc]
+        executed += 1
+        let target: i64 = match n.op {
+            .Move { entity, dx, dy } => {
+                let _ = w.move_by(entity.to_u32(), dx, dy)
+                n.next
+            },
+            .SetVel { entity, vx, vy } => {
+                let _ = w.set_velocity(entity.to_u32(), vx, vy)
+                n.next
+            },
+            .SetColor { entity, color } => {
+                let _ = w.set_color(entity.to_u32(), color)
+                n.next
+            },
+            .Spawn { x, y, vx, vy, tex, color } => {
+                let _ = w.spawn_sprite(x, y, vx, vy, 14.0, tex, color)
+                n.next
+            },
+            .Despawn { entity } => {
+                let _ = w.despawn_at(entity.to_u32())
+                n.next
+            },
+            .Jump { node } => node.to_i64(),
+        }
+        if target < 0i64 { break }
+        pc = target.to_u64()
+    }
+    executed
+}
+
+// ---- Compact binary graph assets ----
+//
+// Node Code graphs are plain JSON while you edit them. To ship a game without readable
+// script data, `encode_binary` writes a compact binary asset: a 4-byte `HGR1` magic and a
+// little-endian payload scrambled with a rolling XOR keystream. This is obfuscation, not
+// encryption (the decoder is open source), so it only raises the bar for casual inspection
+// and text edits, the same way IL2CPP metadata encryption does.
+
+@derive(Eq, Show)
+pub struct GraphError {
+    pub message: str
+}
+
+priv fn graph_fail(message: str) -> GraphError {
+    GraphError { message: message.clone() }
+}
+
+priv fn graph_magic() -> [u8; 4] {
+    [0x48u8, 0x47u8, 0x52u8, 0x31u8]  // "HGR1"
+}
+
+priv fn scramble_step(state: u32) -> u32 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    x
+}
+
+priv fn push_f32_bits(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Encodes a graph into the compact binary asset format. Node x/y editor positions, links,
+/// the entry node, and every op field are preserved.
+pub fn encode_binary(g: Graph) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(g.nodes.len().to_u32())
+    payload.push_u32_le(g.entry)
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        match n.op {
+            .Move { entity, dx, dy } => {
+                payload.push_byte(0u8)
+                payload.push_u64_le(entity)
+                push_f32_bits(mut payload, dx)
+                push_f32_bits(mut payload, dy)
+            },
+            .SetVel { entity, vx, vy } => {
+                payload.push_byte(1u8)
+                payload.push_u64_le(entity)
+                push_f32_bits(mut payload, vx)
+                push_f32_bits(mut payload, vy)
+            },
+            .SetColor { entity, color } => {
+                payload.push_byte(2u8)
+                payload.push_u64_le(entity)
+                payload.push_u32_le(color)
+            },
+            .Spawn { x, y, vx, vy, tex, color } => {
+                payload.push_byte(3u8)
+                push_f32_bits(mut payload, x)
+                push_f32_bits(mut payload, y)
+                push_f32_bits(mut payload, vx)
+                push_f32_bits(mut payload, vy)
+                payload.push_u32_le(tex)
+                payload.push_u32_le(color)
+            },
+            .Despawn { entity } => {
+                payload.push_byte(4u8)
+                payload.push_u64_le(entity)
+            },
+            .Jump { node } => {
+                payload.push_byte(5u8)
+                payload.push_u32_le(node)
+            },
+        }
+        let next_raw: u32 = if n.next < 0i64 { 0xFFFFFFFFu32 } else { n.next.to_u32() }
+        payload.push_u32_le(next_raw)
+        push_f32_bits(mut payload, n.x)
+        push_f32_bits(mut payload, n.y)
+    }
+    let magic = graph_magic()
+    let out = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    for i in 0..4u64 { out.push_byte(magic[i]) }
+    let plain = payload.view_of()
+    let state: u32 = 0x48454D4Fu32  // "HEMO"
+    for i in 0..plain.len() {
+        state = scramble_step(state)
+        out.push_byte(plain[i] ^ (state & 0xFFu32).to_u8())
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+priv fn need_bytes(data: [u8], pos: u64, count: u64) fails { GraphError } {
+    if pos + count > data.len() {
+        fail graph_fail("graph binary is truncated")
+    }
+}
+
+/// Decodes a graph written by `encode_binary`. Fails when the magic is wrong, the data is
+/// truncated, an op tag is unknown, or an entry/link/jump index is out of range.
+pub fn decode_binary(bytes: [u8]) -> Graph fails { GraphError } {
+    if bytes.len() < 12u64 {
+        fail graph_fail("graph binary is too short")
+    }
+    let magic = graph_magic()
+    if bytes[0] != magic[0] || bytes[1] != magic[1] || bytes[2] != magic[2] || bytes[3] != magic[3] {
+        fail graph_fail("graph binary has a bad magic header")
+    }
+    let plain = Vec.with_capacity<u8>(bytes.len() - 4u64)
+    let state: u32 = 0x48454D4Fu32
+    let bi: u64 = 4u64
+    while bi < bytes.len() {
+        state = scramble_step(state)
+        plain.push(bytes[bi] ^ (state & 0xFFu32).to_u8())
+        bi += 1u64
+    }
+    let data = plain.view_of()
+    let node_count = std.bytes.load_u32_le(data, 0u64).to_u64()
+    let entry = std.bytes.load_u32_le(data, 4u64)
+    if node_count > 65536u64 {
+        fail graph_fail("graph binary has too many nodes")
+    }
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(node_count)
+    let pos: u64 = 8u64
+    let i: u64 = 0u64
+    while i < node_count {
+        if pos >= data.len() {
+            fail graph_fail("graph binary is truncated in a node")
+        }
+        let tag = data[pos]
+        pos += 1u64
+        let op: Op = .Jump { node: 0u32 }
+        if tag == 0u8 {
+            need_bytes(data, pos, 16u64)?
+            let entity = std.bytes.load_u64_le(data, pos)
+            let dx = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 8u64))
+            let dy = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 12u64))
+            pos += 16u64
+            op = .Move { entity, dx, dy }
+        } else if tag == 1u8 {
+            need_bytes(data, pos, 16u64)?
+            let entity = std.bytes.load_u64_le(data, pos)
+            let vx = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 8u64))
+            let vy = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 12u64))
+            pos += 16u64
+            op = .SetVel { entity, vx, vy }
+        } else if tag == 2u8 {
+            need_bytes(data, pos, 12u64)?
+            let entity = std.bytes.load_u64_le(data, pos)
+            let color = std.bytes.load_u32_le(data, pos + 8u64)
+            pos += 12u64
+            op = .SetColor { entity, color }
+        } else if tag == 3u8 {
+            need_bytes(data, pos, 24u64)?
+            let x = std.f32.from_bits(std.bytes.load_u32_le(data, pos))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 4u64))
+            let vx = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 8u64))
+            let vy = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 12u64))
+            let tex = std.bytes.load_u32_le(data, pos + 16u64)
+            let color = std.bytes.load_u32_le(data, pos + 20u64)
+            pos += 24u64
+            op = .Spawn { x, y, vx, vy, tex, color }
+        } else if tag == 4u8 {
+            need_bytes(data, pos, 8u64)?
+            let entity = std.bytes.load_u64_le(data, pos)
+            pos += 8u64
+            op = .Despawn { entity }
+        } else if tag == 5u8 {
+            need_bytes(data, pos, 4u64)?
+            let node = std.bytes.load_u32_le(data, pos)
+            pos += 4u64
+            op = .Jump { node }
+        } else {
+            fail graph_fail("graph binary has an unknown node op")
+        }
+        need_bytes(data, pos, 12u64)?
+        let next_raw = std.bytes.load_u32_le(data, pos)
+        let next: i64 = if next_raw == 0xFFFFFFFFu32 { -1i64 } else { next_raw.to_i64() }
+        let x = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 4u64))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 8u64))
+        pos += 12u64
+        nodes.push(Node { op, next, x, y })
+        i += 1u64
+    }
+    if pos != data.len() {
+        fail graph_fail("graph binary has trailing bytes")
+    }
+    if node_count == 0u64 {
+        if entry != 0u32 { fail graph_fail("graph binary has an invalid entry") }
+    } else if entry.to_u64() >= node_count {
+        fail graph_fail("graph binary entry is out of range")
+    }
+    for k in 0..nodes.len() {
+        let n = nodes[k]
+        if n.next < -1i64 || n.next >= nodes.len().to_i64() {
+            fail graph_fail("graph binary link is out of range")
+        }
+        if n.op is .Jump { node } {
+            if node.to_u64() >= nodes.len() {
+                fail graph_fail("graph binary jump target is out of range")
+            }
+        }
+    }
+    Graph { entry, nodes }
+}
+
+test "builder links nodes linearly and jump loops" {
+    let g = Builder.new().op(.SetVel { entity: 0, vx: 10.0, vy: 0.0 }).op(.SetColor { entity: 0, color: 0x11223344 }).jump(0).build()
+    assert g.entry == 0 && g.nodes.len() == 3
+    assert g.nodes[0].next == 1 && g.nodes[1].next == 2 && g.nodes[2].next == -1
+    assert g.nodes[2].op is .Jump { node } && node == 0
+}
+
+test "step runs ops on a world" {
+    let w = hemora.core.World.new()
+    let e = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffff)
+    let idx = hemora.core.Entity.index(e).to_u64()
+    let g = Builder.new()
+        .op(.Move { entity: idx, dx: 5.0, dy: -2.0 })
+        .op(.SetVel { entity: idx, vx: 30.0, vy: 4.0 })
+        .op(.SetColor { entity: idx, color: 0xff0000ff })
+        .build()
+    let n = step(g, mut w)
+    assert n == 3
+    let items = w.draw_items()
+    assert items.len() == 1
+    assert items[0].pos.x == 5.0 && items[0].pos.y == -2.0
+    assert items[0].color == 0xff0000ff
+    w.step(1.0)
+    let items2 = w.draw_items()
+    assert items2[0].pos.x == 35.0 && items2[0].pos.y == 2.0
+}
+
+test "step caps jump loops and can spawn/despawn" {
+    let w = hemora.core.World.new()
+    let e = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffff)
+    let idx = hemora.core.Entity.index(e).to_u64()
+    let loop_g = Builder.new().op(.Move { entity: idx, dx: 1.0, dy: 0.0 }).jump(0).build()
+    let n = step(loop_g, mut w)
+    assert n == 64
+    let spawn_g = Builder.new().op(.Spawn { x: 1.0, y: 2.0, vx: 0.0, vy: 0.0, tex: 1u32, color: 0xffffffff }).op(.Despawn { entity: idx }).build()
+    let _ = step(spawn_g, mut w)
+    assert w.count_alive() == 1
+}
+
+test "json round-trips a graph" {
+    let g = Builder.new().op(.SetVel { entity: 1, vx: 20.0, vy: -3.5 }).op(.SetColor { entity: 1, color: 0x22d3eeff }).jump(0).build()
+    let json = std.json.encode(g)
+    let back = std.json.decode<Graph>(json)?
+    assert back.entry == g.entry && back.nodes.len() == g.nodes.len()
+    assert back.nodes[0].op is .SetVel { entity, vx, .. } && entity == 1 && vx == 20.0
+    assert back.nodes[2].op is .Jump { node } && node == 0
+}
+
+test "json decodes legacy nodes without editor positions" {
+    let legacy = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":97,\"dx\":1.5,\"dy\":0.0}},\"next\":1},{\"op\":{\"Jump\":{\"node\":0}},\"next\":-1}]}"
+    let g = std.json.decode<Graph>(legacy)?
+    assert g.nodes.len() == 2
+    assert g.nodes[0].x == 0.0 && g.nodes[0].y == 0.0
+    assert g.nodes[1].next == -1
+    let placed = Builder.new().op(.Move { entity: 1, dx: 2.0, dy: 3.0 }).build()
+    let p = placed.nodes[0]
+    p.x = 42.0
+    p.y = 17.5
+    placed.nodes[0] = p
+    let back = std.json.decode<Graph>(std.json.encode(placed))?
+    assert back.nodes[0].x == 42.0 && back.nodes[0].y == 17.5
+}
+
+test "binary graph round-trips every op and hides readable JSON text" {
+    let g = Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: -2.5 })
+        .op(.SetVel { entity: 3u64, vx: -20.0, vy: 7.25 })
+        .op(.SetColor { entity: 4u64, color: 0x22d3eeffu32 })
+        .op(.Spawn { x: 1.0, y: 2.0, vx: 3.0, vy: 4.0, tex: 2u32, color: 0xff8800ffu32 })
+        .op(.Despawn { entity: 9u64 })
+        .jump(0)
+        .build()
+    g.entry = 1u32
+    let n0 = g.nodes[0]
+    n0.x = 42.5
+    n0.y = 17.25
+    g.nodes[0] = n0
+    let bytes = encode_binary(g)
+    assert bytes.len() > 12u64
+    assert bytes[0] == 'H' && bytes[1] == 'G' && bytes[2] == 'R' && bytes[3] == '1'
+    // the scrambled payload does not expose JSON keys, values, or hex colors
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    assert !text.contains("Move") && !text.contains("entity") && !text.contains("22d3ee")
+    let back = decode_binary(bytes.view_of())?
+    assert back.entry == 1u32 && back.nodes.len() == g.nodes.len()
+    assert back.nodes[0].op is .Move { entity, dx, dy } && entity == 97u64 && dx == 1.5 && dy == -2.5
+    assert back.nodes[0].x == 42.5 && back.nodes[0].y == 17.25 && back.nodes[0].next == 1
+    assert back.nodes[1].op is .SetVel { entity, vx, vy } && entity == 3u64 && vx == -20.0 && vy == 7.25
+    assert back.nodes[2].op is .SetColor { entity, color } && entity == 4u64 && color == 0x22d3eeffu32
+    assert back.nodes[3].op is .Spawn { x, y, vx, vy, tex, color } && x == 1.0 && y == 2.0 && vx == 3.0 && vy == 4.0 && tex == 2u32 && color == 0xff8800ffu32
+    assert back.nodes[4].op is .Despawn { entity } && entity == 9u64
+    assert back.nodes[5].op is .Jump { node } && node == 0u32 && back.nodes[5].next == -1
+    // empty graph round-trips too
+    let empty = Graph { entry: 0u32, nodes: [] }
+    let empty_bytes = encode_binary(empty)
+    let empty_back = decode_binary(empty_bytes.view_of())?
+    assert empty_back.nodes.len() == 0u64 && empty_back.entry == 0u32
+    // a decoded graph runs identically to the original
+    let w1 = hemora.core.World.new()
+    let w2 = hemora.core.World.new()
+    let e1 = w1.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffff)
+    let e2 = w2.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffff)
+    let idx = hemora.core.Entity.index(e1).to_u64()
+    assert hemora.core.Entity.index(e2).to_u64() == idx
+    let g1 = Builder.new().op(.Move { entity: idx, dx: 2.0, dy: 3.0 }).build()
+    let g2 = decode_binary(encode_binary(g1).view_of())?
+    assert step(g1, mut w1) == step(g2, mut w2)
+    let i1 = w1.draw_items()
+    let i2 = w2.draw_items()
+    assert i1[0].pos.x == i2[0].pos.x && i1[0].pos.y == i2[0].pos.y
+}
+
+test "binary graph decoding rejects corrupt, truncated, and invalid data" {
+    let g = Builder.new().op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 }).jump(0).build()
+    let bytes = encode_binary(g)
+    // wrong magic
+    let bad: Vec<u8> = []
+    for i in 0..bytes.len() { bad.push(bytes[i]) }
+    bad[0] = 'X'
+    let r1 = try { decode_binary(bad.view_of())? }
+    assert r1.is_err()
+    // truncated payload
+    let cut: Vec<u8> = []
+    for i in 0..bytes.len() - 1u64 { cut.push(bytes[i]) }
+    let r2 = try { decode_binary(cut.view_of())? }
+    assert r2.is_err()
+    // too short
+    let tiny: Vec<u8> = []
+    let r3 = try { decode_binary(tiny.view_of())? }
+    assert r3.is_err()
+    // trailing bytes after a complete graph
+    let extra: Vec<u8> = []
+    for i in 0..bytes.len() { extra.push(bytes[i]) }
+    extra.push(0u8)
+    let r4 = try { decode_binary(extra.view_of())? }
+    assert r4.is_err()
+    // out-of-range jump target and out-of-range link are rejected
+    let bad_jump = encode_binary(Builder.new().op(.Jump { node: 9u32 }).build())
+    let r5 = try { decode_binary(bad_jump.view_of())? }
+    assert r5.is_err()
+    let bad_link_g = Builder.new().op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 }).build()
+    let n = bad_link_g.nodes[0]
+    n.next = 4i64
+    bad_link_g.nodes[0] = n
+    let r6 = try { decode_binary(encode_binary(bad_link_g).view_of())? }
+    assert r6.is_err()
+}
+
+test "set_next and remove_node rewire links, jumps, and entry" {
+    let g = Builder.new()
+        .op(.Move { entity: 1, dx: 1.0, dy: 0.0 })
+        .op(.SetColor { entity: 1, color: 0xffffffff })
+        .op(.Jump { node: 1 })
+        .build()
+    assert set_next(mut g, 0, 2)
+    assert !set_next(mut g, 0, 9)
+    assert !set_next(mut g, 5, 0)
+    assert g.nodes[0].next == 2
+    assert remove_node(mut g, 1)
+    assert g.nodes.len() == 2
+    assert g.nodes[0].next == 1
+    assert g.nodes[1].op is .Jump { node } && node == 0
+    assert !remove_node(mut g, 5)
+}

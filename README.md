@@ -1,1 +1,177 @@
-# hemora-engine
+# Hemora Engine
+
+A small 2D + 3D game engine written in [Blood](https://blood-lang.org), split into reusable packages over SDL3 and wgpu-native, with a panel-based editor and a node-graph script editor.
+
+**Status: v0.1 prototype.** The engine core (ECS, fixed-step loop, camera, batching, sprite pipeline, 3D mesh pipeline, input, audio), the script runtime, and the editor UI are written in Blood; SDL3 and wgpu-native are called through Blood's C FFI.
+
+## Packages
+
+| Package | Folder | Depends on | What it provides |
+|---|---|---|---|
+| `hemora.core` | `pkg/core/` | `math`, `audio` | ECS (`World`, `Entity`, `Sprite`), fixed-step time, 2D camera, `Rect`, culling, texture batching (`Batch`, `batch_ranges`), sprite vertices with per-item UV sub-rects (`Item.u0..v1`), textured WGSL source, PNG decoder (`decode_png`), 3D `Mesh`/`MeshVertex`, OBJ parser (`parse_obj`), glTF 2.0 / GLB loader (`parse_glb`, `parse_gltf_json`), `Camera3D`, `DirectionalLight`, scene-uniform packing, textured + normal-mapped mesh WGSL source, chiptune synth. Pure Blood, no FFI, no host access (`caps: []`). |
+| `hemora.gpu` | `pkg/gpu/` | `math`, `hemora.core` | wgpu-native bindings and `@repr(C)` descriptors, `Gpu` context, `GpuTexture` upload (sampler + bind group), textured/alpha-blended sprite pipeline, depth-tested 3D mesh pipeline with material textures + normal maps (`MeshDraw`, scene uniform bind group, material bind group, `render_meshes_offscreen`, `Renderer.draw_meshes`), offscreen render/readback, combined 3D + 2D editor frame (`render_editor_offscreen`, `Renderer.draw_editor_frame`), linear `Renderer` for GPU surfaces, C shim for callbacks/nested descriptors, vendored webgpu headers. |
+| `hemora.sdl` | `pkg/sdl/` | none | SDL3 bindings: window lifecycle, events, X11 handles, keyboard/mouse `Input`, modifier state (`ctrl_down`, `shift_down`), SDL text input (`start_text_input`, `take_text_input`), clipboard (`clipboard_set`, `clipboard_get`), `AudioDevice` playback stream, small C shim for key state, event polling, text buffering, and clipboard access. |
+| `hemora.script` | `pkg/script/` | `hemora.core` | Shared script runtime: `Graph`/`Node`/`Op` IR (nodes carry editor `x`/`y` with defaults so legacy JSON still loads), `Builder` (Code mode), `set_next`/`remove_node` graph edits, JSON serialization (Node Code), compact binary graph assets (`encode_binary`/`decode_binary`, `HGR1` magic with a scrambled payload), `step` runtime against `World`. Pure Blood, no FFI. |
+| `hemora.editor` | `pkg/editor/` | `math`, `hemora.core`, `hemora.script` | Editor shell: `Layout` (toolbar, Hierarchy, Tools/Inspector, Viewport, Node Graph, status bar), bitmap `Font` + `Canvas` draw list, `GraphEditor` (select, drag, port-to-port linking, add/delete nodes, per-field `-`/`+` and typed editing with caret/selection/clipboard/double-click word selection, undo/redo snapshots, JSON output), `Preview` (live 2D play scene mirroring the demo) and `Preview3D` (live 3D play scene with gravity, floor/wall bounce, and sphere-sphere actor collisions; graph-driven hero crate plus five physics actors), `Editor` state with mouse/keyboard input (timestamped clicks for double-click) and drawing. Pure Blood, no FFI, no host access (`caps: []`). |
+| `hemora.demo` | `examples/demo/` | `math`, `hemora.core`, `hemora.script`, `hemora.gpu`, `hemora.sdl` | Runnable demo (`hemora.demo.main`): 2D textured sprites plus two scripted sprites (one Code-built, one Node Code loaded from `patrol.hgr` when present, else `patrol.json`), 3D mesh scene from OBJ files, mouse/keyboard input, audio, headless capture. |
+| `hemora.editorapp` | `examples/editor/` | `math`, `hemora.core`, `hemora.script`, `hemora.editor`, `hemora.gpu`, `hemora.sdl` | Runnable editor (`hemora.editorapp.main`): panel layout, hierarchy/inspector, 3D viewport showing `crate.glb` with base + normal textures, play-in-editor previews (3D physics scene with crate, cube, and pyramid meshes, and a 2D sprite scene) driven by the edited graph, interactive node graph editor with undo/redo, typed fields, caret/selection (double-click words, mouse drag, Shift+arrows), and clipboard that saves `examples/demo/assets/patrol.json`, `--pack-graph IN OUT` to write a compact binary graph asset, `--headless` / `--headless --play` / `--headless --play2d` screenshots, `--selftest` scripted edit/save/reload check. |
+
+Dependency graph: `demo -> core, gpu, sdl, script`; `editorapp -> editor, core, gpu, sdl, script`; `editor -> core, script, math`; `gpu -> core, math`; `script -> core`; `sdl` is standalone, so a different windowing layer (Wayland, macOS, Windows) can replace it while `hemora.gpu.Renderer` keeps taking plain surface handles.
+
+## What works today
+
+- **ECS** (`hemora.core`): generational entity handles, structure-of-arrays storage, spawn/despawn with slot reuse, sprite components, world bounce, draw-item extraction, property test.
+- **Fixed-step time** (`hemora.core`): accumulator with spiral-of-death cap and interpolation alpha; time comes from `std.sys.Clock` so tests inject `Clock.Test`.
+- **Textured sprites** (`hemora.core` + `hemora.gpu`): UV-mapped quads with per-item UV sub-rects (`Item.u0..v1`, usable for atlases and bitmap fonts), per-texture batching (`batch_ranges`), GPU textures uploaded from RGBA8 pixels, linear/clamp samplers, bind groups, alpha blending, WGSL `textureSample` shader, offscreen readback, and windowed present through an X11 surface.
+- **PNG loader** (`hemora.core`): pure-Blood decoder using `std.compress.deflate.inflate_zlib`, supporting non-interlaced 8-bit gray/RGB/RGBA/gray+alpha and 1/2/4/8-bit palette/gray PNGs with all five scanline filters.
+- **3D pipeline** (`hemora.core` + `hemora.gpu`): `Camera3D` (perspective + look-at), `DirectionalLight`, 32-byte mesh vertices, indexed mesh buffers, OBJ parser (fan triangulation, `v/vt/vn`, negative indices), depth-tested mesh pipeline (`Depth32Float`), per-object scene uniform (`view_proj`, `model`, light, ambient, tint, normal strength) with bind groups, textured + normal-mapped Lambert lighting in WGSL, offscreen readback, and windowed `Renderer.draw_meshes`.
+- **Textured 3D materials** (`hemora.core` + `hemora.gpu`): per-object base color texture and tangent-space normal map via a material bind group (base texture, normal map, sampler); meshes without textures fall back to the GPU's 1x1 white / flat-normal textures. Tangents come from screen-space derivatives (`dpdx`/`dpdy`), so meshes only need position, normal, and UV. `MeshDraw.normal_scale` scales or disables the normal map.
+- **glTF 2.0 / GLB loader** (`hemora.core`): parses binary `.glb` (JSON + BIN chunks) and text glTF JSON with an external or base64 `data:` buffer; reads `bufferViews`/`accessors` (float VEC2/VEC3, u8/u16/u32 indices, interleaved strides), builds `Mesh` primitives (flat normals when `NORMAL` is missing), flattens node hierarchies with matrix or TRS transforms, reads PBR materials (`baseColorFactor`, `baseColorTexture`, `normalTexture`, metallic/roughness), and decodes embedded PNG images (`decode_png`).
+- **Scripting, both modes** (`hemora.script`): one shared IR (`Graph` of `Op` nodes with `next` pointers). **Code mode** builds graphs with `Builder` in Blood; **Node Code** loads the same graph from JSON (`std.json`) while editing, or from a compact binary asset (`encode_binary`/`decode_binary`: `HGR1` magic + little-endian payload scrambled with a rolling XOR keystream) when shipping. Both run through `step(graph, world)` each tick. Graphs saved by the editor include node canvas positions; older JSON without positions still decodes.
+- **Editor shell** (`hemora.editor`): window layout with a top toolbar (title, mode, Undo, Redo, Play/Stop, save state, Save button), Hierarchy panel, Tools/Inspector panel (scene object details + selected graph node fields), Viewport panel, Node Graph panel, and status bar. Bitmap ASCII font atlas (8x16 cells) drawn with the sprite pipeline; the 3D scene (or the play preview) is rendered inside the Viewport rect and the UI is composited on top in a second pass.
+- **Node graph editor** (`hemora.editor`): click to select, drag to move (positions persist in JSON), drag from an output port onto another node to set its `next`, add `Move` / `Jump` nodes (auto-links from the selected node when it has no successor), delete nodes (rewires links, `Jump` targets, and entry), edit every op field with `-`/`+` buttons or by clicking the field row and typing a value (Enter applies, Esc cancels; numbers and `#rrggbb` colors are parsed and invalid values are rejected). Text fields support caret movement (**Left** / **Right** / **Home** / **End**), click-to-place-caret, **double-click word selection** (selects the whole numeric/hex token, including `.`, `-`, `_`), mouse-drag selection (press in the field row and drag across the text), keyboard selection (**Shift+arrows**, **Ctrl+A**), **Delete** / **Backspace**, and clipboard (**Ctrl+C** / **Ctrl+X** / **Ctrl+V**; with no selection, copy/cut act on the whole value). Arrow keys nudge the selected node when not editing. Undo/redo over JSON snapshots (toolbar buttons, **Ctrl+Z**, **Ctrl+Shift+Z** / **Ctrl+Y**, 64-step history), and Save to the graph JSON path.
+- **Play-in-editor preview** (`hemora.editor` + `hemora.gpu`): Play/Stop (button or **Space**) runs the live preview inside the Viewport panel, with a **View: 3D / 2D** toolbar button switching scenes:
+  - **3D scene (default)**: six rigid-body actors built from three meshes — two textured, normal-mapped crates (`crate.glb`), two tinted cubes (`cube.obj`), and two tinted pyramids (`pyramid.obj`). 3D physics runs every tick: gravity pulls actors onto a floor at y = -1.0, they bounce with restitution (and come to rest below a velocity threshold), a cylindrical arena wall reflects them, and actors collide as spheres (position correction + restitution impulses). The hero crate is kinematic on the ground plane: entity 97's 2D position drives its world x/z, clamped to the arena wall when the graph moves the entity past it (tint still comes from the entity color), while gravity and floor bounce drive its y; it shoves other actors out of the way. The other five actors spawn above the floor with initial velocities and bounce/collide on their own, viewed through a slowly orbiting camera. Rendered through the existing viewport-scissored 3D pass.
+  - **2D scene**: the 96 deterministic bouncing sprites plus two scripted sprites, with entity 97 driven by the graph.
+  Both simulations advance together in fixed 60 Hz steps, graph edits apply on the next tick, and Stop returns to the editor's 3D crate view.
+- **Platform** (`hemora.sdl`): SDL3 window and events, keyboard/mouse input, modifier state, SDL text input events, SDL3 audio stream playback; offline chiptune synthesis lives in `hemora.core`.
+- **Apps**: `hemora.demo` (2D/3D demo) and `hemora.editorapp` (editor) with `--headless` / `--frames N` modes; the editor also has `--selftest` and `--play`.
+
+## Using the packages in a game
+
+```blood
+namespace my_game
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
+        // hemora.core.World, hemora.core.Camera, hemora.core.FixedStep
+        // hemora.gpu.Renderer.create_x11(display, xwindow, width, height)
+        // hemora.sdl.create_window(c"Game", 640, 360)
+    }
+}
+```
+
+Package manifest for a game:
+
+```blood
+Package {
+    name: "my_game"
+    entry: "my_game.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep { name: "hemora.core" },
+        Dep { name: "hemora.gpu", allow_ffi: true },
+        Dep { name: "hemora.sdl", allow_ffi: true },
+    ]
+}
+```
+
+## Requirements (Linux)
+
+| Need | Notes |
+|---|---|
+| [Blood](https://blood-lang.org) 0.0.28+ | `curl -fsSL https://blood-lang.org/install.sh \| sh` |
+| Clang 19+ | Debian 13: `clang lld` |
+| SDL3 development files | Debian 13: `libsdl3-dev` |
+| wgpu-native v29 | `libwgpu_native.so` in `/usr/local/lib`; headers vendored in `pkg/gpu/vendor/include/webgpu/` |
+| Vulkan driver | A GPU driver, or Mesa lavapipe (`mesa-vulkan-drivers`) for software rendering |
+| X11 | `xvfb` for running windowed tests headlessly |
+| ImageMagick + DejaVu Sans Mono | Only to regenerate the editor font atlas (`scripts/gen_font_atlas.sh`); the PNG is checked in |
+
+`scripts/setup-linux.sh` installs the packages, fetches wgpu-native v29 into `/usr/local/lib`, and refreshes `pkg/gpu/vendor/include/webgpu/`.
+
+## Quick start
+
+```sh
+blood test                              # workspace tests (core, gpu, sdl, script, editor): 53 tests
+blood build hemora.demo.main -o out/hemora_demo
+./out/hemora_demo                       # windowed demo
+./out/hemora_demo --frames 120          # windowed demo, exit after 120 frames
+./out/hemora_demo --headless            # offscreen 512x288 render -> out/hemora_demo.ppm
+blood run hemora.demo.main -- --headless
+```
+
+Run the demo from the repository root so it can load `examples/demo/assets/*.png`. 3D demo modes:
+
+```sh
+./out/hemora_demo --3d --headless     # offscreen 512x288 3D render -> out/hemora_3d.ppm
+./out/hemora_demo --3d --frames 120   # windowed rotating cube + pyramid scene
+```
+
+Demo assets live in `examples/demo/assets/`: sprite PNGs, `cube.obj`, `pyramid.obj`, `patrol.json` (the editable Node Code graph), and `patrol.hgr` (the packed binary graph the demo prefers when present; regenerate it with `hemora_editor --pack-graph examples/demo/assets/patrol.json examples/demo/assets/patrol.hgr`). 2D controls: **Space** spawns a sprite at the mouse, **R** removes the last spawned sprite, **Esc** or the window close button quits.
+
+### Editor
+
+```sh
+blood build hemora.editorapp.main -o out/hemora_editor
+./out/hemora_editor                    # interactive 1280x720 editor window
+./out/hemora_editor --play             # start with the 3D play preview running
+./out/hemora_editor --play2d           # start with the 2D play preview running
+./out/hemora_editor --headless         # offscreen editor frame -> out/editor.ppm
+./out/hemora_editor --headless --play  # offscreen 3D play-preview frame -> out/editor_play.ppm
+./out/hemora_editor --headless --play2d # offscreen 2D play-preview frame -> out/editor_play2d.ppm
+./out/hemora_editor --selftest         # scripted drag/edit/undo/redo/play/save/reload check
+./out/hemora_editor --pack-graph examples/demo/assets/patrol.json examples/demo/assets/patrol.hgr
+./out/hemora_editor --frames 120       # windowed editor, exit after 120 frames
+```
+
+Editor assets live in `examples/editor/assets/`:
+
+- `font.png` — 128x96 bitmap atlas (16x6 cells of 8x16) generated by `scripts/gen_font_atlas.sh` from DejaVu Sans Mono.
+- `crate.glb` — 1x1x1 crate with a procedural base-color texture and matching normal map embedded as PNGs, generated by `scripts/gen_crate_glb.py`.
+
+Editor controls: click a Hierarchy row to select a scene object; click a graph node to select it; drag nodes to move them; drag from a node's right output port onto another node to link `next`; use the `+ Move`, `+ Jump`, `Delete`, and `Save` buttons; edit the selected node's fields with the `-` / `+` buttons or by clicking a field row and typing a value (**Enter** applies, **Esc** cancels, **Left** / **Right** / **Home** / **End** move the caret, **double-click** a word in a field to select it, drag the mouse across a field to select, **Shift+arrows** select, **Ctrl+A** selects all, **Ctrl+C** / **Ctrl+X** / **Ctrl+V** copy/cut/paste); arrow keys nudge the selected node when not editing; **Delete** removes it; **Ctrl+Z** / **Ctrl+Shift+Z** (or **Ctrl+Y**) undo and redo, also available as toolbar buttons; **Play** / **Space** toggles the live preview, **View: 3D / 2D** switches the play scene, and **Stop** returns to the edit viewport; **Esc** quits. **Save** writes the graph JSON (including node positions) to `examples/demo/assets/patrol.json`, the same file the demo loads as Node Code.
+
+Headless windowed run (CI / servers):
+
+```sh
+xvfb-run -a env SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy \
+  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  ./out/hemora_demo --frames 120
+```
+
+## Architecture notes
+
+**Why a C shim?** Blood's FFI has no address-of for nested descriptor arrays, cannot pass C function pointers to wgpu callbacks, and rejects `mut` out-structs containing handles. `pkg/gpu/wgpu_shim.c` (~500 lines) covers those cases: synchronous adapter/device/buffer-map trampolines, surface-from-Xlib, format pick, pipeline/render-pass/shader-module/material bind group descriptor assembly, and `next_texture`. Everything else (instance, buffers, textures, passes, copies, submit, present, readback) is driven from Blood. `pkg/sdl/sdl_shim.c` is ~15 lines for keyboard state and error strings.
+
+**Linear renderer:** `hemora.gpu.Renderer` is a `linear` struct, so every code path must consume it with `Renderer.close()`, which releases the pipelines, surface, and GPU context.
+
+**Editor frame:** `Renderer.draw_editor_frame` (and `Gpu.render_editor_offscreen`) records two render passes in one command buffer: a depth-tested 3D pass with its viewport/scissor set to the Viewport panel's content rect, then a 2D sprite pass with `loadOp = Load` that draws the UI on top. The UI draw list is built as white quads first, then glyph quads, so the renderer's per-texture batching paints text over panels.
+
+**Normal mapping without tangents:** the mesh shader builds a cotangent frame from screen-space derivatives of world position and UV. WebGPU's `dpdy` points down the framebuffer, which flips both axes of the usual GL-style frame, so the shader negates `T` and `B`; glTF normal maps use +Y up, so the sampled normal's Y is negated against the +v (image-down) bitangent. `scene.params.x` scales the normal map.
+
+**wgpu-native v29 notes:** `wgpuInstanceWaitAny` is an unimplemented stub; adapter/device callbacks fire synchronously inside the request calls, and buffer-map completion fires during `wgpuDevicePoll`. `SDL_PollEvent(NULL)` leaves events queued, so the frame loop uses `SDL_PumpEvents` plus a real event struct. `copyTextureToBuffer` needs a 256-byte-aligned row pitch (512x288 and 1280x720 satisfy it).
+
+## Shipping and code protection
+
+Every Blood build is ahead-of-time compiled through LLVM to native machine code; there is no bytecode VM or JIT layer like Unity's Mono. Release builds (`blood build <entry>`, the default without `--dev`) also strip symbols and debug info. `scripts/package-release.sh <entry> <output>` pins `--release --opt 3 --lto full`, strips the binary, and fails if a symbol table or debug section survives:
+
+```sh
+scripts/package-release.sh hemora.editorapp.main out/release/hemora_editor
+scripts/package-release.sh hemora.demo.main out/release/hemora_demo
+```
+
+This is the same kind of protection Unity gets from IL2CPP and Unreal gets from shipping compiled C++: it raises the cost of reading your game, and it is not a security boundary. Native code can still be disassembled, and string literals stay in the binary. In a release build of the editor, `nm` reports no symbols and `readelf` shows no `.symtab` or `.debug_*` sections, yet `strings` still finds asset paths and hundreds of panic source locations (`pkg/editor/preview.blood:176`). Unity's IL2CPP has the same shape: it is a compiler, not a security feature, and its `global-metadata.dat` is readable in nearly all shipped games ([USENIX Security 2022](https://www.usenix.org/system/files/sec22-zuo.pdf)); encrypting or obfuscating that metadata raises the bar against off-the-shelf dumpers but does not stop a determined analyst ([Sharp Edges](https://sharpedges.dev/il2cpp-metadata-encryption), [Guardsquare](https://www.guardsquare.com/blog/securing-unity-games-dexguard-and-ixguard-how-it-works)).
+
+For Node Code, the script asset is the remaining plaintext piece. `hemora.script.encode_binary` writes a compact `HGR1` binary asset with a scrambled payload; the editor packs JSON into it with `--pack-graph`, and `hemora.demo` loads `patrol.hgr` before `patrol.json`. This is obfuscation, not encryption (the decoder ships in `hemora.script`), so keep real secrets on the server and treat anything shipped to players as inspectable.
+
+## Roadmap
+
+- 3D: shadow maps, frustum culling, PBR metallic/roughness shading, alpha-blended materials, glTF animations/skins/cameras, JPEG/WebP images, external `.bin` buffers resolved automatically
+- Editor: multiple graphs/scenes, asset browser, viewport camera controls, larger font sizes, panel resizing, play preview with rigid-body rotation and box/mesh colliders, and more glTF meshes
+- Script ops with conditionals, variables, and timers; hot reload
+- Multiple audio voices, music streaming, volume control
+- Input action mapping and gamepad support via SDL3
+- Window resize handling and Wayland/macOS/Windows surface sources (replacing the X11-only `Renderer.create_x11`)
+
+## Known limitations
+
+- X11 only (Wayland/macOS/Windows need additional surface sources and SDL window properties).
+- 2D: one bind group per texture; per-item UV sub-rects are supported, but mipmaps are not. One vertex buffer per frame (batched draw calls per texture).
+- 3D: one directional light, Lambert lighting (glTF metallic/roughness factors are parsed but not shaded), no shadows, no frustum culling, one uniform block per object (256-byte stride), depth format `Depth32Float`, model normals assume uniform scale.
+- glTF loader: triangles only, a single buffer, embedded PNG images only (no external image URIs, no JPEG), no sparse accessors, no animations/skins/cameras/lights.
+- Scripts: linear node chains plus `Jump`, no conditionals/variables/timers yet, and at most 64 nodes execute per tick. Binary graph assets use a fixed XOR keystream, so they are obfuscation rather than encryption.
+- Editor: ASCII-only 8x16 bitmap font, fixed 1280x720-friendly layout (panels do not resize), node positions are clamped to the graph canvas, and one graph at a time. Typed fields accept up to 16 printable ASCII bytes (numbers or `#rrggbb` / `#rrggbbaa` colors); selection works with double-click words, mouse drag, or Shift+arrows, and the clipboard shim truncates at 512 bytes. Undo/redo keeps the last 64 JSON snapshots. The 3D play preview uses sphere colliders (a per-actor radius) with gravity, floor/wall restitution, floor friction, and equal-mass impulses: there is no rigid-body rotation, box/capsule collision, or collision against scene meshes, the hero's x/z stays graph-driven rather than force-driven, the cube/pyramid actors are untextured OBJ meshes with flat normals, and all actors reuse the three loaded meshes.
+- PNG decoder handles non-interlaced 8-bit images only (no 16-bit, no Adam7).
+- Linux-only FFI link blocks in the package manifests.

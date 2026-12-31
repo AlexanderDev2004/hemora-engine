@@ -1,0 +1,61 @@
+namespace hemora.core
+
+/// Fixed-timestep accumulator with a spiral-of-death cap.
+@derive(Copy)
+pub struct FixedStep {
+    dt: f64
+    acc: f64
+    max_steps: u64
+}
+
+pub fn FixedStep.new(dt: f64, max_steps: u64) -> FixedStep {
+    FixedStep { dt, acc: 0.0, max_steps }
+}
+
+/// Consumes elapsed seconds and returns how many fixed steps to run now.
+pub fn FixedStep.advance(mut s: FixedStep, elapsed: f64) -> u64 {
+    s.acc += elapsed
+    let steps: u64 = 0
+    while s.acc >= s.dt && steps < s.max_steps {
+        s.acc -= s.dt
+        steps += 1
+    }
+    if steps == s.max_steps && s.acc >= s.dt {
+        s.acc = 0.0
+    }
+    steps
+}
+
+/// Interpolation factor between the previous and current fixed state.
+pub fn FixedStep.alpha(s: FixedStep) -> f32 {
+    (s.acc / s.dt).to_f32()
+}
+
+test "accumulates 60 Hz steps from uneven frame times" {
+    let s = FixedStep.new(1.0 / 60.0, 8)
+    assert s.advance(1.0 / 30.0) == 2
+    assert s.alpha() < 0.001
+    assert s.advance(1.0 / 120.0) == 0
+    assert s.alpha() > 0.49 && s.alpha() < 0.51
+    assert s.advance(1.0 / 120.0) == 1
+}
+
+test "caps the spiral of death and drops the backlog" {
+    let s = FixedStep.new(1.0 / 60.0, 4)
+    assert s.advance(1.0) == 4
+    assert s.alpha() == 0.0
+    assert s.advance(1.0 / 120.0) == 0
+}
+
+test "reads the injected clock instead of wall time" {
+    provide { std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        std.sys.Clock.Test.advance(std.time.millis(16))
+        let dt = (std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0
+        let s = FixedStep.new(1.0 / 60.0, 8)
+        assert s.advance(dt) == 0
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let dt2 = (std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0 - dt
+        assert s.advance(dt2) == 1
+    }
+}

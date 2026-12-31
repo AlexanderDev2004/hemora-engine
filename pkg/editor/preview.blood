@@ -1,0 +1,535 @@
+namespace hemora.editor
+
+pub const PREVIEW_WORLD_W: f32 = 320.0
+pub const PREVIEW_WORLD_H: f32 = 180.0
+pub const PREVIEW_FIXED_DT: f32 = 1.0 / 60.0
+pub const PREVIEW_ENTITY: u64 = 97u64
+
+/// Live 2D scene preview for play-in-editor. It mirrors the demo scene: 96 deterministic
+/// bouncing sprites plus two scripted sprites, where entity index 97 is the one the
+/// Node Code graph (`patrol.json`) drives.
+pub struct Preview {
+    pub world: hemora.core.World
+    pub tick: u64
+    pub time: f32
+}
+
+pub fn Preview.new() -> Preview {
+    let p = Preview { world: hemora.core.World.new(), tick: 0u64, time: 0.0 }
+    p.reset()
+    p
+}
+
+/// Rebuilds the initial preview scene.
+@overflow(wrap)
+pub fn Preview.reset(mut p: Preview) {
+    p.world = hemora.core.World.new()
+    p.tick = 0u64
+    p.time = 0.0
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    let palette = [0x22d3eeffu32, 0xff8a3dffu32, 0xff4f8bffu32, 0x3dffa8ffu32, 0xfacc15ffu32]
+    let i: u64 = 0
+    while i < 96u64 {
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let x = ((rng >> 33) % 280).to_f32() - 140.0
+        let y = ((rng >> 17) % 160).to_f32() - 80.0
+        let vx = ((rng >> 7) % 80).to_f32() - 40.0
+        let vy = ((rng >> 23) % 80).to_f32() - 40.0
+        let e = p.world.spawn(math.Vec2.new(x, y), math.Vec2.new(vx, vy))
+        let slot = i % 5u64
+        let _ = p.world.set_sprite(e, hemora.core.Sprite {
+            size: math.Vec2.new(16.0, 16.0),
+            tex: (i % 4u64).to_u32(),
+            color: palette[slot],
+        })
+        i += 1u64
+    }
+    // Entity 96: demo's Code-mode sprite (constant velocity + yellow tint).
+    let _ = p.world.spawn_sprite(0.0, 50.0, 0.0, 0.0, 16.0, 1u32, 0xffffffffu32)
+    let _ = p.world.set_velocity(96u32, 30.0, 12.0)
+    let _ = p.world.set_color(96u32, 0xffe066ffu32)
+    // Entity 97: the Node Code sprite driven by the graph being edited.
+    let _ = p.world.spawn_sprite(0.0, -50.0, 0.0, 0.0, 16.0, 2u32, 0xffffffffu32)
+}
+
+/// Advances the preview one tick: world physics + bounce, then the graph's ops.
+pub fn Preview.step(mut p: Preview, graph: hemora.script.Graph, dt: f32) {
+    p.world.step(dt)
+    p.world.bounce(math.Vec2.new(PREVIEW_WORLD_W * 0.5, PREVIEW_WORLD_H * 0.5))
+    let _ = hemora.script.step(graph, mut p.world)
+    p.tick += 1u64
+    p.time += dt
+}
+
+/// Visible sprites for the current preview, sorted for texture batching.
+pub fn Preview.items(p: Preview) -> Vec<hemora.core.Item> {
+    let items = p.world.draw_items()
+    hemora.core.sort_for_batching(mut items)
+    items
+}
+
+/// Camera framing the whole 320x180 world in a viewport with the given aspect (w / h).
+pub fn Preview.camera(aspect: f32) -> hemora.core.Camera {
+    let view_h = if aspect > 0.0 {
+        std.f32.max(PREVIEW_WORLD_H, PREVIEW_WORLD_W / aspect)
+    } else {
+        PREVIEW_WORLD_H
+    }
+    hemora.core.Camera { center: math.Vec2.ZERO, zoom: 1.0, view_w: PREVIEW_WORLD_W, view_h }
+}
+
+test "preview scene matches the demo layout and runs the edited graph" {
+    let p = Preview.new()
+    assert p.world.count_alive() == 98u64
+    assert p.tick == 0u64
+    let g = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 4.0, dy: -1.0 })
+        .op(.SetColor { entity: 97u64, color: 0xff0000ffu32 })
+        .build()
+    p.step(g, PREVIEW_FIXED_DT)
+    assert p.tick == 1u64
+    let items = p.items()
+    assert items.len() == 98u64
+    let found = false
+    for i in 0..items.len() {
+        if items[i].color == 0xff0000ffu32 {
+            assert items[i].pos.x == 4.0 && items[i].pos.y == -51.0
+            found = true
+        }
+    }
+    assert found
+    // items are sorted by texture so the GPU can batch them
+    for i in 1..items.len() {
+        assert items[i - 1u64].tex <= items[i].tex
+    }
+    p.reset()
+    assert p.tick == 0u64 && p.time == 0.0 && p.world.count_alive() == 98u64
+    let cam = Preview.camera(744.0 / 642.0)
+    assert cam.view_w == PREVIEW_WORLD_W && cam.view_h > PREVIEW_WORLD_H
+    let wide = Preview.camera(4.0)
+    assert wide.view_h == PREVIEW_WORLD_H
+}
+
+// ---- 3D play preview ----
+
+pub const PREVIEW3D_ENTITY: u32 = 97u32
+pub const PREVIEW3D_SCALE: f32 = 0.012
+
+/// 3D physics constants for the play preview: gravity pulls actors down to a floor,
+/// they bounce off the floor and a cylindrical arena wall, and collide as spheres.
+pub const PREVIEW3D_GRAVITY: f32 = 9.8
+pub const PREVIEW3D_FLOOR_Y: f32 = -1.0
+pub const PREVIEW3D_ARENA_R: f32 = 3.0
+pub const PREVIEW3D_RESTITUTION: f32 = 0.6
+pub const PREVIEW3D_WALL_RESTITUTION: f32 = 0.7
+pub const PREVIEW3D_SLEEP_VY: f32 = 0.35
+pub const PREVIEW3D_FLOOR_DAMP: f32 = 0.8
+pub const PREVIEW3D_MAX_DT: f32 = 0.05
+pub const PREVIEW3D_HERO_MAX_VEL: f32 = 8.0
+
+/// Mesh kinds used by the 3D play preview actors.
+pub const ACTOR_CRATE: u32 = 0u32
+pub const ACTOR_CUBE: u32 = 1u32
+pub const ACTOR_PYRAMID: u32 = 2u32
+
+/// One rigid-body actor in the 3D play preview. The hero crate is kinematic on the ground
+/// plane: entity 97 from the 2D preview world drives its x/z position and tint, while
+/// gravity and floor bounce drive its y. The other actors are fully simulated.
+@derive(Copy)
+pub struct Actor3D {
+    pub hero: bool
+    pub kind: u32
+    pub spin_rate: f32
+    pub scale: f32
+    pub radius: f32
+    pub tint: math.Vec3
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub angle: f32
+}
+
+/// Live 3D scene preview: a graph-driven hero crate plus five physics actors (crate, cube,
+/// pyramid meshes) that fall, bounce, and collide. Pure data (matrices and tints); the app
+/// maps `models()` onto `MeshDraw`.
+pub struct Preview3D {
+    pub actors: Vec<Actor3D>
+    pub tick: u64
+    pub time: f32
+}
+
+pub fn Preview3D.new() -> Preview3D {
+    let p = Preview3D { actors: [], tick: 0u64, time: 0.0 }
+    p.reset()
+    p
+}
+
+pub fn Preview3D.reset(mut p: Preview3D) {
+    p.actors.clear()
+    p.tick = 0u64
+    p.time = 0.0
+    // Hero starts where entity 97 spawns: x = 0, 2D y = -50 maps onto world z.
+    p.actors.push(Actor3D {
+        hero: true,
+        kind: ACTOR_CRATE,
+        spin_rate: 0.7,
+        scale: 1.0,
+        radius: 0.5,
+        tint: math.Vec3.new(1.0, 1.0, 1.0),
+        pos: math.Vec3.new(0.0, 1.7, -50.0 * PREVIEW3D_SCALE),
+        vel: math.Vec3.ZERO,
+        angle: 0.0,
+    })
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_CRATE, spin_rate: 0.8, scale: 0.5, radius: 0.25,
+        tint: math.Vec3.new(0.35, 0.75, 1.0),
+        pos: math.Vec3.new(-1.5, 2.3, 0.7), vel: math.Vec3.new(0.9, 0.0, -0.5), angle: 0.0,
+    })
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_CUBE, spin_rate: 0.6, scale: 0.55, radius: 0.28,
+        tint: math.Vec3.new(1.0, 0.55, 0.25),
+        pos: math.Vec3.new(1.6, 2.6, -0.8), vel: math.Vec3.new(-0.8, 0.0, 0.6), angle: 0.0,
+    })
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_PYRAMID, spin_rate: 1.0, scale: 0.65, radius: 0.32,
+        tint: math.Vec3.new(0.35, 0.95, 0.65),
+        pos: math.Vec3.new(0.8, 1.9, 1.5), vel: math.Vec3.new(-0.4, 0.0, -0.9), angle: 0.0,
+    })
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_CUBE, spin_rate: 0.7, scale: 0.65, radius: 0.33,
+        tint: math.Vec3.new(1.0, 0.4, 0.65),
+        pos: math.Vec3.new(-1.8, 2.8, -1.1), vel: math.Vec3.new(0.6, 0.0, 0.8), angle: 0.0,
+    })
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_PYRAMID, spin_rate: 1.2, scale: 0.6, radius: 0.3,
+        tint: math.Vec3.new(0.98, 0.8, 0.25),
+        pos: math.Vec3.new(0.2, 2.4, -1.7), vel: math.Vec3.new(0.3, 0.0, 0.9), angle: 0.0,
+    })
+}
+
+/// Advances the 3D scene one physics step. The hero follows entity 97 (2D x/y mapped onto
+/// the world ground plane x/z, tint from the entity color) while gravity, floor bounce,
+/// arena walls, and actor-actor collisions are simulated for every actor.
+pub fn Preview3D.step(mut p: Preview3D, w2d: hemora.core.World, dt: f32) {
+    p.tick += 1u64
+    p.time += dt
+    let h = if dt > 0.0 { std.f32.min(dt, PREVIEW3D_MAX_DT) } else { 0.0 }
+    let hero2d = match hemora.core.World.position(w2d, PREVIEW3D_ENTITY) {
+        .Some(v) => v,
+        .None => math.Vec2.ZERO,
+    }
+    let hero_color = match hemora.core.World.color(w2d, PREVIEW3D_ENTITY) {
+        .Some(c) => c,
+        .None => 0xffffffffu32,
+    }
+    let tint = math.Vec3.new(
+        ((hero_color >> 24) & 0xFF).to_f32() / 255.0,
+        ((hero_color >> 16) & 0xFF).to_f32() / 255.0,
+        ((hero_color >> 8) & 0xFF).to_f32() / 255.0,
+    )
+    for i in 0..p.actors.len() {
+        let a = p.actors[i]
+        if a.hero {
+            let prev_x = a.pos.x
+            let prev_z = a.pos.z
+            // Map entity 97 onto the ground plane, clamped to the arena wall so the
+            // graph-driven hero cannot leave the play field.
+            let tx = hero2d.x * PREVIEW3D_SCALE
+            let tz = hero2d.y * PREVIEW3D_SCALE
+            let limit = PREVIEW3D_ARENA_R - a.radius
+            let dist = std.f32.hypot(tx, tz)
+            if dist > limit && dist > 0.0001 {
+                a.pos.x = tx / dist * limit
+                a.pos.z = tz / dist * limit
+            } else {
+                a.pos.x = tx
+                a.pos.z = tz
+            }
+            if h > 0.0 {
+                a.vel.x = std.f32.clamp((a.pos.x - prev_x) / h, -PREVIEW3D_HERO_MAX_VEL, PREVIEW3D_HERO_MAX_VEL)
+                a.vel.z = std.f32.clamp((a.pos.z - prev_z) / h, -PREVIEW3D_HERO_MAX_VEL, PREVIEW3D_HERO_MAX_VEL)
+            } else {
+                a.vel.x = 0.0
+                a.vel.z = 0.0
+            }
+            a.tint = tint
+        }
+        a.vel.y -= PREVIEW3D_GRAVITY * h
+        if a.hero {
+            a.pos.y += a.vel.y * h
+        } else {
+            a.pos.x += a.vel.x * h
+            a.pos.y += a.vel.y * h
+            a.pos.z += a.vel.z * h
+        }
+        a.angle = p.time * a.spin_rate
+        p.actors[i] = a
+    }
+    p.resolve_collisions()
+    p.constrain_actors(h)
+}
+
+/// Sphere-sphere collisions between actors. The hero is kinematic: it pushes dynamic actors
+/// out of the way and imparts its velocity, but its graph-driven x/z position never moves.
+priv fn Preview3D.resolve_collisions(mut p: Preview3D) {
+    let n = p.actors.len()
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            let a = p.actors[i]
+            let b = p.actors[j]
+            let dx = b.pos.x - a.pos.x
+            let dy = b.pos.y - a.pos.y
+            let dz = b.pos.z - a.pos.z
+            let min_d = a.radius + b.radius
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 < min_d * min_d && d2 > 0.000001 {
+                let d = std.f32.sqrt(d2)
+                let nx = dx / d
+                let ny = dy / d
+                let nz = dz / d
+                let overlap = min_d - d
+                if a.hero && !b.hero {
+                    b.pos.x += nx * overlap
+                    b.pos.y += ny * overlap
+                    b.pos.z += nz * overlap
+                    let vn = (b.vel.x - a.vel.x) * nx + (b.vel.y - a.vel.y) * ny + (b.vel.z - a.vel.z) * nz
+                    if vn < 0.0 {
+                        let imp = -(1.0 + PREVIEW3D_RESTITUTION) * vn
+                        b.vel.x += nx * imp
+                        b.vel.y += ny * imp
+                        b.vel.z += nz * imp
+                    }
+                    p.actors[j] = b
+                } else if b.hero && !a.hero {
+                    a.pos.x -= nx * overlap
+                    a.pos.y -= ny * overlap
+                    a.pos.z -= nz * overlap
+                    let vn = (a.vel.x - b.vel.x) * nx + (a.vel.y - b.vel.y) * ny + (a.vel.z - b.vel.z) * nz
+                    if vn > 0.0 {
+                        let imp = (1.0 + PREVIEW3D_RESTITUTION) * vn
+                        a.vel.x -= nx * imp
+                        a.vel.y -= ny * imp
+                        a.vel.z -= nz * imp
+                    }
+                    p.actors[i] = a
+                } else {
+                    let half = overlap * 0.5
+                    a.pos.x -= nx * half
+                    a.pos.y -= ny * half
+                    a.pos.z -= nz * half
+                    b.pos.x += nx * half
+                    b.pos.y += ny * half
+                    b.pos.z += nz * half
+                    let vn = (b.vel.x - a.vel.x) * nx + (b.vel.y - a.vel.y) * ny + (b.vel.z - a.vel.z) * nz
+                    if vn < 0.0 {
+                        let imp = -(1.0 + PREVIEW3D_RESTITUTION) * vn * 0.5
+                        a.vel.x -= nx * imp
+                        a.vel.y -= ny * imp
+                        a.vel.z -= nz * imp
+                        b.vel.x += nx * imp
+                        b.vel.y += ny * imp
+                        b.vel.z += nz * imp
+                    }
+                    p.actors[i] = a
+                    p.actors[j] = b
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Floor bounce (with rest threshold and sliding friction) and cylindrical arena walls.
+priv fn Preview3D.constrain_actors(mut p: Preview3D, h: f32) {
+    for i in 0..p.actors.len() {
+        let a = p.actors[i]
+        let floor_y = PREVIEW3D_FLOOR_Y + a.radius
+        if a.pos.y <= floor_y {
+            a.pos.y = floor_y
+            if a.vel.y < 0.0 {
+                let impact = -a.vel.y
+                if impact < PREVIEW3D_SLEEP_VY {
+                    a.vel.y = 0.0
+                } else {
+                    a.vel.y = impact * PREVIEW3D_RESTITUTION
+                }
+            }
+            if !a.hero {
+                let damp = std.f32.max(0.0, 1.0 - PREVIEW3D_FLOOR_DAMP * h)
+                a.vel.x *= damp
+                a.vel.z *= damp
+            }
+        }
+        if !a.hero {
+            let limit = PREVIEW3D_ARENA_R - a.radius
+            let dist = std.f32.hypot(a.pos.x, a.pos.z)
+            if limit > 0.0 && dist > limit && dist > 0.0001 {
+                let nx = a.pos.x / dist
+                let nz = a.pos.z / dist
+                a.pos.x = nx * limit
+                a.pos.z = nz * limit
+                let vn = a.vel.x * nx + a.vel.z * nz
+                if vn > 0.0 {
+                    a.vel.x -= nx * vn * (1.0 + PREVIEW3D_WALL_RESTITUTION)
+                    a.vel.z -= nz * vn * (1.0 + PREVIEW3D_WALL_RESTITUTION)
+                }
+            }
+        }
+        p.actors[i] = a
+    }
+}
+
+/// Model matrices and tints for every actor, in draw order (hero first).
+pub fn Preview3D.models(p: Preview3D) -> Vec<(math.Mat4, math.Vec3)> {
+    let out: Vec<(math.Mat4, math.Vec3)> = []
+    for i in 0..p.actors.len() {
+        let a = p.actors[i]
+        let spin = math.Mat4.mul(math.Mat4.from_rotation_y(a.angle), math.Mat4.from_rotation_x(a.angle * 0.55))
+        let model = math.Mat4.mul(
+            math.Mat4.from_translation(a.pos),
+            math.Mat4.mul(spin, math.Mat4.from_scale(math.Vec3.new(a.scale, a.scale, a.scale))),
+        )
+        out.push((model, a.tint))
+    }
+    out
+}
+
+/// Slowly orbiting camera that frames the 3D play scene.
+pub fn Preview3D.camera(p: Preview3D, aspect: f32) -> hemora.core.Camera3D {
+    let ang = p.time * 0.25 + 0.65
+    let eye = math.Vec3.new(
+        std.f32.cos(ang) * 5.4,
+        2.5 + 0.3 * std.f32.sin(p.time * 0.5),
+        std.f32.sin(ang) * 5.4,
+    )
+    hemora.core.Camera3D.new(eye, math.Vec3.new(0.0, 0.0, 0.0), aspect)
+}
+
+test "preview3d: hero follows the graph entity and falls under gravity" {
+    let p2 = Preview.new()
+    let g = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 20.0, dy: -10.0 })
+        .op(.SetColor { entity: 97u64, color: 0xff8000ffu32 })
+        .build()
+    p2.step(g, PREVIEW_FIXED_DT)
+    let p3 = Preview3D.new()
+    assert p3.actors.len() == 6u64 && p3.actors[0].hero && p3.actors[0].kind == ACTOR_CRATE
+    let crates: u64 = 0u64
+    let cubes: u64 = 0u64
+    let pyramids: u64 = 0u64
+    for i in 0..p3.actors.len() {
+        if p3.actors[i].kind == ACTOR_CRATE { crates += 1u64 }
+        if p3.actors[i].kind == ACTOR_CUBE { cubes += 1u64 }
+        if p3.actors[i].kind == ACTOR_PYRAMID { pyramids += 1u64 }
+    }
+    assert crates == 2u64 && cubes == 2u64 && pyramids == 2u64
+    p3.step(p2.world, PREVIEW_FIXED_DT)
+    assert p3.tick == 1u64
+    let hero = p3.actors[0]
+    // 2D entity x/y drive the hero's x/z on the ground plane; physics owns y
+    assert hero.pos.x == 20.0 * PREVIEW3D_SCALE
+    assert hero.pos.z == -60.0 * PREVIEW3D_SCALE
+    assert hero.pos.y < 1.7 && hero.pos.y > 1.6
+    assert hero.vel.y < 0.0
+    assert hero.tint.x == 1.0 && hero.tint.y > 0.49 && hero.tint.y < 0.51 && hero.tint.z == 0.0
+    let models = p3.models()
+    assert models.len() == 6u64
+    let cam = p3.camera(1.16)
+    assert cam.eye.x != 0.0 && cam.aspect == 1.16
+
+    // over 5 seconds every actor bounces (vel.y turns positive), stays above the floor,
+    // and dynamic actors stay inside the arena
+    let bounced = false
+    let k: u64 = 0u64
+    while k < 300u64 {
+        p3.step(p2.world, PREVIEW_FIXED_DT)
+        for i in 0..p3.actors.len() {
+            let a = p3.actors[i]
+            assert a.pos.y >= PREVIEW3D_FLOOR_Y + a.radius - 0.001
+            if !a.hero {
+                assert std.f32.hypot(a.pos.x, a.pos.z) <= PREVIEW3D_ARENA_R - a.radius + 0.001
+            }
+            if a.vel.y > 1.0 { bounced = true }
+        }
+        k += 1u64
+    }
+    assert bounced
+    // the hero comes to rest on the floor while still tracking entity 97
+    let settled = p3.actors[0]
+    assert settled.pos.y == PREVIEW3D_FLOOR_Y + settled.radius
+    assert std.f32.abs(settled.vel.y) < 0.001
+    assert settled.pos.x == 20.0 * PREVIEW3D_SCALE
+    assert settled.pos.z == -60.0 * PREVIEW3D_SCALE
+    // moving entity 97 far past the arena clamps the hero to the wall in its direction
+    let _ = p2.world.move_by(PREVIEW3D_ENTITY, 1000.0, 0.0)
+    p3.step(p2.world, PREVIEW_FIXED_DT)
+    let clamped = p3.actors[0]
+    let limit = PREVIEW3D_ARENA_R - clamped.radius
+    let cdist = std.f32.hypot(clamped.pos.x, clamped.pos.z)
+    assert cdist <= limit + 0.001 && cdist >= limit - 0.001
+    assert clamped.pos.x > 2.4 && clamped.pos.z < 0.0
+    p3.reset()
+    assert p3.tick == 0u64 && p3.time == 0.0 && p3.actors.len() == 6u64
+}
+
+test "preview3d: actor collisions exchange velocity and walls contain actors" {
+    let p = Preview3D.new()
+    let w = Preview.new().world
+    p.actors.clear()
+    // two equal actors moving toward each other at the same height
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.3,
+        tint: math.Vec3.new(1.0, 1.0, 1.0),
+        pos: math.Vec3.new(-0.2, 0.0, 0.0), vel: math.Vec3.new(1.0, 0.0, 0.0), angle: 0.0,
+    })
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.3,
+        tint: math.Vec3.new(1.0, 1.0, 1.0),
+        pos: math.Vec3.new(0.2, 0.0, 0.0), vel: math.Vec3.new(-1.0, 0.0, 0.0), angle: 0.0,
+    })
+    p.step(w, PREVIEW_FIXED_DT)
+    let a = p.actors[0]
+    let b = p.actors[1]
+    // equal masses: both reverse with restitution 0.6 -> -0.6 / +0.6, pushed to the sum of radii
+    assert a.vel.x < -0.5 && a.vel.x > -0.7
+    assert b.vel.x > 0.5 && b.vel.x < 0.7
+    assert b.pos.x - a.pos.x >= 0.6 - 0.001
+    // they keep separating on the next step
+    p.step(w, PREVIEW_FIXED_DT)
+    assert p.actors[1].pos.x - p.actors[0].pos.x > 0.6
+
+    // an actor flying at the arena wall is clamped and its velocity reflected
+    p.actors.clear()
+    p.actors.push(Actor3D {
+        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.2,
+        tint: math.Vec3.new(1.0, 1.0, 1.0),
+        pos: math.Vec3.new(2.95, 0.0, 0.0), vel: math.Vec3.new(5.0, 0.0, 0.0), angle: 0.0,
+    })
+    p.step(w, PREVIEW_FIXED_DT)
+    let wall = p.actors[0]
+    assert wall.pos.x <= PREVIEW3D_ARENA_R - wall.radius + 0.001
+    assert wall.pos.x >= PREVIEW3D_ARENA_R - wall.radius - 0.001
+    assert wall.vel.x < -3.0 && wall.vel.x > -4.0
+
+    // the hero is kinematic: a dynamic actor overlapping it is pushed away, hero stays put
+    let p2 = Preview3D.new()
+    p2.actors.clear()
+    p2.actors.push(Actor3D {
+        hero: true, kind: ACTOR_CRATE, spin_rate: 0.0, scale: 1.0, radius: 0.5,
+        tint: math.Vec3.new(1.0, 1.0, 1.0),
+        pos: math.Vec3.new(0.0, 0.0, -0.6), vel: math.Vec3.ZERO, angle: 0.0,
+    })
+    p2.actors.push(Actor3D {
+        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.3,
+        tint: math.Vec3.new(1.0, 1.0, 1.0),
+        pos: math.Vec3.new(0.3, 0.0, -0.6), vel: math.Vec3.ZERO, angle: 0.0,
+    })
+    p2.step(w, PREVIEW_FIXED_DT)
+    let h = p2.actors[0]
+    let other = p2.actors[1]
+    assert h.pos.x == 0.0 && h.pos.z == -0.6
+    assert other.pos.x >= 0.79
+    assert h.pos.y < 0.0 && other.pos.y < 0.0  // gravity applies to both
+}

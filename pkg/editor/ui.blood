@@ -1,0 +1,175 @@
+namespace hemora.editor
+
+// ---- Theme (0xRRGGBBAA) ----
+pub const COL_BG: u32 = 0x0d1117ff
+pub const COL_PANEL: u32 = 0x151b24ff
+pub const COL_PANEL_HEADER: u32 = 0x1f2937ff
+pub const COL_BORDER: u32 = 0x2d3a4dff
+pub const COL_TEXT: u32 = 0xe6edf3ff
+pub const COL_TEXT_DIM: u32 = 0x8b98a9ff
+pub const COL_ACCENT: u32 = 0x38bdf8ff
+pub const COL_ACCENT_DIM: u32 = 0x0e7490ff
+pub const COL_SELECT: u32 = 0x1d4ed8ff
+pub const COL_BUTTON: u32 = 0x243244ff
+pub const COL_GOOD: u32 = 0x34d399ff
+pub const COL_WARN: u32 = 0xfbbf24ff
+pub const COL_NODE: u32 = 0x1b2433ff
+pub const COL_NODE_SEL: u32 = 0x223a5eff
+pub const COL_LINK: u32 = 0x64748bff
+pub const COL_PORT: u32 = 0x38bdf8ff
+pub const COL_PILL: u32 = 0x0d1117d8
+
+/// Texture slots the editor app binds for UI drawing: 0 = 1x1 white, 1 = font atlas.
+pub const TEX_WHITE: u32 = 0u32
+pub const TEX_FONT: u32 = 1u32
+
+/// Bitmap font atlas: 95 printable ASCII glyphs (32..126) in 16 columns of 8x16 cells.
+@derive(Copy)
+pub struct Font {
+    pub cell_w: f32
+    pub cell_h: f32
+    pub cols: u32
+    pub first: u32
+    pub count: u32
+    pub atlas_w: f32
+    pub atlas_h: f32
+}
+
+pub fn Font.default() -> Font {
+    Font {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        cols: 16u32,
+        first: 32u32,
+        count: 95u32,
+        atlas_w: 128.0,
+        atlas_h: 96.0,
+    }
+}
+
+/// Normalized texture coordinates of `ch`'s cell in the atlas.
+pub fn Font.glyph_uv(f: Font, ch: u8) -> (f32, f32, f32, f32) {
+    let code = ch.to_u32()
+    if code < f.first || code >= f.first + f.count { let qm: u32 = '?'; code = qm }
+    let idx = code - f.first
+    let col = idx % f.cols
+    let row = idx / f.cols
+    let u0 = col.to_f32() * f.cell_w / f.atlas_w
+    let v0 = row.to_f32() * f.cell_h / f.atlas_h
+    let u1 = (col.to_f32() + 1.0) * f.cell_w / f.atlas_w
+    let v1 = (row.to_f32() + 1.0) * f.cell_h / f.atlas_h
+    (u0, v0, u1, v1)
+}
+
+pub fn Font.text_width(f: Font, text: str, scale: f32) -> f32 {
+    text.len().to_f32() * f.cell_w * scale
+}
+
+/// Draw list in screen pixels (top-left origin). Background quads and glyph quads are
+/// kept apart so the GPU's texture batching always paints text on top of panels.
+pub struct Canvas {
+    pub height: f32
+    quads: Vec<hemora.core.Item>
+    glyphs: Vec<hemora.core.Item>
+}
+
+pub fn Canvas.new(height: f32) -> Canvas {
+    Canvas { height, quads: [], glyphs: [] }
+}
+
+pub fn Canvas.rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    c.quads.push(hemora.core.Item {
+        pos: math.Vec2.new(x + w * 0.5, c.height - (y + h * 0.5)),
+        size: math.Vec2.new(w, h),
+        tex: TEX_WHITE,
+        color,
+    })
+}
+
+pub fn Canvas.frame(mut c: Canvas, r: hemora.core.Rect, color: u32, thickness: f32) {
+    c.rect(r.x, r.y, r.w, thickness, color)
+    c.rect(r.x, r.y + r.h - thickness, r.w, thickness, color)
+    c.rect(r.x, r.y + thickness, thickness, r.h - thickness * 2.0, color)
+    c.rect(r.x + r.w - thickness, r.y + thickness, thickness, r.h - thickness * 2.0, color)
+}
+
+pub fn Canvas.hline(mut c: Canvas, x0: f32, x1: f32, y: f32, thickness: f32, color: u32) {
+    let a = std.f32.min(x0, x1)
+    let b = std.f32.max(x0, x1)
+    c.rect(a, y - thickness * 0.5, b - a, thickness, color)
+}
+
+pub fn Canvas.vline(mut c: Canvas, x: f32, y0: f32, y1: f32, thickness: f32, color: u32) {
+    let a = std.f32.min(y0, y1)
+    let b = std.f32.max(y0, y1)
+    c.rect(x - thickness * 0.5, a, thickness, b - a, color)
+}
+
+/// Draws `text` at pixel (x, y), clipping at `max_w` pixels.
+pub fn Canvas.text_max(mut c: Canvas, font: Font, x: f32, y: f32, text: str, color: u32, scale: f32, max_w: f32) {
+    let cw = font.cell_w * scale
+    let chh = font.cell_h * scale
+    let cx = x
+    for i in 0..text.len() {
+        if cx + cw > x + max_w + 0.01 { break }
+        let ch = text.byte(i)
+        if ch != ' ' {
+            let (u0, v0, u1, v1) = font.glyph_uv(ch)
+            c.glyphs.push(hemora.core.Item {
+                pos: math.Vec2.new(cx + cw * 0.5, c.height - (y + chh * 0.5)),
+                size: math.Vec2.new(cw, chh),
+                tex: TEX_FONT,
+                color,
+                u0,
+                v0,
+                u1,
+                v1,
+            })
+        }
+        cx += cw
+    }
+}
+
+pub fn Canvas.text(mut c: Canvas, font: Font, x: f32, y: f32, text: str, color: u32, scale: f32) {
+    c.text_max(font, x, y, text, color, scale, 1_000_000.0)
+}
+
+/// Concatenates quads then glyphs, which is already sorted by texture slot (0 then 1).
+pub fn Canvas.build(move c: Canvas) -> Vec<hemora.core.Item> {
+    for i in 0..c.glyphs.len() {
+        c.quads.push(c.glyphs[i])
+    }
+    c.quads
+}
+
+test "font glyph uv maps ascii cells into the atlas" {
+    let f = Font.default()
+    let (u0, v0, u1, v1) = f.glyph_uv(' ')
+    assert u0 == 0.0 && v0 == 0.0 && u1 == 0.0625 && v1 > 0.1666 && v1 < 0.1667
+    let (u0b, v0b, u1b, v1b) = f.glyph_uv('A')
+    let a: u8 = 'A'
+    let idx = a.to_u32() - 32u32
+    assert u0b == (idx % 16u32).to_f32() * 8.0 / 128.0
+    assert v0b == (idx / 16u32).to_f32() * 16.0 / 96.0
+    assert u1b - u0b == 0.0625 && v1b - v0b > 0.1666 && v1b - v0b < 0.1667
+    // unknown bytes fall back to '?'
+    let q = f.glyph_uv(0u8)
+    let a = f.glyph_uv('?')
+    assert q == a
+    assert f.text_width("HELLO", 1.0) == 40.0
+}
+
+test "canvas builds quads before glyphs in screen space" {
+    let f = Font.default()
+    let c = Canvas.new(100.0)
+    c.text(f, 10.0, 20.0, "AB", COL_TEXT, 1.0)
+    c.rect(0.0, 0.0, 50.0, 20.0, COL_PANEL)
+    let items = Canvas.build(move c)
+    assert items.len() == 3
+    assert items[0].tex == TEX_WHITE
+    assert items[0].pos.x == 25.0 && items[0].pos.y == 90.0
+    assert items[1].tex == TEX_FONT && items[2].tex == TEX_FONT
+    assert items[1].pos.x == 14.0 && items[1].pos.y == 72.0
+    assert items[1].u0 == 0.0625 && items[1].u1 == 0.125
+}

@@ -1,0 +1,525 @@
+namespace hemora.demo
+
+const ASSET_DIR: str = "examples/demo/assets"
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
+        run()?
+    }
+}
+
+priv fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let headless: bool = false
+    let mode3d: bool = false
+    let frame_limit: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless" {
+            headless = true
+        } else if a == "--3d" {
+            mode3d = true
+        } else if a == "--frames" && i + 1 < args.len() {
+            frame_limit = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 1
+        }
+        i += 1
+    }
+    if mode3d {
+        if headless {
+            run_3d_headless()?
+        } else {
+            run_3d_windowed(frame_limit)?
+        }
+        return
+    }
+    if headless {
+        run_headless()?
+        return
+    }
+    run_windowed(frame_limit)?
+}
+
+priv fn load_images() -> Option<Vec<hemora.core.Image>> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let names = ["circle.png", "diamond.png", "star.png", "ring.png"]
+    let out: Vec<hemora.core.Image> = []
+    for i in 0..4 {
+        let path = "${ASSET_DIR}/${names[i]}"
+        let bytes = std.sys.Fs.read(path)?
+        let img = hemora.core.decode_png(bytes.view_of()) catch {
+            hemora.core.PngError { message } => {
+                emit("hemora: ${names[i]}: ${message}\n")?
+                return .None
+            },
+        }
+        out.push(img)
+    }
+    .Some(out)
+}
+
+priv fn load_mesh(path: str) -> Option<hemora.core.Mesh> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8(bytes) catch {
+        _ => {
+            emit("hemora: ${path}: invalid UTF-8\n")?
+            return .None
+        },
+    }
+    let mesh = hemora.core.parse_obj(text) catch {
+        hemora.core.ObjError { message } => {
+            emit("hemora: ${path}: ${message}\n")?
+            return .None
+        },
+    }
+    .Some(mesh)
+}
+
+priv fn fallback_node_graph(node_idx: u64) -> hemora.script.Graph {
+    hemora.script.Builder.new().op(.Move { entity: node_idx, dx: 1.5, dy: 0.0 }).jump(0).build()
+}
+
+/// Node Code frontend: prefers the packed binary asset (`patrol.hgr`, produced by
+/// `hemora_editor --pack-graph`), then the editable JSON (`patrol.json`), and finally a
+/// built-in Code graph when neither asset exists.
+priv fn load_node_script(node_idx: u64) -> hemora.script.Graph needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let packed = std.sys.Fs.read("${ASSET_DIR}/patrol.hgr") catch {
+        _ => {
+            return load_json_node_script(node_idx)?
+        },
+    }
+    let g = hemora.script.decode_binary(packed.view_of()) catch {
+        hemora.script.GraphError { message } => {
+            emit("hemora: patrol.hgr: ${message}, falling back to JSON\n")?
+            return load_json_node_script(node_idx)?
+        },
+    }
+    g
+}
+
+priv fn load_json_node_script(node_idx: u64) -> hemora.script.Graph needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("${ASSET_DIR}/patrol.json") catch {
+        _ => {
+            emit("hemora: patrol.json missing, using built-in node graph\n")?
+            return fallback_node_graph(node_idx)
+        },
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => {
+            emit("hemora: patrol.json: invalid UTF-8\n")?
+            return fallback_node_graph(node_idx)
+        },
+    }
+    let g = std.json.decode<hemora.script.Graph>(text) catch {
+        _ => {
+            emit("hemora: patrol.json: invalid graph JSON\n")?
+            return fallback_node_graph(node_idx)
+        },
+    }
+    g
+}
+
+@overflow(wrap)
+priv fn build_scene() -> (hemora.core.World, Vec<hemora.core.Entity>) {
+    let w = hemora.core.World.new()
+    let spawned: Vec<hemora.core.Entity> = []
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    let palette = [0x22d3eeffu32, 0xff8a3dffu32, 0xff4f8bffu32, 0x3dffa8ffu32, 0xfacc15ffu32]
+    let i: u64 = 0
+    while i < 96 {
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let x = ((rng >> 33) % 280).to_f32() - 140.0
+        let y = ((rng >> 17) % 160).to_f32() - 80.0
+        let vx = ((rng >> 7) % 80).to_f32() - 40.0
+        let vy = ((rng >> 23) % 80).to_f32() - 40.0
+        let e = w.spawn(math.Vec2.new(x, y), math.Vec2.new(vx, vy))
+        let slot = i % 5
+        let _ = w.set_sprite(e, hemora.core.Sprite { size: math.Vec2.new(16.0, 16.0), tex: (i % 4).to_u32(), color: palette[slot] })
+        spawned.push(e)
+        i += 1
+    }
+    (w, spawned)
+}
+
+/// Spawns two scripted sprites: one driven by Code (Builder), one by Node Code (JSON graph).
+priv fn setup_scripts(mut w: hemora.core.World) -> (hemora.script.Graph, hemora.script.Graph) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let code_e = w.spawn_sprite(0.0, 50.0, 0.0, 0.0, 16.0, 1u32, 0xffffffff)
+    let node_e = w.spawn_sprite(0.0, -50.0, 0.0, 0.0, 16.0, 2u32, 0xffffffff)
+    let code_idx = hemora.core.Entity.index(code_e).to_u64()
+    let node_idx = hemora.core.Entity.index(node_e).to_u64()
+    let code_graph = hemora.script.Builder.new()
+        .op(.SetVel { entity: code_idx, vx: 30.0, vy: 12.0 })
+        .op(.SetColor { entity: code_idx, color: 0xffe066ff })
+        .jump(0)
+        .build()
+    let node_graph = load_node_script(node_idx)?
+    (code_graph, node_graph)
+}
+
+priv fn step_scene(mut w: hemora.core.World, dt: f32, code_graph: hemora.script.Graph, node_graph: hemora.script.Graph) {
+    w.step(dt)
+    w.bounce(math.Vec2.new(160.0, 90.0))
+    let _ = hemora.script.step(code_graph, mut w)
+    let _ = hemora.script.step(node_graph, mut w)
+}
+
+@overflow(wrap)
+priv fn scene3d_objects(cube: hemora.gpu.GpuMesh, pyramid: hemora.gpu.GpuMesh, angle: f32) -> Vec<hemora.gpu.MeshDraw> {
+    let objects: Vec<hemora.gpu.MeshDraw> = []
+    let spin = math.Mat4.mul(math.Mat4.from_rotation_y(angle), math.Mat4.from_rotation_x(angle * 0.7))
+    objects.push(hemora.gpu.MeshDraw { mesh: cube, model: spin, tint: math.Vec3.new(0.25, 0.65, 1.0) })
+    let py_model = math.Mat4.mul(math.Mat4.from_translation(math.Vec3.new(0.85, -0.1, -0.5)), math.Mat4.from_rotation_y(-angle))
+    objects.push(hemora.gpu.MeshDraw { mesh: pyramid, model: py_model, tint: math.Vec3.new(1.0, 0.55, 0.2) })
+    let small = math.Mat4.mul(math.Mat4.from_scale(math.Vec3.new(0.6, 0.6, 0.6)), math.Mat4.from_rotation_x(angle * 0.5))
+    let left = math.Mat4.mul(math.Mat4.from_translation(math.Vec3.new(-1.6, 0.0, 0.2)), small)
+    objects.push(hemora.gpu.MeshDraw { mesh: cube, model: left, tint: math.Vec3.new(0.3, 0.9, 0.5) })
+    objects
+}
+
+priv fn scene_light() -> hemora.core.DirectionalLight {
+    hemora.core.DirectionalLight {
+        dir: math.Vec3.new(-0.4, -1.0, -0.5),
+        color: math.Vec3.new(1.0, 0.95, 0.85),
+        intensity: 1.1,
+        ambient: math.Vec3.new(0.25, 0.28, 0.35),
+    }
+}
+
+@overflow(wrap)
+priv fn run_headless() needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let (w, spawned) = build_scene()
+    let _ = spawned
+    let (code_graph, node_graph) = setup_scripts(mut w)?
+    let step = hemora.core.FixedStep.new(1.0 / 60.0, 8)
+    let steps = step.advance(1.0)
+    let i: u64 = 0
+    while i < steps {
+        step_scene(mut w, 1.0 / 60.0, code_graph, node_graph)
+        i += 1
+    }
+    let items = w.draw_items()
+    hemora.core.sort_for_batching(mut items)
+    let cam = hemora.core.Camera.new(320.0, 180.0)
+    let gpu = match hemora.gpu.Gpu.init_headless() {
+        .Some(g) => g,
+        .None => {
+            emit("hemora: no GPU adapter (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let images = match load_images()? {
+        .Some(im) => im,
+        .None => {
+            gpu.close()
+            return
+        },
+    }
+    let textures: Vec<hemora.gpu.GpuTexture> = []
+    let upload_ok = for ti in 0..images.len() {
+        match gpu.create_texture(images[ti].rgba.view_of(), images[ti].width, images[ti].height) {
+            .Some(t) => textures.push(t),
+            .None => break false,
+        }
+    } else {
+        true
+    }
+    if !upload_ok {
+        for ti in 0..textures.len() {
+            textures[ti].close()
+        }
+        gpu.close()
+        emit("hemora: texture upload failed (${hemora.gpu.gpu_error()})\n")?
+        return
+    }
+    let tex_count = textures.len()
+    let pipeline = gpu.create_sprite_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
+    let pixels = gpu.render_offscreen(pipeline, cam, items.view_of(), textures.view_of(), 512, 288)
+    for ti in 0..tex_count {
+        textures[ti].close()
+    }
+    pipeline.close()
+    gpu.close()
+    match pixels {
+        .Some(px) => {
+            std.sys.Fs.make_dir_all("out")?
+            write_ppm_rgba("out/hemora_demo.ppm", px.view_of(), 512, 288)?
+            emit("hemora: headless render wrote out/hemora_demo.ppm (512x288, ${items.len()} sprites, $tex_count textures, scripts=2)\n")?
+        },
+        .None => emit("hemora: offscreen render failed (${hemora.gpu.gpu_error()})\n")?,
+    }
+}
+
+@overflow(wrap)
+priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let (w, spawned) = build_scene()
+    let (code_graph, node_graph) = setup_scripts(mut w)?
+    if !hemora.sdl.init() {
+        emit("hemora: SDL init failed\n")?
+        return
+    }
+    let win = match hemora.sdl.create_window(c"Hemora Engine Demo", 640, 360) {
+        .Some(w) => w,
+        .None => {
+            emit("hemora: could not create window\n")?
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let handles = match hemora.sdl.x11_handles(win) {
+        .Some(h) => h,
+        .None => {
+            emit("hemora: window is not X11\n")?
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let r = match hemora.gpu.Renderer.create_x11(handles.0, handles.1, 640, 360) {
+        .Some(r) => r,
+        .None => {
+            emit("hemora: could not open a GPU surface (${hemora.gpu.gpu_error()})\n")?
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let images = match load_images() catch {
+        std.sys.IoError { .. } => {
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    } {
+        .Some(im) => im,
+        .None => {
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let textures: Vec<hemora.gpu.GpuTexture> = []
+    let upload_ok = for ti in 0..images.len() {
+        match r.create_texture(images[ti].rgba.view_of(), images[ti].width, images[ti].height) {
+            .Some(t) => textures.push(t),
+            .None => break false,
+        }
+    } else {
+        true
+    }
+    if !upload_ok {
+        for ti in 0..textures.len() {
+            textures[ti].close()
+        }
+        r.close()
+        hemora.sdl.destroy_window(win)
+        hemora.sdl.quit()
+        emit("hemora: texture upload failed (${hemora.gpu.gpu_error()})\n")?
+        return
+    }
+    let tex_count = textures.len()
+    let audio = hemora.sdl.AudioDevice.open()
+    match audio {
+        .Some(a) => {
+            let _ = a.play(hemora.core.arpeggio(44100, 8).view_of())
+        },
+        .None => (),
+    }
+    let step = hemora.core.FixedStep.new(1.0 / 60.0, 8)
+    let cam = hemora.core.Camera.new(320.0, 180.0)
+    let t0 = std.perf.now_ns()
+    let last = t0
+    let open: bool = true
+    let frame: u64 = 0
+    let last_vis: u64 = 0
+    let last_batches: u64 = 0
+    while open && (frame_limit == 0 || frame < frame_limit) {
+        open = hemora.sdl.pump_events()
+        if !open { break }
+        let now = std.perf.now_ns()
+        let dt = (now - last).to_f64() / 1_000_000_000.0
+        last = now
+        let steps = step.advance(dt)
+        let s: u64 = 0
+        while s < steps {
+            step_scene(mut w, 1.0 / 60.0, code_graph, node_graph)
+            s += 1
+        }
+        let input = hemora.sdl.Input.poll()
+        if hemora.sdl.key_down(hemora.sdl.KEY_ESCAPE) { break }
+        if hemora.sdl.key_down(hemora.sdl.KEY_SPACE) {
+            let mw = cam.screen_to_world(input.mouse_x, input.mouse_y, r.width.to_f32(), r.height.to_f32())
+            let e = w.spawn(mw, math.Vec2.new(30.0, 20.0))
+            let _ = w.set_sprite(e, hemora.core.Sprite { size: math.Vec2.new(20.0, 20.0), tex: 0u32, color: 0xffe066ffu32 })
+            spawned.push(e)
+        }
+        if hemora.sdl.key_down(hemora.sdl.KEY_R) && spawned.len() > 0 {
+            let last_idx = spawned.len() - 1
+            let e = spawned[last_idx]
+            spawned.truncate(last_idx)
+            let _ = w.despawn(e)
+        }
+        let items = w.draw_items()
+        hemora.core.sort_for_batching(mut items)
+        last_vis = hemora.core.visible_count(cam, items.view_of())
+        last_batches = hemora.core.batch_count(items.view_of())
+        let _ = r.draw(cam, items.view_of(), textures.view_of())
+        frame += 1
+    }
+    let elapsed = std.perf.now_ns() - t0
+    let fps = if elapsed > 0 { frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64() } else { 0.0 }
+    for ti in 0..tex_count {
+        textures[ti].close()
+    }
+    r.close()
+    match audio {
+        .Some(a) => a.close(),
+        .None => (),
+    }
+    hemora.sdl.destroy_window(win)
+    hemora.sdl.quit()
+    emit("hemora: ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) entities=${w.count_alive()} visible=$last_vis batches=$last_batches alpha=${step.alpha()} textures=$tex_count scripts=2\n")?
+}
+
+@overflow(wrap)
+priv fn run_3d_headless() needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let cube_mesh = match load_mesh("${ASSET_DIR}/cube.obj")? {
+        .Some(m) => m,
+        .None => return,
+    }
+    let pyramid_mesh = match load_mesh("${ASSET_DIR}/pyramid.obj")? {
+        .Some(m) => m,
+        .None => return,
+    }
+    let gpu = match hemora.gpu.Gpu.init_headless() {
+        .Some(g) => g,
+        .None => {
+            emit("hemora: no GPU adapter (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let cube = match gpu.create_mesh(cube_mesh) {
+        .Some(m) => m,
+        .None => {
+            gpu.close()
+            emit("hemora: mesh upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let pyramid = match gpu.create_mesh(pyramid_mesh) {
+        .Some(m) => m,
+        .None => {
+            cube.close()
+            gpu.close()
+            emit("hemora: mesh upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let pipeline = gpu.create_mesh_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
+    let cam = hemora.core.Camera3D.new(math.Vec3.new(0.0, 1.5, 4.6), math.Vec3.new(0.0, 0.0, 0.0), 512.0 / 288.0)
+    let light = scene_light()
+    let objects = scene3d_objects(cube, pyramid, 0.6)
+    let pixels = gpu.render_meshes_offscreen(pipeline, cam, light, objects.view_of(), 512, 288)
+    cube.close()
+    pyramid.close()
+    pipeline.close()
+    gpu.close()
+    match pixels {
+        .Some(px) => {
+            std.sys.Fs.make_dir_all("out")?
+            write_ppm_rgba("out/hemora_3d.ppm", px.view_of(), 512, 288)?
+            emit("hemora: 3D render wrote out/hemora_3d.ppm (512x288, 3 meshes)\n")?
+        },
+        .None => emit("hemora: 3D render failed (${hemora.gpu.gpu_error()})\n")?,
+    }
+}
+
+@overflow(wrap)
+priv fn run_3d_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let cube_mesh = match load_mesh("${ASSET_DIR}/cube.obj")? {
+        .Some(m) => m,
+        .None => return,
+    }
+    let pyramid_mesh = match load_mesh("${ASSET_DIR}/pyramid.obj")? {
+        .Some(m) => m,
+        .None => return,
+    }
+    if !hemora.sdl.init() {
+        emit("hemora: SDL init failed\n")?
+        return
+    }
+    let win = match hemora.sdl.create_window(c"Hemora 3D Demo", 640, 360) {
+        .Some(w) => w,
+        .None => {
+            emit("hemora: could not create window\n")?
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let handles = match hemora.sdl.x11_handles(win) {
+        .Some(h) => h,
+        .None => {
+            emit("hemora: window is not X11\n")?
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let r = match hemora.gpu.Renderer.create_x11(handles.0, handles.1, 640, 360) {
+        .Some(r) => r,
+        .None => {
+            emit("hemora: could not open a GPU surface (${hemora.gpu.gpu_error()})\n")?
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let cube = match r.create_mesh(cube_mesh) {
+        .Some(m) => m,
+        .None => {
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            emit("hemora: mesh upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let pyramid = match r.create_mesh(pyramid_mesh) {
+        .Some(m) => m,
+        .None => {
+            cube.close()
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            emit("hemora: mesh upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let cam = hemora.core.Camera3D.new(math.Vec3.new(0.0, 1.5, 4.6), math.Vec3.new(0.0, 0.0, 0.0), 640.0 / 360.0)
+    let light = scene_light()
+    let t0 = std.perf.now_ns()
+    let open: bool = true
+    let frame: u64 = 0
+    while open && (frame_limit == 0 || frame < frame_limit) {
+        open = hemora.sdl.pump_events()
+        if !open { break }
+        if hemora.sdl.key_down(hemora.sdl.KEY_ESCAPE) { break }
+        let angle = frame.to_f32() * 0.03
+        let objects = scene3d_objects(cube, pyramid, angle)
+        let _ = r.draw_meshes(cam, light, objects.view_of())
+        frame += 1
+    }
+    let elapsed = std.perf.now_ns() - t0
+    let fps = if elapsed > 0 { frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64() } else { 0.0 }
+    cube.close()
+    pyramid.close()
+    r.close()
+    hemora.sdl.destroy_window(win)
+    hemora.sdl.quit()
+    emit("hemora: 3D ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) meshes=3\n")?
+}

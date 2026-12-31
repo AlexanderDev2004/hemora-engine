@@ -1,0 +1,275 @@
+namespace hemora.core
+
+/// 2D camera: maps world units to normalized device coordinates (-1..1, y up).
+@derive(Copy)
+pub struct Camera {
+    pub center: math.Vec2
+    pub zoom: f32
+    pub view_w: f32
+    pub view_h: f32
+}
+
+pub fn Camera.new(view_w: f32, view_h: f32) -> Camera {
+    Camera { center: math.Vec2.ZERO, zoom: 1.0, view_w, view_h }
+}
+
+pub fn Camera.to_ndc(c: Camera, p: math.Vec2) -> math.Vec2 {
+    let dx = (p.x - c.center.x) * c.zoom
+    let dy = (p.y - c.center.y) * c.zoom
+    math.Vec2.new(dx / (c.view_w * 0.5), dy / (c.view_h * 0.5))
+}
+
+/// Camera for UI drawing in screen pixels: `view_w` x `view_h` pixels with a top-left origin
+/// when items use `pos.y = view_h - screen_y`.
+pub fn Camera.pixels(view_w: f32, view_h: f32) -> Camera {
+    Camera { center: math.Vec2.new(view_w * 0.5, view_h * 0.5), zoom: 1.0, view_w, view_h }
+}
+
+/// Half-extents of the visible world rectangle.
+pub fn Camera.half_extents(c: Camera) -> math.Vec2 {
+    math.Vec2.new(c.view_w * 0.5 / c.zoom, c.view_h * 0.5 / c.zoom)
+}
+
+/// Screen pixel position inside the window to a world position.
+pub fn Camera.screen_to_world(c: Camera, sx: f32, sy: f32, window_w: f32, window_h: f32) -> math.Vec2 {
+    let h = c.half_extents()
+    let nx = (sx / window_w) * 2.0 - 1.0
+    let ny = 1.0 - (sy / window_h) * 2.0
+    math.Vec2.new(c.center.x + nx * h.x, c.center.y + ny * h.y)
+}
+
+/// A drawable sprite in world units. `color` is 0xRRGGBBAA.
+/// `u0..v1` select a sub-rectangle of the texture (defaults to the whole image),
+/// which lets one atlas texture serve many glyphs or sprite-sheet frames.
+@derive(Copy)
+pub struct Item {
+    pub pos: math.Vec2
+    pub size: math.Vec2
+    pub tex: u32
+    pub color: u32
+    pub u0: f32 = 0.0
+    pub v0: f32 = 0.0
+    pub u1: f32 = 1.0
+    pub v1: f32 = 1.0
+}
+
+/// Axis-aligned rectangle in pixels with a top-left origin, used for viewports and UI layout.
+@derive(Copy)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn Rect.contains(r: Rect, px: f32, py: f32) -> bool {
+    px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+pub fn visible(c: Camera, it: Item) -> bool {
+    let h = c.half_extents()
+    let min_x = c.center.x - h.x
+    let max_x = c.center.x + h.x
+    let min_y = c.center.y - h.y
+    let max_y = c.center.y + h.y
+    let hw = it.size.x * 0.5
+    let hh = it.size.y * 0.5
+    let right = it.pos.x + hw >= min_x
+    let left = it.pos.x - hw <= max_x
+    let top = it.pos.y + hh >= min_y
+    let bottom = it.pos.y - hh <= max_y
+    right && left && top && bottom
+}
+
+/// Sorts by texture so equal textures form one draw batch.
+pub fn sort_for_batching(mut items: Vec<Item>) {
+    std.sort.sort_by_key(mut items.view_of_mut(), { it => it.tex })
+}
+
+/// A contiguous run of vertices sharing one texture slot.
+@derive(Copy)
+pub struct Batch {
+    pub tex: u32
+    pub first_vertex: u64
+    pub vertex_count: u64
+}
+
+/// Splits a texture-sorted item list into contiguous draw batches (6 vertices per item).
+pub fn batch_ranges(items: [Item]) -> Vec<Batch> {
+    let out: Vec<Batch> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let tex = items[i].tex
+        let start = i
+        while i < items.len() && items[i].tex == tex {
+            i += 1
+        }
+        let count = i - start
+        out.push(Batch { tex, first_vertex: start * 6, vertex_count: count * 6 })
+    }
+    out
+}
+
+/// Counts runs of equal `tex` after sorting.
+pub fn batch_count(items: [Item]) -> u64 {
+    batch_ranges(items).len()
+}
+
+pub fn visible_count(c: Camera, items: [Item]) -> u64 {
+    let n: u64 = 0
+    for i in 0..items.len() {
+        if visible(c, items[i]) { n += 1 }
+    }
+    n
+}
+
+/// Sprite vertex: NDC position, texture UV, and RGBA tint (32 bytes, matches VERTEX_STRIDE).
+@repr(C)
+@derive(Copy)
+pub struct SpriteVertex {
+    pub x: f32
+    pub y: f32
+    pub u: f32
+    pub v: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub const VERTEX_STRIDE: u64 = 32u64
+
+pub fn build_vertices(cam: Camera, items: [Item]) -> Vec<SpriteVertex> {
+    let out = Vec.with_capacity<SpriteVertex>(items.len() * 6)
+    for i in 0..items.len() {
+        let it = items[i]
+        let hw = it.size.x * 0.5
+        let hh = it.size.y * 0.5
+        let p0 = cam.to_ndc(math.Vec2.new(it.pos.x - hw, it.pos.y - hh))
+        let p1 = cam.to_ndc(math.Vec2.new(it.pos.x + hw, it.pos.y - hh))
+        let p2 = cam.to_ndc(math.Vec2.new(it.pos.x + hw, it.pos.y + hh))
+        let p3 = cam.to_ndc(math.Vec2.new(it.pos.x - hw, it.pos.y + hh))
+        let r = ((it.color >> 24) & 0xFF).to_f32() / 255.0
+        let g = ((it.color >> 16) & 0xFF).to_f32() / 255.0
+        let b = ((it.color >> 8) & 0xFF).to_f32() / 255.0
+        let a = (it.color & 0xFF).to_f32() / 255.0
+        let u0 = it.u0
+        let v0 = it.v0
+        let u1 = it.u1
+        let v1 = it.v1
+        push_vertex(mut out, p0, u0, v1, r, g, b, a)
+        push_vertex(mut out, p1, u1, v1, r, g, b, a)
+        push_vertex(mut out, p2, u1, v0, r, g, b, a)
+        push_vertex(mut out, p0, u0, v1, r, g, b, a)
+        push_vertex(mut out, p2, u1, v0, r, g, b, a)
+        push_vertex(mut out, p3, u0, v0, r, g, b, a)
+    }
+    out
+}
+
+priv fn push_vertex(mut out: Vec<SpriteVertex>, p: math.Vec2, u: f32, v: f32, r: f32, g: f32, b: f32, a: f32) {
+    out.push(SpriteVertex { x: p.x, y: p.y, u, v, r, g, b, a })
+}
+
+/// WGSL sprite shader: textured quad with per-vertex RGBA tint.
+pub const SPRITE_WGSL: str = """
+@group(0) @binding(0) var sprite_tex: texture_2d<f32>;
+@group(0) @binding(1) var sprite_sampler: sampler;
+
+struct VsOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) color: vec4f,
+}
+
+@vertex
+fn vs_main(@location(0) pos: vec2f, @location(1) uv: vec2f, @location(2) color: vec4f) -> VsOut {
+  var out: VsOut;
+  out.pos = vec4f(pos, 0.0, 1.0);
+  out.uv = uv;
+  out.color = color;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+  return textureSample(sprite_tex, sprite_sampler, in.uv) * in.color;
+}
+"""
+
+test "camera maps world to ndc and screen to world" {
+    let c = Camera.new(320.0, 180.0)
+    let p = c.to_ndc(math.Vec2.new(160.0, 90.0))
+    assert p.x == 1.0 && p.y == 1.0
+    let q = c.to_ndc(math.Vec2.new(-160.0, -90.0))
+    assert q.x == -1.0 && q.y == -1.0
+    let w = c.screen_to_world(0.0, 0.0, 640.0, 360.0)
+    assert w.x == -160.0 && w.y == 90.0
+    let w2 = c.screen_to_world(640.0, 360.0, 640.0, 360.0)
+    assert w2.x == 160.0 && w2.y == -90.0
+}
+
+test "batching groups by texture and culling counts visible items" {
+    let c = Camera.new(100.0, 100.0)
+    let items: Vec<Item> = []
+    items.push(Item { pos: math.Vec2.new(0.0, 0.0), size: math.Vec2.new(10.0, 10.0), tex: 2, color: 0 })
+    items.push(Item { pos: math.Vec2.new(40.0, 40.0), size: math.Vec2.new(10.0, 10.0), tex: 1, color: 0 })
+    items.push(Item { pos: math.Vec2.new(200.0, 0.0), size: math.Vec2.new(10.0, 10.0), tex: 2, color: 0 })
+    items.push(Item { pos: math.Vec2.new(-10.0, 10.0), size: math.Vec2.new(10.0, 10.0), tex: 1, color: 0 })
+    assert batch_count(items.view_of()) == 4
+    sort_for_batching(mut items)
+    assert batch_count(items.view_of()) == 2
+    assert items[0].tex == 1 && items[3].tex == 2
+    assert visible_count(c, items.view_of()) == 3
+}
+
+test "sprite vertices map world space to ndc, uv, and rgba" {
+    let cam = Camera.new(320.0, 180.0)
+    let items = [Item { pos: math.Vec2.new(0.0, 0.0), size: math.Vec2.new(160.0, 90.0), tex: 0u32, color: 0xFF3366CCu32 }]
+    let vs = build_vertices(cam, items)
+    assert vs.len() == 6
+    assert vs[0].x == -0.5 && vs[0].y == -0.5
+    assert vs[2].x == 0.5 && vs[2].y == 0.5
+    assert vs[0].u == 0.0 && vs[0].v == 1.0
+    assert vs[2].u == 1.0 && vs[2].v == 0.0
+    assert vs[0].r > 0.99 && vs[0].g > 0.19 && vs[0].g < 0.21
+    assert vs[0].a > 0.79 && vs[0].a < 0.81
+    assert std.mem.size_of<SpriteVertex>() == 32
+}
+
+test "batch ranges split sorted items by texture" {
+    let items: Vec<Item> = []
+    items.push(Item { pos: math.Vec2.ZERO, size: math.Vec2.ONE, tex: 1u32, color: 0 })
+    items.push(Item { pos: math.Vec2.ZERO, size: math.Vec2.ONE, tex: 1u32, color: 0 })
+    items.push(Item { pos: math.Vec2.ZERO, size: math.Vec2.ONE, tex: 3u32, color: 0 })
+    let bs = batch_ranges(items.view_of())
+    assert bs.len() == 2
+    assert bs[0].tex == 1 && bs[0].first_vertex == 0 && bs[0].vertex_count == 12
+    assert bs[1].tex == 3 && bs[1].first_vertex == 12 && bs[1].vertex_count == 6
+}
+
+test "item uv sub-rect maps atlas pixels to quad corners" {
+    let cam = Camera.new(100.0, 100.0)
+    let items = [Item {
+        pos: math.Vec2.ZERO,
+        size: math.Vec2.new(10.0, 10.0),
+        tex: 0u32,
+        color: 0xFFFFFFFFu32,
+        u0: 0.25,
+        v0: 0.5,
+        u1: 0.5,
+        v1: 0.75,
+    }]
+    let vs = build_vertices(cam, items)
+    assert vs[0].u == 0.25 && vs[0].v == 0.75
+    assert vs[1].u == 0.5 && vs[1].v == 0.75
+    assert vs[2].u == 0.5 && vs[2].v == 0.5
+    assert vs[5].u == 0.25 && vs[5].v == 0.5
+    let r = Rect.new(10.0, 20.0, 30.0, 40.0)
+    assert Rect.contains(r, 10.0, 20.0) && Rect.contains(r, 39.0, 59.0)
+    assert !Rect.contains(r, 40.0, 20.0) && !Rect.contains(r, 10.0, 60.0)
+}

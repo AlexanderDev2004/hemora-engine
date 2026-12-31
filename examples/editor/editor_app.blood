@@ -1,0 +1,1128 @@
+namespace hemora.editorapp
+
+const ASSET_DIR: str = "examples/editor/assets"
+const GRAPH_PATH: str = "examples/demo/assets/patrol.json"
+const GRAPH_NAME: str = "patrol.json"
+const WIDTH: u32 = 1280u32
+const HEIGHT: u32 = 720u32
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
+        run()?
+    }
+}
+
+priv fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let headless = false
+    let selftest = false
+    let play = false
+    let play2d = false
+    let pack_in: str = ""
+    let pack_out: str = ""
+    let frame_limit: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless" {
+            headless = true
+        } else if a == "--selftest" {
+            selftest = true
+        } else if a == "--play" {
+            play = true
+        } else if a == "--play2d" {
+            play = true
+            play2d = true
+        } else if a == "--pack-graph" && i + 2 < args.len() {
+            pack_in = args[i + 1]
+            pack_out = args[i + 2]
+            i += 2
+        } else if a == "--frames" && i + 1 < args.len() {
+            frame_limit = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 1
+        }
+        i += 1
+    }
+    if pack_in.len() > 0u64 {
+        pack_graph(pack_in, pack_out)?
+        return
+    }
+    if selftest {
+        run_selftest()?
+        return
+    }
+    if headless {
+        run_headless(play, play2d)?
+        return
+    }
+    run_windowed(frame_limit, play, play2d)?
+}
+
+// ---- Asset loading (CPU side) ----
+
+priv fn default_graph() -> hemora.script.Graph {
+    hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .jump(0)
+        .build()
+}
+
+priv fn load_graph() -> hemora.script.Graph needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(GRAPH_PATH) catch {
+        _ => {
+            emit("editor: ${GRAPH_PATH} missing, using built-in graph\n")?
+            return default_graph()
+        },
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => {
+            emit("editor: ${GRAPH_PATH}: invalid UTF-8\n")?
+            return default_graph()
+        },
+    }
+    let g = std.json.decode<hemora.script.Graph>(text) catch {
+        _ => {
+            emit("editor: ${GRAPH_PATH}: invalid graph JSON\n")?
+            return default_graph()
+        },
+    }
+    g
+}
+
+priv fn load_font_image() -> Option<hemora.core.Image> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("${ASSET_DIR}/font.png") catch {
+        _ => {
+            emit("editor: ${ASSET_DIR}/font.png missing (run scripts/gen_font_atlas.sh)\n")?
+            return .None
+        },
+    }
+    let img = hemora.core.decode_png(bytes.view_of()) catch {
+        hemora.core.PngError { message } => {
+            emit("editor: font.png: ${message}\n")?
+            return .None
+        },
+    }
+    .Some(img)
+}
+
+priv fn load_gltf() -> Option<hemora.core.GltfAsset> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("${ASSET_DIR}/crate.glb") catch {
+        _ => {
+            emit("editor: ${ASSET_DIR}/crate.glb missing (run scripts/gen_crate_glb.py)\n")?
+            return .None
+        },
+    }
+    let asset = hemora.core.parse_glb(bytes.view_of()) catch {
+        hemora.core.GltfError { message } => {
+            emit("editor: crate.glb: ${message}\n")?
+            return .None
+        },
+    }
+    .Some(asset)
+}
+
+priv fn load_preview_images() -> Option<Vec<hemora.core.Image>> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let names = ["circle.png", "diamond.png", "star.png", "ring.png"]
+    let out: Vec<hemora.core.Image> = []
+    for i in 0..4u64 {
+        let path = "examples/demo/assets/${names[i]}"
+        let bytes = std.sys.Fs.read(path) catch {
+            _ => {
+                emit("editor: ${path} missing\n")?
+                return .None
+            },
+        }
+        let img = hemora.core.decode_png(bytes.view_of()) catch {
+            hemora.core.PngError { message } => {
+                emit("editor: ${names[i]}: ${message}\n")?
+                return .None
+            },
+        }
+        out.push(img)
+    }
+    .Some(out)
+}
+
+// ---- GPU scene upload ----
+
+struct SceneGpu {
+    mesh: hemora.gpu.GpuMesh
+    base: Option<hemora.gpu.GpuTexture>
+    normal: Option<hemora.gpu.GpuTexture>
+    textures: Vec<hemora.gpu.GpuTexture>
+    objects: Vec<hemora.editor.SceneObject>
+    material_name: str
+    vertex_count: u64
+    triangle_count: u64
+}
+
+priv fn upload_scene(gpu: hemora.gpu.Gpu, gltf: hemora.core.GltfAsset) -> Option<SceneGpu> needs { std.sys.Stdio, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    if gltf.images.len() == 0u64 || gltf.primitives.len() == 0u64 || gltf.nodes.len() == 0u64 {
+        emit("editor: crate.glb has no mesh or textures\n")?
+        return .None
+    }
+    let textures: Vec<hemora.gpu.GpuTexture> = []
+    for i in 0..gltf.images.len() {
+        let img = gltf.images[i]
+        match gpu.create_texture(img.rgba.view_of(), img.width, img.height) {
+            .Some(t) => textures.push(t),
+            .None => {
+                for j in 0..textures.len() { textures[j].close() }
+                emit("editor: texture upload failed (${hemora.gpu.gpu_error()})\n")?
+                return .None
+            },
+        }
+    }
+    let node_idx: u64 = 0u64
+    let prim_idx: u64 = 0u64
+    let found = for i in 0..gltf.nodes.len() {
+        if gltf.nodes[i].primitives.len() > 0u64 {
+            node_idx = i
+            prim_idx = gltf.nodes[i].primitives[0]
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        for j in 0..textures.len() { textures[j].close() }
+        emit("editor: crate.glb has no drawable node\n")?
+        return .None
+    }
+    let mesh = match gpu.create_mesh(gltf.primitives[prim_idx].mesh) {
+        .Some(m) => m,
+        .None => {
+            for j in 0..textures.len() { textures[j].close() }
+            emit("editor: mesh upload failed (${hemora.gpu.gpu_error()})\n")?
+            return .None
+        },
+    }
+    let base: Option<hemora.gpu.GpuTexture> = .None
+    let normal: Option<hemora.gpu.GpuTexture> = .None
+    let mat_name: str = "untextured"
+    let mat_idx = gltf.primitives[prim_idx].material
+    if mat_idx >= 0i64 && mat_idx.to_u64() < gltf.materials.len() {
+        let mat = gltf.materials[mat_idx.to_u64()]
+        mat_name = mat.name.clone()
+        if mat.base_tex >= 0i64 && mat.base_tex.to_u64() < gltf.textures.len() {
+            let image = gltf.textures[mat.base_tex.to_u64()].image
+            if image < textures.len() { base = .Some(textures[image]) }
+        }
+        if mat.normal_tex >= 0i64 && mat.normal_tex.to_u64() < gltf.textures.len() {
+            let image = gltf.textures[mat.normal_tex.to_u64()].image
+            if image < textures.len() { normal = .Some(textures[image]) }
+        }
+    }
+    let verts = gltf.primitives[prim_idx].mesh.vertices.len()
+    let tris = gltf.primitives[prim_idx].mesh.indices.len() / 3u64
+    let node_name = gltf.nodes[node_idx].name.clone()
+    let objects: Vec<hemora.editor.SceneObject> = []
+    objects.push(hemora.editor.SceneObject {
+        name: node_name,
+        kind: "glTF Mesh",
+        detail: "crate.glb",
+        detail2: "${verts}v ${tris}t - ${mat_name}",
+    })
+    objects.push(hemora.editor.SceneObject {
+        name: "Sun",
+        kind: "Light",
+        detail: "dir -0.5 -1.0 -0.6",
+        detail2: "intensity 1.15 - ambient 0.22",
+    })
+    objects.push(hemora.editor.SceneObject {
+        name: "Camera",
+        kind: "Camera3D",
+        detail: "eye 2.6 2.0 3.2",
+        detail2: "fov 60 - target origin",
+    })
+    .Some(SceneGpu {
+        mesh,
+        base,
+        normal,
+        textures,
+        objects,
+        material_name: mat_name,
+        vertex_count: verts,
+        triangle_count: tris,
+    })
+}
+
+priv fn upload_preview_textures(gpu: hemora.gpu.Gpu, images: Vec<hemora.core.Image>) -> Option<Vec<hemora.gpu.GpuTexture>> needs { std.sys.Stdio, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let textures: Vec<hemora.gpu.GpuTexture> = []
+    for i in 0..images.len() {
+        let img = images[i]
+        match gpu.create_texture(img.rgba.view_of(), img.width, img.height) {
+            .Some(t) => textures.push(t),
+            .None => {
+                for j in 0..textures.len() { textures[j].close() }
+                emit("editor: preview texture upload failed (${hemora.gpu.gpu_error()})\n")?
+                return .None
+            },
+        }
+    }
+    .Some(textures)
+}
+
+@derive(Copy)
+struct ExtraMeshes {
+    cube: hemora.gpu.GpuMesh
+    pyramid: hemora.gpu.GpuMesh
+}
+
+priv fn load_obj_mesh(path: str) -> Option<hemora.core.Mesh> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => {
+            emit("editor: ${path} missing\n")?
+            return .None
+        },
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => {
+            emit("editor: ${path}: invalid UTF-8\n")?
+            return .None
+        },
+    }
+    let mesh = hemora.core.parse_obj(text) catch {
+        hemora.core.ObjError { message } => {
+            emit("editor: ${path}: ${message}\n")?
+            return .None
+        },
+    }
+    .Some(mesh)
+}
+
+priv fn upload_extra_meshes(gpu: hemora.gpu.Gpu) -> Option<ExtraMeshes> needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let cube_mesh = match load_obj_mesh("examples/demo/assets/cube.obj")? {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let cube = match gpu.create_mesh(cube_mesh) {
+        .Some(m) => m,
+        .None => {
+            emit("editor: cube mesh upload failed (${hemora.gpu.gpu_error()})\n")?
+            return .None
+        },
+    }
+    let pyramid_mesh = match (load_obj_mesh("examples/demo/assets/pyramid.obj") catch { std.sys.IoError { .. } => .None }) {
+        .Some(m) => m,
+        .None => {
+            cube.close()
+            return .None
+        },
+    }
+    let pyramid = match gpu.create_mesh(pyramid_mesh) {
+        .Some(m) => m,
+        .None => {
+            cube.close()
+            emit("editor: pyramid mesh upload failed (${hemora.gpu.gpu_error()})\n")?
+            return .None
+        },
+    }
+    .Some(ExtraMeshes { cube, pyramid })
+}
+
+// ---- Scene constants ----
+
+priv fn scene_light() -> hemora.core.DirectionalLight {
+    hemora.core.DirectionalLight {
+        dir: math.Vec3.new(-0.5, -1.0, -0.6),
+        color: math.Vec3.new(1.0, 0.96, 0.9),
+        intensity: 1.15,
+        ambient: math.Vec3.new(0.22, 0.25, 0.32),
+    }
+}
+
+priv fn scene_camera(aspect: f32) -> hemora.core.Camera3D {
+    hemora.core.Camera3D.new(math.Vec3.new(2.6, 2.0, 3.2), math.Vec3.new(0.0, 0.0, 0.0), aspect)
+}
+
+priv fn scene_draws(
+    mesh: hemora.gpu.GpuMesh,
+    base: Option<hemora.gpu.GpuTexture>,
+    normal: Option<hemora.gpu.GpuTexture>,
+    angle: f32,
+) -> Vec<hemora.gpu.MeshDraw> {
+    let draws: Vec<hemora.gpu.MeshDraw> = []
+    let spin = math.Mat4.mul(math.Mat4.from_rotation_y(angle), math.Mat4.from_rotation_x(0.28))
+    let b: Option<hemora.gpu.GpuTexture> = match base { .Some(t) => .Some(t), .None => .None }
+    let n: Option<hemora.gpu.GpuTexture> = match normal { .Some(t) => .Some(t), .None => .None }
+    draws.push(hemora.gpu.MeshDraw {
+        mesh,
+        model: spin,
+        tint: math.Vec3.new(1.0, 1.0, 1.0),
+        base: b,
+        normal: n,
+        normal_scale: 1.0,
+    })
+    draws
+}
+
+/// Builds `MeshDraw` instances for the 3D play preview from `Preview3D.models`:
+/// crate actors use the textured crate mesh, cube/pyramid actors use the OBJ meshes.
+priv fn preview3d_draws(
+    e: hemora.editor.Editor,
+    crate_mesh: hemora.gpu.GpuMesh,
+    cube_mesh: hemora.gpu.GpuMesh,
+    pyramid_mesh: hemora.gpu.GpuMesh,
+    base: Option<hemora.gpu.GpuTexture>,
+    normal: Option<hemora.gpu.GpuTexture>,
+) -> Vec<hemora.gpu.MeshDraw> {
+    let draws: Vec<hemora.gpu.MeshDraw> = []
+    let models = hemora.editor.Preview3D.models(e.preview3d)
+    for i in 0..models.len() {
+        let (model, tint) = models[i]
+        let kind = e.preview3d.actors[i].kind
+        let mesh = if kind == hemora.editor.ACTOR_CUBE {
+            cube_mesh
+        } else if kind == hemora.editor.ACTOR_PYRAMID {
+            pyramid_mesh
+        } else {
+            crate_mesh
+        }
+        let b: Option<hemora.gpu.GpuTexture> = if kind == hemora.editor.ACTOR_CRATE {
+            match base { .Some(t) => .Some(t), .None => .None }
+        } else {
+            .None
+        }
+        let n: Option<hemora.gpu.GpuTexture> = if kind == hemora.editor.ACTOR_CRATE {
+            match normal { .Some(t) => .Some(t), .None => .None }
+        } else {
+            .None
+        }
+        draws.push(hemora.gpu.MeshDraw {
+            mesh,
+            model,
+            tint,
+            base: b,
+            normal: n,
+            normal_scale: 1.0,
+        })
+    }
+    draws
+}
+
+// ---- Save ----
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b))?
+}
+
+/// Writes the editor's graph JSON to its path (used by the Save button and selftest).
+priv fn save_graph(editor: hemora.editor.Editor) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let json = hemora.editor.Editor.graph_json(editor)
+    let text = "${json}\n"
+    let ok = try {
+        write_text(editor.graph_path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        emit("editor: could not write ${editor.graph_path}\n")?
+    }
+    ok
+}
+
+/// Converts a Node Code graph JSON file into the compact binary asset format (`HGR1`).
+/// Games ship the packed file so script data is not plain readable JSON; the editor still
+/// works with JSON.
+priv fn pack_graph(in_path: str, out_path: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(in_path)?
+    let text = std.text.from_utf8(bytes) catch {
+        _ => {
+            emit("editor: ${in_path}: invalid UTF-8\n")?
+            return
+        },
+    }
+    let graph = std.json.decode<hemora.script.Graph>(text) catch {
+        _ => {
+            emit("editor: ${in_path}: invalid graph JSON\n")?
+            return
+        },
+    }
+    let packed = hemora.script.encode_binary(graph)
+    let size = packed.len()
+    std.sys.Fs.write(out_path, packed)?
+    emit("editor: packed ${graph.nodes.len()} nodes -> ${out_path} (${size} bytes)\n")?
+}
+
+// ---- Selftest: scripted clicks through the real editor input + save path ----
+
+priv fn run_selftest() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("out")?
+    let graph = load_graph()?
+    let objects: Vec<hemora.editor.SceneObject> = []
+    objects.push(hemora.editor.SceneObject {
+        name: "Crate",
+        kind: "glTF Mesh",
+        detail: "crate.glb",
+        detail2: "24v 12t - CrateWood",
+    })
+    let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, "out/patrol_edited.json", "patrol_edited.json", move objects)
+    let canvas = e.graph_canvas()
+    let n0 = e.graph.node_rect(0u64)
+    // select node 0 and drag it by (+14, +18)
+    e.mouse_down(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    e.mouse_move(canvas.x + n0.x + 22.0, canvas.y + n0.y + 26.0)
+    e.mouse_up(canvas.x + n0.x + 22.0, canvas.y + n0.y + 26.0)
+    // typed field edit: click the dx row, clear "1.5", type "2.25", commit
+    let row1 = e.field_row_rect(1u64)
+    // double-click (two presses 130 ms apart) selects the whole word "1.5"
+    e.mouse_down_at(row1.x + 10.0, row1.y + 4.0, 1000.0)
+    e.mouse_up(row1.x + 10.0, row1.y + 4.0)
+    e.mouse_down_at(row1.x + 10.0, row1.y + 4.0, 1130.0)
+    let (wlo, whi) = e.graph.edit_sel_range()
+    e.mouse_up(row1.x + 10.0, row1.y + 4.0)
+    if !e.is_editing() || wlo != 0u64 || whi != 3u64 {
+        emit("selftest: FAILED: double-click word selection (${wlo}..${whi})\n")?
+        return
+    }
+    e.edit_cancel()
+    e.mouse_down(row1.x + 10.0, row1.y + 4.0)
+    e.mouse_up(row1.x + 10.0, row1.y + 4.0)
+    if !e.is_editing() {
+        emit("selftest: FAILED: field row did not start editing\n")?
+        return
+    }
+    // mouse-drag selection: press inside the row, drag past the right edge of the text
+    let mr1 = e.field_minus_rect(1u64)
+    let text_end = mr1.x - 10.0
+    e.mouse_down(text_end - 26.0, row1.y + 4.0)
+    e.mouse_move(text_end + 4.0, row1.y + 4.0)
+    let (sel_lo, sel_hi) = e.graph.edit_sel_range()
+    e.mouse_up(text_end + 4.0, row1.y + 4.0)
+    if sel_lo != 0u64 || sel_hi != 3u64 {
+        emit("selftest: FAILED: mouse-drag selection (${sel_lo}..${sel_hi})\n")?
+        return
+    }
+    // caret movement + clipboard: insert '0' at position 1, select all, copy, cut, paste
+    e.edit_select_all()
+    e.edit_backspace()
+    e.edit_push_char('2')
+    e.edit_push_char('.')
+    e.edit_push_char('2')
+    e.edit_push_char('5')
+    e.edit_home(false)
+    e.edit_push_char('0')
+    if e.graph.edit_text() != "02.25" {
+        emit("selftest: FAILED: caret insert (${e.graph.edit_text()})\n")?
+        return
+    }
+    e.edit_select_all()
+    let copied = e.edit_copy_text()
+    if copied != "02.25" || e.edit_cut_text() != "02.25" {
+        emit("selftest: FAILED: copy/cut (${copied})\n")?
+        return
+    }
+    e.edit_paste_text(copied)
+    if e.graph.edit_text() != "02.25" {
+        emit("selftest: FAILED: paste (${e.graph.edit_text()})\n")?
+        return
+    }
+    e.edit_home(false)
+    e.edit_right(true)
+    e.edit_delete()
+    if e.graph.edit_text() != "2.25" || e.commit_edit() != 1 {
+        emit("selftest: FAILED: selection delete/commit (${e.graph.edit_text()})\n")?
+        return
+    }
+    // select node 1 and append a Move node (auto-links because node 1 has next == -1)
+    let n1 = e.graph.node_rect(1u64)
+    e.mouse_down(canvas.x + n1.x + 8.0, canvas.y + n1.y + 8.0)
+    e.mouse_up(canvas.x + n1.x + 8.0, canvas.y + n1.y + 8.0)
+    let add = e.add_move_button()
+    e.mouse_down(add.x + 4.0, add.y + 4.0)
+    // undo/redo toolbar buttons: undo the add, then redo it
+    let ub = e.undo_button()
+    e.mouse_down(ub.x + 4.0, ub.y + 4.0)
+    if e.graph.graph.nodes.len() != 2u64 {
+        emit("selftest: FAILED: undo did not remove the added node\n")?
+        return
+    }
+    let rb = e.redo_button()
+    e.mouse_down(rb.x + 4.0, rb.y + 4.0)
+    if e.graph.graph.nodes.len() != 3u64 {
+        emit("selftest: FAILED: redo did not restore the added node\n")?
+        return
+    }
+    // play preview: 3D view by default, then toggle to 2D and back, then stop
+    let pb = e.play_button()
+    e.mouse_down(pb.x + 4.0, pb.y + 4.0)
+    if !e.playing || !e.play_view_3d {
+        emit("selftest: FAILED: Play button did not start the 3D preview\n")?
+        return
+    }
+    e.preview_step_n(30u64)
+    let pitems = e.preview_items()
+    let models = hemora.editor.Preview3D.models(e.preview3d)
+    if e.preview.tick != 30u64 || e.preview3d.tick != 30u64 || pitems.len() != 98u64 || models.len() != 6u64 {
+        emit("selftest: FAILED: preview tick=${e.preview.tick}/${e.preview3d.tick} items=${pitems.len()} models=${models.len()}\n")?
+        return
+    }
+    let crates: u64 = 0u64
+    let cubes: u64 = 0u64
+    let pyramids: u64 = 0u64
+    for i in 0..e.preview3d.actors.len() {
+        let k = e.preview3d.actors[i].kind
+        if k == hemora.editor.ACTOR_CRATE { crates += 1u64 }
+        if k == hemora.editor.ACTOR_CUBE { cubes += 1u64 }
+        if k == hemora.editor.ACTOR_PYRAMID { pyramids += 1u64 }
+    }
+    if crates != 2u64 || cubes != 2u64 || pyramids != 2u64 {
+        emit("selftest: FAILED: 3D preview meshes crate=${crates} cube=${cubes} pyramid=${pyramids}\n")?
+        return
+    }
+    let entity_pos = match hemora.core.World.position(e.preview.world, 97u32) {
+        .Some(p) => p,
+        .None => math.Vec2.ZERO,
+    }
+    // The edited graph loops Move -> Jump(0), so entity 97 runs far outside the arena;
+    // the hero must be pinned to the arena wall in the entity's direction (+x, -z).
+    let hero3d = e.preview3d.actors[0]
+    let limit = hemora.editor.PREVIEW3D_ARENA_R - hero3d.radius
+    let hdist = std.f32.hypot(hero3d.pos.x, hero3d.pos.z)
+    if entity_pos.x <= 0.0 || hdist > limit + 0.001 || hdist < limit - 0.001 || hero3d.pos.x <= 2.0 || hero3d.pos.z >= 0.0 {
+        emit("selftest: FAILED: 3D hero crate does not follow entity 97 (hero=${hero3d.pos.x},${hero3d.pos.z} entity=${entity_pos.x},${entity_pos.y})\n")?
+        return
+    }
+    let vb = e.play_view_button()
+    e.mouse_down(vb.x + 4.0, vb.y + 4.0)
+    if e.play_view_3d {
+        emit("selftest: FAILED: view button did not switch to 2D\n")?
+        return
+    }
+    e.mouse_down(vb.x + 4.0, vb.y + 4.0)
+    if !e.play_view_3d {
+        emit("selftest: FAILED: view button did not switch back to 3D\n")?
+        return
+    }
+    e.mouse_down(pb.x + 4.0, pb.y + 4.0)
+    if e.playing {
+        emit("selftest: FAILED: Stop button did not stop the preview\n")?
+        return
+    }
+    // click Save in the toolbar, then write with the same function the windowed loop uses
+    let sb = e.save_button()
+    e.mouse_down(sb.x + 4.0, sb.y + 4.0)
+    if !e.save_requested {
+        emit("selftest: FAILED: Save button did not request a save\n")?
+        return
+    }
+    let saved = save_graph(e)?
+    if !saved {
+        emit("selftest: FAILED: save_graph returned false\n")?
+        return
+    }
+    e.mark_saved()
+    // reload the saved JSON and verify every edit survived
+    let bytes = std.sys.Fs.read("out/patrol_edited.json")?
+    let text = std.text.from_utf8(bytes) catch {
+        _ => {
+            emit("selftest: FAILED: saved JSON is not UTF-8\n")?
+            return
+        },
+    }
+    let back = std.json.decode<hemora.script.Graph>(text) catch {
+        _ => {
+            emit("selftest: FAILED: saved JSON does not decode\n")?
+            return
+        },
+    }
+    let ok = true
+    if back.nodes.len() != 3u64 { ok = false }
+    if back.nodes[0].op is .Move { entity, dx, dy } {
+        if entity != 97u64 || dx != 2.25 || dy != 0.0 { ok = false }
+    } else {
+        ok = false
+    }
+    if back.nodes[1].next != 2i64 { ok = false }
+    if back.nodes[0].x != n0.x + 14.0 || back.nodes[0].y != n0.y + 18.0 { ok = false }
+    if !ok {
+        emit("selftest: FAILED: nodes=${back.nodes.len()} (expected 3, Move dx=2.25, link 1->2, moved node 0)\n")?
+        return
+    }
+    // the saved graph also round-trips through the packed binary asset format
+    let packed = hemora.script.encode_binary(back)
+    let unpacked = hemora.script.decode_binary(packed.view_of()) catch {
+        hemora.script.GraphError { message } => {
+            emit("selftest: FAILED: packed graph decode (${message})\n")?
+            return
+        },
+    }
+    if std.json.encode(unpacked) != std.json.encode(back) {
+        emit("selftest: FAILED: packed graph differs after decode\n")?
+        return
+    }
+    emit("editor: selftest ok - drag + double-click/drag select/caret/clipboard typed field + add/auto-link + undo/redo + 3D physics (crate/cube/pyramid) & 2D play preview + save + reload + packed graph (nodes=${back.nodes.len()}, Move dx=2.25, link 1->2, node0 pos ${back.nodes[0].x},${back.nodes[0].y}, packed=${packed.len()} bytes)\n")?
+}
+
+// ---- Headless render ----
+
+priv fn run_headless(play: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let graph = load_graph()?
+    let font_img = match load_font_image()? {
+        .Some(i) => i,
+        .None => return,
+    }
+    let gltf = match load_gltf()? {
+        .Some(a) => a,
+        .None => return,
+    }
+    let preview_images = match load_preview_images()? {
+        .Some(i) => i,
+        .None => return,
+    }
+    let gpu = match hemora.gpu.Gpu.init_headless() {
+        .Some(g) => g,
+        .None => {
+            emit("editor: no GPU adapter (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let white_tex = match gpu.create_texture(white, 1u32, 1u32) {
+        .Some(t) => t,
+        .None => {
+            gpu.close()
+            emit("editor: white texture upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let font_tex = match gpu.create_texture(font_img.rgba.view_of(), font_img.width, font_img.height) {
+        .Some(t) => t,
+        .None => {
+            white_tex.close()
+            gpu.close()
+            emit("editor: font texture upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let preview_textures = match (upload_preview_textures(gpu, preview_images) catch { std.sys.IoError { .. } => .None }) {
+        .Some(t) => t,
+        .None => {
+            font_tex.close()
+            white_tex.close()
+            gpu.close()
+            return
+        },
+    }
+    let scene = match (upload_scene(gpu, gltf) catch { std.sys.IoError { .. } => .None }) {
+        .Some(s) => s,
+        .None => {
+            for i in 0..preview_textures.len() { preview_textures[i].close() }
+            font_tex.close()
+            white_tex.close()
+            gpu.close()
+            return
+        },
+    }
+    let hemora.editorapp.SceneGpu { mesh, base, normal, textures: scene_textures, objects, material_name, vertex_count, triangle_count } = scene
+    let extras = match (upload_extra_meshes(gpu) catch { std.sys.IoError { .. } => .None }) {
+        .Some(x) => x,
+        .None => {
+            mesh.close()
+            for i in 0..scene_textures.len() { scene_textures[i].close() }
+            for i in 0..preview_textures.len() { preview_textures[i].close() }
+            font_tex.close()
+            white_tex.close()
+            gpu.close()
+            return
+        },
+    }
+    let hemora.editorapp.ExtraMeshes { cube: cube_mesh, pyramid: pyramid_mesh } = extras
+    let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, GRAPH_PATH, GRAPH_NAME, move objects)
+    if play {
+        e.toggle_play()
+        if play2d {
+            e.toggle_play_view()
+        }
+        e.preview_step_n(90u64)
+    } else {
+        // representative edit state: select node 0, nudge node 1 to show unsaved edits, reselect node 0
+        let canvas = e.graph_canvas()
+        let n0 = e.graph.node_rect(0u64)
+        e.mouse_down(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+        e.mouse_up(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+        let n1 = e.graph.node_rect(1u64)
+        e.mouse_down(canvas.x + n1.x + 10.0, canvas.y + n1.y + 10.0)
+        e.mouse_move(canvas.x + n1.x + 10.0, canvas.y + n1.y + 26.0)
+        e.mouse_up(canvas.x + n1.x + 10.0, canvas.y + n1.y + 26.0)
+        e.mouse_down(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+        e.mouse_up(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+    }
+    let items = hemora.editor.Editor.build_items(e)
+    let cam2d = hemora.core.Camera.pixels(WIDTH.to_f32(), HEIGHT.to_f32())
+    let vc = hemora.editor.content_rect(e.layout.viewport)
+    let cam3d = scene_camera(vc.w / vc.h)
+    let light = scene_light()
+    let mesh_pipeline = gpu.create_mesh_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
+    let sprite_pipeline = gpu.create_sprite_pipeline(hemora.gpu.TEXTURE_FORMAT_RGBA8_UNORM)
+    let textures = [white_tex, font_tex]
+    let pixels: Option<Vec<u8>> = if play && e.play_view_3d {
+        let draws3d = preview3d_draws(e, mesh, cube_mesh, pyramid_mesh, base, normal)
+        let pcam3d = hemora.editor.Preview3D.camera(e.preview3d, vc.w / vc.h)
+        gpu.render_editor_offscreen(
+            mesh_pipeline,
+            sprite_pipeline,
+            pcam3d,
+            light,
+            draws3d.view_of(),
+            vc,
+            cam2d,
+            items.view_of(),
+            textures,
+            WIDTH.to_u64(),
+            HEIGHT.to_u64(),
+        )
+    } else if play {
+        let preview_items = e.preview_items()
+        let pcam = hemora.editor.Preview.camera(vc.w / vc.h)
+        gpu.render_editor_preview_offscreen(
+            sprite_pipeline,
+            pcam,
+            preview_items.view_of(),
+            preview_textures.view_of(),
+            vc,
+            cam2d,
+            items.view_of(),
+            textures,
+            WIDTH.to_u64(),
+            HEIGHT.to_u64(),
+        )
+    } else {
+        let draws = scene_draws(mesh, base, normal, 0.55)
+        gpu.render_editor_offscreen(
+            mesh_pipeline,
+            sprite_pipeline,
+            cam3d,
+            light,
+            draws.view_of(),
+            vc,
+            cam2d,
+            items.view_of(),
+            textures,
+            WIDTH.to_u64(),
+            HEIGHT.to_u64(),
+        )
+    }
+    mesh_pipeline.close()
+    sprite_pipeline.close()
+    cube_mesh.close()
+    pyramid_mesh.close()
+    mesh.close()
+    for i in 0..scene_textures.len() { scene_textures[i].close() }
+    for i in 0..preview_textures.len() { preview_textures[i].close() }
+    font_tex.close()
+    white_tex.close()
+    gpu.close()
+    let out_path = if play {
+        if e.play_view_3d { "out/editor_play.ppm" } else { "out/editor_play2d.ppm" }
+    } else {
+        "out/editor.ppm"
+    }
+    match pixels {
+        .Some(px) => {
+            std.sys.Fs.make_dir_all("out")?
+            write_ppm_rgba(out_path, px.view_of(), WIDTH.to_u64(), HEIGHT.to_u64())?
+            if play && e.play_view_3d {
+                emit("editor: headless 3D play render wrote ${out_path} (${WIDTH}x${HEIGHT}, preview tick=${e.preview3d.tick}, actors=6 (crate/cube/pyramid), hero follows entity 97, ui=${items.len()}, nodes=${e.graph.graph.nodes.len()})\n")?
+            } else if play {
+                emit("editor: headless 2D play render wrote ${out_path} (${WIDTH}x${HEIGHT}, preview tick=${e.preview.tick}, sprites=${e.preview_items().len()}, ui=${items.len()}, nodes=${e.graph.graph.nodes.len()})\n")?
+            } else {
+                emit("editor: headless render wrote ${out_path} (${WIDTH}x${HEIGHT}, ${items.len()} ui items, ${vertex_count}v ${triangle_count}t crate, material=${material_name}, textures=${scene_textures.len()}, nodes=${e.graph.graph.nodes.len()})\n")?
+            }
+        },
+        .None => emit("editor: offscreen render failed (${hemora.gpu.gpu_error()})\n")?,
+    }
+}
+
+// ---- Windowed editor ----
+
+priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool) needs { std.sys.Stdio, std.sys.Fs, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let graph = load_graph()?
+    let font_img = match load_font_image()? {
+        .Some(i) => i,
+        .None => return,
+    }
+    let gltf = match load_gltf()? {
+        .Some(a) => a,
+        .None => return,
+    }
+    let preview_images = match load_preview_images()? {
+        .Some(i) => i,
+        .None => return,
+    }
+    if !hemora.sdl.init() {
+        emit("editor: SDL init failed\n")?
+        return
+    }
+    let win = match hemora.sdl.create_window(c"Hemora Editor", WIDTH, HEIGHT) {
+        .Some(w) => w,
+        .None => {
+            emit("editor: could not create window\n")?
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let _ = hemora.sdl.start_text_input(win)
+    let handles = match hemora.sdl.x11_handles(win) {
+        .Some(h) => h,
+        .None => {
+            emit("editor: window is not X11\n")?
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let r = match hemora.gpu.Renderer.create_x11(handles.0, handles.1, WIDTH, HEIGHT) {
+        .Some(r) => r,
+        .None => {
+            emit("editor: could not open a GPU surface (${hemora.gpu.gpu_error()})\n")?
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let gpu = r.gpu()
+    let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let white_tex = match r.create_texture(white, 1u32, 1u32) {
+        .Some(t) => t,
+        .None => {
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            emit("editor: white texture upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let font_tex = match r.create_texture(font_img.rgba.view_of(), font_img.width, font_img.height) {
+        .Some(t) => t,
+        .None => {
+            white_tex.close()
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            emit("editor: font texture upload failed (${hemora.gpu.gpu_error()})\n")?
+            return
+        },
+    }
+    let preview_textures = match (upload_preview_textures(gpu, preview_images) catch { std.sys.IoError { .. } => .None }) {
+        .Some(t) => t,
+        .None => {
+            font_tex.close()
+            white_tex.close()
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let scene = match (upload_scene(gpu, gltf) catch { std.sys.IoError { .. } => .None }) {
+        .Some(s) => s,
+        .None => {
+            for i in 0..preview_textures.len() { preview_textures[i].close() }
+            font_tex.close()
+            white_tex.close()
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let hemora.editorapp.SceneGpu { mesh, base, normal, textures: scene_textures, objects, material_name, vertex_count, triangle_count } = scene
+    let extras = match (upload_extra_meshes(gpu) catch { std.sys.IoError { .. } => .None }) {
+        .Some(x) => x,
+        .None => {
+            mesh.close()
+            for i in 0..scene_textures.len() { scene_textures[i].close() }
+            for i in 0..preview_textures.len() { preview_textures[i].close() }
+            font_tex.close()
+            white_tex.close()
+            r.close()
+            hemora.sdl.destroy_window(win)
+            hemora.sdl.quit()
+            return
+        },
+    }
+    let hemora.editorapp.ExtraMeshes { cube: cube_mesh, pyramid: pyramid_mesh } = extras
+    let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, GRAPH_PATH, GRAPH_NAME, move objects)
+    if play_mode {
+        e.toggle_play()
+        if play2d {
+            e.toggle_play_view()
+        }
+    }
+    let cam2d = hemora.core.Camera.pixels(WIDTH.to_f32(), HEIGHT.to_f32())
+    let vc = hemora.editor.content_rect(e.layout.viewport)
+    let light = scene_light()
+    let cam3d = scene_camera(vc.w / vc.h)
+    let textures = [white_tex, font_tex]
+    let t0 = std.perf.now_ns()
+    let last = t0
+    let open: bool = true
+    let frame: u64 = 0
+    let left_down = false
+    let prev_back = false
+    let prev_enter = false
+    let prev_esc = false
+    let prev_del = false
+    let prev_z = false
+    let prev_y = false
+    let prev_space = false
+    let prev_left = false
+    let prev_right = false
+    let prev_up = false
+    let prev_down = false
+    let prev_home = false
+    let prev_end = false
+    let prev_a = false
+    let prev_c = false
+    let prev_x = false
+    let prev_v = false
+    while open && (frame_limit == 0u64 || frame < frame_limit) {
+        open = hemora.sdl.pump_events()
+        if !open { break }
+        let now = std.perf.now_ns()
+        let dt = (now - last).to_f64() / 1_000_000_000.0
+        last = now
+
+        let input = hemora.sdl.Input.poll()
+        let down = (input.mouse_buttons & 1u32) != 0u32
+        if down && !left_down {
+            e.mouse_down_at(input.mouse_x, input.mouse_y, now.to_f64() / 1_000_000.0)
+        } else if down {
+            e.mouse_move(input.mouse_x, input.mouse_y)
+        } else if left_down {
+            e.mouse_up(input.mouse_x, input.mouse_y)
+        } else {
+            e.mouse_move(input.mouse_x, input.mouse_y)
+        }
+        left_down = down
+
+        let typed = hemora.sdl.take_text_input()
+        if e.is_editing() && typed.len() > 0u64 {
+            for k in 0..typed.len() {
+                e.edit_push_char(typed.byte(k))
+            }
+        }
+
+        let back = hemora.sdl.key_down(hemora.sdl.KEY_BACKSPACE)
+        let enter = hemora.sdl.key_down(hemora.sdl.KEY_ENTER)
+        let esc = hemora.sdl.key_down(hemora.sdl.KEY_ESCAPE)
+        let del = hemora.sdl.key_down(hemora.sdl.KEY_DELETE)
+        let ctrl = hemora.sdl.ctrl_down()
+        let shift = hemora.sdl.shift_down()
+        let key_z = hemora.sdl.key_down(hemora.sdl.KEY_Z)
+        let key_y = hemora.sdl.key_down(hemora.sdl.KEY_Y)
+        let key_space = hemora.sdl.key_down(hemora.sdl.KEY_SPACE)
+        let key_left = hemora.sdl.key_down(hemora.sdl.KEY_LEFT)
+        let key_right = hemora.sdl.key_down(hemora.sdl.KEY_RIGHT)
+        let key_up = hemora.sdl.key_down(hemora.sdl.KEY_UP)
+        let key_down = hemora.sdl.key_down(hemora.sdl.KEY_DOWN)
+        let key_home = hemora.sdl.key_down(hemora.sdl.KEY_HOME)
+        let key_end = hemora.sdl.key_down(hemora.sdl.KEY_END)
+        let key_a = hemora.sdl.key_down(hemora.sdl.KEY_A)
+        let key_c = hemora.sdl.key_down(hemora.sdl.KEY_C)
+        let key_x = hemora.sdl.key_down(hemora.sdl.KEY_X)
+        let key_v = hemora.sdl.key_down(hemora.sdl.KEY_V)
+        if e.is_editing() {
+            if back && !prev_back { e.edit_backspace() }
+            if del && !prev_del { e.edit_delete() }
+            if enter && !prev_enter { let _ = e.commit_edit() }
+            if esc && !prev_esc { e.edit_cancel() }
+            if ctrl && key_a && !prev_a { e.edit_select_all() }
+            if ctrl && key_c && !prev_c { hemora.sdl.clipboard_set(e.edit_copy_text()) }
+            if ctrl && key_x && !prev_x { hemora.sdl.clipboard_set(e.edit_cut_text()) }
+            if ctrl && key_v && !prev_v { e.edit_paste_text(hemora.sdl.clipboard_get()) }
+            if key_left && !prev_left { e.edit_left(shift) }
+            if key_right && !prev_right { e.edit_right(shift) }
+            if key_home && !prev_home { e.edit_home(shift) }
+            if key_end && !prev_end { e.edit_end(shift) }
+        } else {
+            if del && !prev_del { e.delete_selected() }
+            if esc && !prev_esc { break }
+            if ctrl && key_z && !prev_z {
+                if shift { e.redo() } else { e.undo() }
+            }
+            if ctrl && key_y && !prev_y { e.redo() }
+            if key_space && !prev_space { e.toggle_play() }
+            if key_left && !prev_left { e.nudge_selected(-3.0, 0.0) }
+            if key_right && !prev_right { e.nudge_selected(3.0, 0.0) }
+            if key_up && !prev_up { e.nudge_selected(0.0, -3.0) }
+            if key_down && !prev_down { e.nudge_selected(0.0, 3.0) }
+        }
+        prev_back = back
+        prev_enter = enter
+        prev_esc = esc
+        prev_del = del
+        prev_z = key_z
+        prev_y = key_y
+        prev_space = key_space
+        prev_left = key_left
+        prev_right = key_right
+        prev_up = key_up
+        prev_down = key_down
+        prev_home = key_home
+        prev_end = key_end
+        prev_a = key_a
+        prev_c = key_c
+        prev_x = key_x
+        prev_v = key_v
+
+        if e.save_requested {
+            let saved = save_graph(e) catch { std.sys.IoError { .. } => false }
+            if saved {
+                e.mark_saved()
+            } else {
+                e.mark_save_failed("write error")
+            }
+        }
+        if e.playing {
+            e.preview_advance(dt)
+        }
+        if frame % 20u64 == 0u64 {
+            let elapsed = std.perf.now_ns() - t0
+            if elapsed > 0u64 {
+                e.fps = (frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64()).to_u32()
+            }
+        }
+        let items = hemora.editor.Editor.build_items(e)
+        if e.playing {
+            if e.play_view_3d {
+                let draws3d = preview3d_draws(e, mesh, cube_mesh, pyramid_mesh, base, normal)
+                let pcam3d = hemora.editor.Preview3D.camera(e.preview3d, vc.w / vc.h)
+                let _ = r.draw_editor_frame(pcam3d, light, draws3d.view_of(), vc, cam2d, items.view_of(), textures)
+            } else {
+                let preview_items = e.preview_items()
+                let pcam = hemora.editor.Preview.camera(vc.w / vc.h)
+                let _ = r.draw_editor_preview_frame(pcam, preview_items.view_of(), preview_textures.view_of(), vc, cam2d, items.view_of(), textures)
+            }
+        } else {
+            let angle = 0.55 + frame.to_f32() * 0.01
+            let draws = scene_draws(mesh, base, normal, angle)
+            let _ = r.draw_editor_frame(cam3d, light, draws.view_of(), vc, cam2d, items.view_of(), textures)
+        }
+        frame += 1
+    }
+    let elapsed = std.perf.now_ns() - t0
+    let fps = if elapsed > 0u64 { frame.to_f64() * 1_000_000_000.0 / elapsed.to_f64() } else { 0.0 }
+    let nodes = e.graph.graph.nodes.len()
+    let preview_tick = e.preview.tick
+    cube_mesh.close()
+    pyramid_mesh.close()
+    for i in 0..scene_textures.len() { scene_textures[i].close() }
+    for i in 0..preview_textures.len() { preview_textures[i].close() }
+    mesh.close()
+    font_tex.close()
+    white_tex.close()
+    r.close()
+    hemora.sdl.destroy_window(win)
+    hemora.sdl.quit()
+    emit("editor: ${frame} frames in ${elapsed} ns (~${fps.to_u64()} fps) nodes=${nodes} crate=${vertex_count}v/${triangle_count}t material=${material_name} dirty=${e.graph.dirty} preview_tick=${preview_tick}\n")?
+}

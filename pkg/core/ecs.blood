@@ -1,0 +1,271 @@
+namespace hemora.core
+
+/// A generational entity handle. `index` picks a slot; `gen` rejects stale handles.
+@derive(Copy, Eq)
+pub struct Entity {
+    index: u32
+    gen: u32
+}
+
+/// A sprite attached to an entity, in world units.
+@derive(Copy)
+pub struct Sprite {
+    size: math.Vec2
+    tex: u32
+    color: u32
+}
+
+/// Structure-of-arrays world with generational handles.
+pub struct World {
+    alive: Vec<bool>
+    gens: Vec<u32>
+    free: Vec<u32>
+    pos: Vec<math.Vec2>
+    vel: Vec<math.Vec2>
+    sprite: Vec<Option<Sprite>>
+}
+
+pub fn World.new() -> World {
+    World { alive: [], gens: [], free: [], pos: [], vel: [], sprite: [] }
+}
+
+pub fn World.spawn(mut w: World, pos: math.Vec2, vel: math.Vec2) -> Entity {
+    if w.free.len() > 0 {
+        let i = w.free.pop() ?? 0
+        w.alive[i] = true
+        w.pos[i] = pos
+        w.vel[i] = vel
+        w.sprite[i] = .None
+        Entity { index: i, gen: w.gens[i] }
+    } else {
+        let i = w.alive.len().to_u32()
+        w.alive.push(true)
+        w.gens.push(0)
+        w.pos.push(pos)
+        w.vel.push(vel)
+        w.sprite.push(.None)
+        Entity { index: i, gen: 0 }
+    }
+}
+
+/// Slot index of an entity handle.
+pub fn Entity.index(e: Entity) -> u32 {
+    e.index
+}
+
+pub fn World.is_alive(w: World, e: Entity) -> bool {
+    let i = e.index.to_u64()
+    i < w.alive.len() && w.alive[i] && w.gens[i] == e.gen
+}
+
+pub fn World.despawn(mut w: World, e: Entity) -> bool {
+    if !w.is_alive(e) { return false }
+    let i = e.index.to_u64()
+    w.alive[i] = false
+    w.gens[i] += 1
+    w.free.push(e.index)
+    w.sprite[i] = .None
+    true
+}
+
+pub fn World.set_sprite(mut w: World, e: Entity, s: Sprite) -> bool {
+    if !w.is_alive(e) { return false }
+    w.sprite[e.index.to_u64()] = .Some(s)
+    true
+}
+
+pub fn World.step(mut w: World, dt: f32) {
+    for i in 0..w.alive.len() {
+        if w.alive[i] {
+            w.pos[i] = math.Vec2.add(w.pos[i], math.Vec2.scale(w.vel[i], dt))
+        }
+    }
+}
+
+/// Reflects entities that leave the axis-aligned box `[-half.x, half.x] x [-half.y, half.y]`.
+pub fn World.bounce(mut w: World, half: math.Vec2) {
+    for i in 0..w.alive.len() {
+        if w.alive[i] {
+            let p = w.pos[i]
+            let v = w.vel[i]
+            if p.x > half.x {
+                w.pos[i] = math.Vec2.new(half.x, p.y)
+                w.vel[i] = math.Vec2.new(-v.x, v.y)
+            } else if p.x < -half.x {
+                w.pos[i] = math.Vec2.new(-half.x, p.y)
+                w.vel[i] = math.Vec2.new(-v.x, v.y)
+            }
+            let p2 = w.pos[i]
+            if p2.y > half.y {
+                w.pos[i] = math.Vec2.new(p2.x, half.y)
+                w.vel[i] = math.Vec2.new(w.vel[i].x, -w.vel[i].y)
+            } else if p2.y < -half.y {
+                w.pos[i] = math.Vec2.new(p2.x, -half.y)
+                w.vel[i] = math.Vec2.new(w.vel[i].x, -w.vel[i].y)
+            }
+        }
+    }
+}
+
+pub fn World.count_alive(w: World) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.alive.len() {
+        if w.alive[i] { n += 1 }
+    }
+    n
+}
+
+/// Adds a delta to an alive entity's position.
+pub fn World.move_by(mut w: World, index: u32, dx: f32, dy: f32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        w.pos[i] = math.Vec2.add(w.pos[i], math.Vec2.new(dx, dy))
+        true
+    } else {
+        false
+    }
+}
+
+pub fn World.set_velocity(mut w: World, index: u32, vx: f32, vy: f32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        w.vel[i] = math.Vec2.new(vx, vy)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn World.set_color(mut w: World, index: u32, color: u32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        if w.sprite[i] is .Some(s) {
+            w.sprite[i] = .Some(Sprite { size: s.size, tex: s.tex, color })
+            return true
+        }
+    }
+    false
+}
+
+/// Position of the alive entity slot `index`, or `None` when the slot is dead.
+pub fn World.position(w: World, index: u32) -> Option<math.Vec2> {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        .Some(w.pos[i])
+    } else {
+        .None
+    }
+}
+
+/// Sprite tint (0xRRGGBBAA) of the alive entity slot `index`, or `None`.
+pub fn World.color(w: World, index: u32) -> Option<u32> {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        if w.sprite[i] is .Some(s) {
+            return .Some(s.color)
+        }
+    }
+    .None
+}
+
+pub fn World.despawn_at(mut w: World, index: u32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        w.despawn(Entity { index, gen: w.gens[i] })
+    } else {
+        false
+    }
+}
+
+/// Spawns an entity with a square sprite attached.
+pub fn World.spawn_sprite(mut w: World, x: f32, y: f32, vx: f32, vy: f32, size: f32, tex: u32, color: u32) -> Entity {
+    let e = w.spawn(math.Vec2.new(x, y), math.Vec2.new(vx, vy))
+    let _ = w.set_sprite(e, Sprite { size: math.Vec2.new(size, size), tex, color })
+    e
+}
+
+/// Collects render items for every alive entity that has a sprite.
+pub fn World.draw_items(w: World) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..w.alive.len() {
+        if w.alive[i] {
+            if w.sprite[i] is .Some(s) {
+                out.push(Item { pos: w.pos[i], size: s.size, tex: s.tex, color: s.color })
+            }
+        }
+    }
+    out
+}
+
+test "spawn, step, despawn and stale handles" {
+    let w = World.new()
+    let a = w.spawn(math.Vec2.new(0.0, 0.0), math.Vec2.new(1.0, 0.0))
+    let b = w.spawn(math.Vec2.new(0.0, 5.0), math.Vec2.new(0.0, -2.0))
+    assert w.count_alive() == 2
+    w.step(2.0)
+    assert w.pos[a.index.to_u64()].x == 2.0
+    assert w.pos[b.index.to_u64()].y == 1.0
+    assert w.despawn(a)
+    assert !w.despawn(a)
+    assert !w.is_alive(a)
+    assert w.count_alive() == 1
+    let c = w.spawn(math.Vec2.new(9.0, 9.0), math.Vec2.ZERO)
+    assert c.index == a.index
+    assert c.gen == 1
+    assert !w.is_alive(a)
+    assert w.is_alive(c)
+}
+
+test "sprite attach rejects dead entities" {
+    let w = World.new()
+    let e = w.spawn(math.Vec2.ZERO, math.Vec2.ZERO)
+    assert w.set_sprite(e, Sprite { size: math.Vec2.new(2.0, 2.0), tex: 1, color: 0xffffffff })
+    assert w.draw_items().len() == 1
+    assert w.despawn(e)
+    assert !w.set_sprite(e, Sprite { size: math.Vec2.ONE, tex: 0, color: 0 })
+    assert w.draw_items().len() == 0
+}
+
+test "property: alive count matches a simple model" (seed: u64, mut random: std.Tape) {
+    let w = World.new()
+    let model: u64 = 0
+    for _ in 0..64 {
+        let op = random.pick(3)
+        if op == 0 || w.count_alive() == 0 {
+            let _ = w.spawn(math.Vec2.new(1.0, 2.0), math.Vec2.new(0.5, -0.5))
+            model += 1
+        } else {
+            let pick = random.pick(w.count_alive())
+            let seen: u64 = 0
+            for i in 0..w.alive.len() {
+                if w.alive[i] {
+                    if seen == pick {
+                        assert w.despawn(Entity { index: i.to_u32(), gen: w.gens[i] })
+                        break
+                    }
+                    seen += 1
+                }
+            }
+            model -= 1
+        }
+        assert w.count_alive() == model
+    }
+}
+
+test "world exposes entity position and color by index" {
+    let w = World.new()
+    let e = w.spawn_sprite(3.0, -4.0, 0.0, 0.0, 10.0, 0u32, 0x112233ff)
+    let idx = Entity.index(e)
+    if w.position(idx) is .Some(p) {
+        assert p.x == 3.0 && p.y == -4.0
+    } else {
+        assert false
+    }
+    if w.color(idx) is .Some(c) {
+        assert c == 0x112233ff
+    } else {
+        assert false
+    }
+    assert w.despawn(e)
+    assert w.position(idx) is .None && w.color(idx) is .None
+}

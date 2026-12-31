@@ -1,0 +1,42 @@
+namespace hemora.core
+
+/// A short chiptune arpeggio rendered offline to 16-bit mono PCM at `sample_rate`.
+pub fn arpeggio(sample_rate: u32, notes: u64) -> Vec<i16> {
+    let frames_per_note = sample_rate.to_u64() / 8
+    let total = frames_per_note * notes
+    let out = Vec.with_capacity<i16>(total)
+    let osc = audio.ChipOsc.new(7)
+    let n: u64 = 0
+    while n < notes {
+        let hz: f32 = if n % 4 == 0 { 261.63 } else if n % 4 == 1 { 329.63 } else if n % 4 == 2 { 392.0 } else { 523.25 }
+        let i: u64 = 0
+        while i < frames_per_note {
+            let t = i.to_f32() / frames_per_note.to_f32()
+            let env = (1.0 - t) * 0.6 + 0.05
+            let s = osc.step_pulse(hz, .Duty25) * env
+            out.push((s * 32767.0).to_i16())
+            i += 1
+        }
+        n += 1
+    }
+    out
+}
+
+test "arpeggio renders and round-trips through wav" {
+    let samples = arpeggio(44100, 4)
+    assert samples.len() == 5512 * 4
+    let wav = audio.encode_wav_pcm16(samples.view_of(), 44100, 1)?
+    assert wav.len() > 44
+    let buf = audio.decode_wav(wav)?
+    assert buf.frames() == 5512 * 4
+}
+
+test "arpeggio is not silent" {
+    let samples = arpeggio(8000, 2)
+    let peak: i16 = 0
+    for s in samples {
+        let a = if s < 0 { -s } else { s }
+        if a > peak { peak = a }
+    }
+    assert peak > 1000
+}

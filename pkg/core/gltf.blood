@@ -1,0 +1,756 @@
+namespace hemora.core
+
+/// A glTF 2.0 material: base color, optional base color / normal texture indices, and PBR factors.
+pub struct GltfMaterial {
+    pub name: str
+    pub base_color: math.Vec3
+    pub base_tex: i64
+    pub normal_tex: i64
+    pub normal_scale: f32
+    pub metallic: f32
+    pub roughness: f32
+}
+
+/// A glTF texture pointing at an image in `GltfAsset.images`.
+@derive(Copy)
+pub struct GltfTexture {
+    pub image: u64
+}
+
+/// A decoded RGBA8 image embedded in a glTF file (PNG only).
+pub struct GltfImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// One drawable glTF primitive: triangle mesh plus a material index (`-1` when none).
+pub struct GltfPrimitive {
+    pub mesh: Mesh
+    pub material: i64
+}
+
+/// A scene node after hierarchy flattening: world transform plus its drawable primitives.
+pub struct GltfNode {
+    pub name: str
+    pub primitives: Vec<u64>
+    pub transform: math.Mat4
+}
+
+/// Everything the loader extracts from a GLB / glTF document.
+pub struct GltfAsset {
+    pub nodes: Vec<GltfNode>
+    pub primitives: Vec<GltfPrimitive>
+    pub materials: Vec<GltfMaterial>
+    pub textures: Vec<GltfTexture>
+    pub images: Vec<GltfImage>
+}
+
+@derive(Eq, Show)
+pub struct GltfError {
+    pub message: str
+}
+
+priv fn gltf_fail(message: str) -> GltfError {
+    GltfError { message: message.clone() }
+}
+
+priv fn gltf_u32_at(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8) | (b[off + 2u64].to_u32() << 16) | (b[off + 3u64].to_u32() << 24)
+}
+
+priv fn gltf_f32_at(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(gltf_u32_at(b, off))
+}
+
+priv fn gltf_bytes_of(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(b)
+}
+
+// ---- JSON cursor helpers (turn std.json.Bad into GltfError) ----
+
+priv fn jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { GltfError } {
+    c.get_field(key) catch {
+        _ => fail gltf_fail("invalid glTF JSON object"),
+    }
+}
+
+priv fn jfield(c: std.json.Cursor, key: str) -> std.json.Cursor fails { GltfError } {
+    match jget(c, key)? {
+        .Some(v) => v,
+        .None => fail gltf_fail("missing glTF field: ${key}"),
+    }
+}
+
+priv fn jindex(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    let el = c.index(i) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(el)
+}
+
+priv fn jnext(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { GltfError } {
+    c.next_elem() catch {
+        _ => fail gltf_fail("invalid glTF JSON array"),
+    }
+}
+
+priv fn jstr(c: std.json.Cursor, key: str, fallback: str) -> str fails { GltfError } {
+    c.str_or(key, fallback) catch {
+        _ => fail gltf_fail("invalid glTF string field: ${key}"),
+    }
+}
+
+priv fn ju64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { GltfError } {
+    c.u64_or(key, fallback) catch {
+        _ => fail gltf_fail("invalid glTF integer field: ${key}"),
+    }
+}
+
+priv fn jf32(c: std.json.Cursor, key: str, fallback: f32) -> f32 fails { GltfError } {
+    let v = c.f64_or(key, fallback.to_f64()) catch {
+        _ => fail gltf_fail("invalid glTF number field: ${key}"),
+    }
+    v.to_f32()
+}
+
+priv fn jvec3(c: std.json.Cursor, key: str, dx: f32, dy: f32, dz: f32) -> math.Vec3 fails { GltfError } {
+    let arr = match jget(c, key)? {
+        .Some(a) => a,
+        .None => return math.Vec3.new(dx, dy, dz),
+    }
+    let x = jindex(arr, 0u64)
+    let y = jindex(arr, 1u64)
+    let z = jindex(arr, 2u64)
+    if x is .None || y is .None || z is .None {
+        fail gltf_fail("glTF vec3 field needs 3 numbers: ${key}")
+    }
+    math.Vec3.new(jnum(x), jnum(y), jnum(z))
+}
+
+priv fn jvec4(c: std.json.Cursor, key: str, dx: f32, dy: f32, dz: f32, dw: f32) -> math.Vec4 fails { GltfError } {
+    let arr = match jget(c, key)? {
+        .Some(a) => a,
+        .None => return math.Vec4 { x: dx, y: dy, z: dz, w: dw },
+    }
+    let x = jindex(arr, 0u64)
+    let y = jindex(arr, 1u64)
+    let z = jindex(arr, 2u64)
+    let w = jindex(arr, 3u64)
+    if x is .None || y is .None || z is .None || w is .None {
+        fail gltf_fail("glTF vec4 field needs 4 numbers: ${key}")
+    }
+    math.Vec4 { x: jnum(x), y: jnum(y), z: jnum(z), w: jnum(w) }
+}
+
+priv fn jnum(c: Option<std.json.Cursor>) -> f32 {
+    match c {
+        .Some(v) => (v.as_f64() catch { std.json.Bad { .. } => 0.0 }).to_f32(),
+        .None => 0.0,
+    }
+}
+
+priv fn jfloat_array(c: std.json.Cursor) -> Vec<f32> fails { GltfError } {
+    let out = Vec.new<f32>()
+    let it = c
+    while (jnext(mut it)?) is .Some(el) {
+        let v = el.as_f64() catch {
+            _ => fail gltf_fail("glTF number array contains a non-number"),
+        }
+        out.push(v.to_f32())
+    }
+    out
+}
+
+// ---- Accessors ----
+
+@derive(Copy)
+priv struct AccessorInfo {
+    view_offset: u64,
+    byte_offset: u64,
+    stride: u64,
+    component_type: u32,
+    count: u64,
+    comps: u64,
+    view_len: u64,
+}
+
+priv fn gltf_accessor(root: std.json.Cursor, index: u64) -> AccessorInfo fails { GltfError } {
+    let accessors = jfield(root, "accessors")?
+    let acc = match jindex(accessors, index) {
+        .Some(a) => a,
+        .None => fail gltf_fail("glTF accessor index out of range"),
+    }
+    let vi = match acc.opt_u64("bufferView") catch { _ => fail gltf_fail("glTF accessor bufferView") } {
+        .Some(v) => v,
+        .None => fail gltf_fail("glTF accessor has no bufferView (sparse accessors unsupported)"),
+    }
+    let views = jfield(root, "bufferViews")?
+    let view = match jindex(views, vi) {
+        .Some(v) => v,
+        .None => fail gltf_fail("glTF bufferView index out of range"),
+    }
+    let buffer = ju64(view, "buffer", 0u64)?
+    if buffer != 0u64 { fail gltf_fail("glTF loader supports a single buffer") }
+    let view_offset = ju64(view, "byteOffset", 0u64)?
+    let view_len = ju64(view, "byteLength", 0u64)?
+    let comp_type = ju64(acc, "componentType", 0u64)?.to_u32()
+    let count = ju64(acc, "count", 0u64)?
+    let typ = jstr(acc, "type", "")?
+    let comps: u64 = if typ == "SCALAR" {
+        1u64
+    } else if typ == "VEC2" {
+        2u64
+    } else if typ == "VEC3" {
+        3u64
+    } else if typ == "VEC4" {
+        4u64
+    } else {
+        fail gltf_fail("glTF accessor type not supported: ${typ}")
+    }
+    let comp_size: u64 = if comp_type == 5126u32 || comp_type == 5125u32 {
+        4u64
+    } else if comp_type == 5123u32 {
+        2u64
+    } else if comp_type == 5121u32 {
+        1u64
+    } else {
+        fail gltf_fail("glTF accessor componentType not supported")
+    }
+    let packed = comps * comp_size
+    let stride = match view.opt_u64("byteStride") catch { _ => fail gltf_fail("glTF byteStride") } {
+        .Some(s) => s,
+        .None => packed,
+    }
+    if stride < packed { fail gltf_fail("glTF byteStride is smaller than one element") }
+    let byte_offset = ju64(acc, "byteOffset", 0u64)?
+    if count > 0u64 {
+        let need = byte_offset + (count - 1u64) * stride + packed
+        if need > view_len { fail gltf_fail("glTF accessor exceeds its bufferView") }
+    }
+    AccessorInfo {
+        view_offset,
+        byte_offset,
+        stride,
+        component_type: comp_type,
+        count,
+        comps,
+        view_len,
+    }
+}
+
+priv fn gltf_accessor_base(info: AccessorInfo, bin_len: u64, i: u64) -> u64 fails { GltfError } {
+    let base = info.view_offset + info.byte_offset + i * info.stride
+    let packed = info.comps * 4u64
+    if base + packed > bin_len || base + packed > info.view_offset + info.view_len {
+        fail gltf_fail("glTF accessor reads past the buffer")
+    }
+    base
+}
+
+priv fn gltf_read_vec3(bin: [u8], info: AccessorInfo) -> Vec<math.Vec3> fails { GltfError } {
+    if info.component_type != 5126u32 || info.comps != 3u64 {
+        fail gltf_fail("glTF POSITION/NORMAL accessor must be float VEC3")
+    }
+    let out = Vec.with_capacity<math.Vec3>(info.count)
+    for i in 0..info.count {
+        let base = gltf_accessor_base(info, bin.len(), i)?
+        out.push(math.Vec3.new(gltf_f32_at(bin, base), gltf_f32_at(bin, base + 4u64), gltf_f32_at(bin, base + 8u64)))
+    }
+    out
+}
+
+priv fn gltf_read_vec2(bin: [u8], info: AccessorInfo) -> Vec<(f32, f32)> fails { GltfError } {
+    if info.component_type != 5126u32 || info.comps != 2u64 {
+        fail gltf_fail("glTF TEXCOORD_0 accessor must be float VEC2")
+    }
+    let out = Vec.with_capacity<(f32, f32)>(info.count)
+    for i in 0..info.count {
+        let base = gltf_accessor_base(info, bin.len(), i)?
+        out.push((gltf_f32_at(bin, base), gltf_f32_at(bin, base + 4u64)))
+    }
+    out
+}
+
+priv fn gltf_read_indices(bin: [u8], info: AccessorInfo) -> Vec<u32> fails { GltfError } {
+    if info.comps != 1u64 { fail gltf_fail("glTF index accessor must be SCALAR") }
+    let out = Vec.with_capacity<u32>(info.count)
+    for i in 0..info.count {
+        let base = info.view_offset + info.byte_offset + i * info.stride
+        let comp_size: u64 = if info.component_type == 5125u32 || info.component_type == 5126u32 {
+            4u64
+        } else if info.component_type == 5123u32 {
+            2u64
+        } else if info.component_type == 5121u32 {
+            1u64
+        } else {
+            fail gltf_fail("glTF index componentType not supported")
+        }
+        if base + comp_size > bin.len() || base + comp_size > info.view_offset + info.view_len {
+            fail gltf_fail("glTF index accessor reads past the buffer")
+        }
+        if info.component_type == 5125u32 {
+            out.push(gltf_u32_at(bin, base))
+        } else if info.component_type == 5123u32 {
+            out.push(bin[base].to_u32() | (bin[base + 1u64].to_u32() << 8))
+        } else {
+            out.push(bin[base].to_u32())
+        }
+    }
+    out
+}
+
+// ---- Primitives, materials, textures, images ----
+
+priv fn gltf_primitive(root: std.json.Cursor, bin: [u8], prim: std.json.Cursor) -> GltfPrimitive fails { GltfError } {
+    let mode = ju64(prim, "mode", 4u64)?
+    if mode != 4u64 { fail gltf_fail("glTF primitive mode not supported (triangles only)") }
+    let attrs = jfield(prim, "attributes")?
+    let pos_cursor = match jget(attrs, "POSITION")? {
+        .Some(c) => c,
+        .None => fail gltf_fail("glTF primitive has no POSITION attribute"),
+    }
+    let pos_idx = pos_cursor.as_u64() catch { _ => fail gltf_fail("glTF POSITION accessor index") }
+    let positions = gltf_read_vec3(bin, gltf_accessor(root, pos_idx)?)?
+
+    let normals: Vec<math.Vec3> = match jget(attrs, "NORMAL")? {
+        .Some(c) => {
+            let ni = c.as_u64() catch { _ => fail gltf_fail("glTF NORMAL accessor index") }
+            gltf_read_vec3(bin, gltf_accessor(root, ni)?)?
+        },
+        .None => [],
+    }
+    let uvs: Vec<(f32, f32)> = match jget(attrs, "TEXCOORD_0")? {
+        .Some(c) => {
+            let ui = c.as_u64() catch { _ => fail gltf_fail("glTF TEXCOORD_0 accessor index") }
+            gltf_read_vec2(bin, gltf_accessor(root, ui)?)?
+        },
+        .None => [],
+    }
+    let indices: Vec<u32> = match jget(prim, "indices")? {
+        .Some(c) => {
+            let ii = c.as_u64() catch { _ => fail gltf_fail("glTF indices accessor index") }
+            gltf_read_indices(bin, gltf_accessor(root, ii)?)?
+        },
+        .None => {
+            let seq = Vec.with_capacity<u32>(positions.len())
+            for i in 0..positions.len() { seq.push(i.to_u32()) }
+            seq
+        },
+    }
+    if indices.len() == 0u64 || indices.len() % 3u64 != 0u64 {
+        fail gltf_fail("glTF primitive indices must be a non-empty triangle list")
+    }
+    for k in 0..indices.len() {
+        if indices[k].to_u64() >= positions.len() { fail gltf_fail("glTF index out of range") }
+    }
+
+    let vertices = Vec.with_capacity<MeshVertex>(positions.len())
+    let out_indices = Vec.with_capacity<u32>(indices.len())
+    let has_normals = normals.len() == positions.len()
+    let has_uvs = uvs.len() == positions.len()
+
+    if has_normals {
+        for i in 0..positions.len() {
+            let p = positions[i]
+            let n = normals[i]
+            let uv: (f32, f32) = if has_uvs { uvs[i] } else { (0.0, 0.0) }
+            vertices.push(MeshVertex { x: p.x, y: p.y, z: p.z, nx: n.x, ny: n.y, nz: n.z, u: uv.0, v: uv.1 })
+        }
+        for k in 0..indices.len() {
+            out_indices.push(indices[k])
+        }
+    } else {
+        // No vertex normals: emit one triangle at a time with a face normal.
+        for t in 0..indices.len() / 3u64 {
+            let i0 = indices[t * 3u64].to_u64()
+            let i1 = indices[t * 3u64 + 1u64].to_u64()
+            let i2 = indices[t * 3u64 + 2u64].to_u64()
+            let p0 = positions[i0]
+            let p1 = positions[i1]
+            let p2 = positions[i2]
+            let fnorm = math.Vec3.normalize_or_zero(math.Vec3.cross(math.Vec3.sub(p1, p0), math.Vec3.sub(p2, p0)))
+            push_gltf_vertex(mut vertices, mut out_indices, p0, fnorm, if has_uvs { uvs[i0] } else { (0.0, 0.0) })
+            push_gltf_vertex(mut vertices, mut out_indices, p1, fnorm, if has_uvs { uvs[i1] } else { (0.0, 0.0) })
+            push_gltf_vertex(mut vertices, mut out_indices, p2, fnorm, if has_uvs { uvs[i2] } else { (0.0, 0.0) })
+        }
+    }
+    let material = prim.opt_i64("material") catch { _ => fail gltf_fail("glTF primitive material") } ?? -1i64
+    GltfPrimitive {
+        mesh: Mesh { vertices, indices: out_indices },
+        material,
+    }
+}
+
+priv fn push_gltf_vertex(mut vertices: Vec<MeshVertex>, mut indices: Vec<u32>, p: math.Vec3, n: math.Vec3, uv: (f32, f32)) {
+    let idx = vertices.len().to_u32()
+    vertices.push(MeshVertex { x: p.x, y: p.y, z: p.z, nx: n.x, ny: n.y, nz: n.z, u: uv.0, v: uv.1 })
+    indices.push(idx)
+}
+
+priv fn gltf_tex_index(c: std.json.Cursor) -> i64 fails { GltfError } {
+    match c.opt_u64("index") catch { _ => fail gltf_fail("glTF texture index") } {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+}
+
+priv fn gltf_materials(root: std.json.Cursor) -> Vec<GltfMaterial> fails { GltfError } {
+    let out = Vec.new<GltfMaterial>()
+    let mats = match jget(root, "materials")? {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let it = mats
+    while (jnext(mut it)?) is .Some(el) {
+        let name = jstr(el, "name", "")?
+        let base_color = math.Vec3.new(1.0, 1.0, 1.0)
+        let base_tex: i64 = -1
+        let metallic: f32 = 1.0
+        let roughness: f32 = 1.0
+        if jget(el, "pbrMetallicRoughness")? is .Some(pbr) {
+            let f = jvec4(pbr, "baseColorFactor", 1.0, 1.0, 1.0, 1.0)?
+            base_color = math.Vec3.new(f.x, f.y, f.z)
+            if jget(pbr, "baseColorTexture")? is .Some(bt) {
+                base_tex = gltf_tex_index(bt)?
+            }
+            metallic = jf32(pbr, "metallicFactor", 1.0)?
+            roughness = jf32(pbr, "roughnessFactor", 1.0)?
+        }
+        let normal_tex: i64 = -1
+        let normal_scale: f32 = 1.0
+        if jget(el, "normalTexture")? is .Some(nt) {
+            normal_tex = gltf_tex_index(nt)?
+            normal_scale = jf32(nt, "scale", 1.0)?
+        }
+        out.push(GltfMaterial {
+            name,
+            base_color,
+            base_tex,
+            normal_tex,
+            normal_scale,
+            metallic,
+            roughness,
+        })
+    }
+    out
+}
+
+priv fn gltf_textures(root: std.json.Cursor) -> Vec<GltfTexture> fails { GltfError } {
+    let out = Vec.new<GltfTexture>()
+    let texs = match jget(root, "textures")? {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let it = texs
+    while (jnext(mut it)?) is .Some(el) {
+        let source = ju64(el, "source", 0u64)?
+        out.push(GltfTexture { image: source })
+    }
+    out
+}
+
+priv fn gltf_images(root: std.json.Cursor, bin: [u8]) -> Vec<GltfImage> fails { GltfError } {
+    let out = Vec.new<GltfImage>()
+    let images = match jget(root, "images")? {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let views_opt = jget(root, "bufferViews")?
+    let it = images
+    while (jnext(mut it)?) is .Some(img) {
+        let data: Vec<u8> = if jget(img, "bufferView")? is .Some(bv) {
+            let vi = bv.as_u64() catch { _ => fail gltf_fail("glTF image bufferView index") }
+            let views = match views_opt {
+                .Some(v) => v,
+                .None => fail gltf_fail("glTF image references missing bufferViews"),
+            }
+            let view = match jindex(views, vi) {
+                .Some(v) => v,
+                .None => fail gltf_fail("glTF image bufferView out of range"),
+            }
+            let off = ju64(view, "byteOffset", 0u64)?
+            let len = ju64(view, "byteLength", 0u64)?
+            if off + len > bin.len() { fail gltf_fail("glTF image exceeds the binary buffer") }
+            let bytes = Vec.with_capacity<u8>(len)
+            for k in 0..len { bytes.push(bin[(off + k)]) }
+            bytes
+        } else {
+            let uri = jstr(img, "uri", "")?
+            if !uri.starts_with("data:") { fail gltf_fail("glTF external image URIs are not supported (embed images or use GLB)") }
+            let parts = uri.split(",")
+            if parts.len() < 2 { fail gltf_fail("glTF data URI is malformed") }
+            let encoded = gltf_bytes_of(parts[1])
+            std.enc.base64_decode_vec(encoded.view_of(), std.enc.Base64.Standard) catch {
+                _ => fail gltf_fail("glTF image data URI base64 is malformed"),
+            }
+        }
+        let png = decode_png(data.view_of()) catch {
+            PngError { message } => fail gltf_fail("glTF image: ${message}"),
+        }
+        out.push(GltfImage { width: png.width, height: png.height, rgba: png.rgba })
+    }
+    out
+}
+
+// ---- Nodes and transforms ----
+
+priv fn gltf_node_transform(n: std.json.Cursor) -> math.Mat4 fails { GltfError } {
+    if jget(n, "matrix")? is .Some(m) {
+        let vals = jfloat_array(m)?
+        if vals.len() != 16u64 { fail gltf_fail("glTF node matrix needs 16 numbers") }
+        return math.Mat4.from_cols(
+            math.Vec4 { x: vals[0], y: vals[1], z: vals[2], w: vals[3] },
+            math.Vec4 { x: vals[4], y: vals[5], z: vals[6], w: vals[7] },
+            math.Vec4 { x: vals[8], y: vals[9], z: vals[10], w: vals[11] },
+            math.Vec4 { x: vals[12], y: vals[13], z: vals[14], w: vals[15] },
+        )
+    }
+    let t = jvec3(n, "translation", 0.0, 0.0, 0.0)?
+    let r = jvec4(n, "rotation", 0.0, 0.0, 0.0, 1.0)?
+    let s = jvec3(n, "scale", 1.0, 1.0, 1.0)?
+    let q = math.Quat.from_xyzw(r.x, r.y, r.z, r.w)
+    math.Mat4.from_scale_rotation_translation(s, q, t)
+}
+
+priv fn gltf_node_name(n: std.json.Cursor, meshes: Option<std.json.Cursor>, mesh_idx: i64, index: u64) -> str fails { GltfError } {
+    let name = jstr(n, "name", "")?
+    if !name.is_empty() { return name }
+    if mesh_idx >= 0i64 {
+        if meshes is .Some(ms) {
+            if jindex(ms, mesh_idx.to_u64()) is .Some(m) {
+                let mn = jstr(m, "name", "")?
+                if !mn.is_empty() { return mn }
+            }
+        }
+    }
+    "node ${index}"
+}
+
+priv fn gltf_nodes(root: std.json.Cursor, bin: [u8], meshes: Option<std.json.Cursor>, nodes_json: std.json.Cursor) -> (Vec<GltfNode>, Vec<GltfPrimitive>) fails { GltfError } {
+    let out_prims = Vec.new<GltfPrimitive>()
+    let out_nodes = Vec.new<GltfNode>()
+
+    // Root nodes: the active scene's nodes, or every node when no scene is declared.
+    let roots: Vec<u64> = []
+    let have_scene = false
+    let scenes_opt = jget(root, "scenes")?
+    if scenes_opt is .Some(scenes) {
+        let scene_idx = ju64(root, "scene", 0u64)?
+        if jindex(scenes, scene_idx) is .Some(sc) {
+            if jget(sc, "nodes")? is .Some(ns) {
+                let it = ns
+                while (jnext(mut it)?) is .Some(el) {
+                    roots.push(el.as_u64() catch { _ => fail gltf_fail("glTF scene node index") })
+                }
+                have_scene = true
+            }
+        }
+    }
+    if !have_scene {
+        let it = nodes_json
+        let i: u64 = 0
+        while (jnext(mut it)?) is .Some(el) {
+            let _ = el
+            roots.push(i)
+            i += 1
+        }
+    }
+
+    let stack: Vec<(u64, math.Mat4)> = []
+    let ri = roots.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        stack.push((roots[ri], math.Mat4.IDENTITY))
+    }
+    while stack.len() > 0u64 {
+        let top = stack.pop() ?? (0u64, math.Mat4.IDENTITY)
+        let (ni, parent) = top
+        let node = match jindex(nodes_json, ni) {
+            .Some(n) => n,
+            .None => fail gltf_fail("glTF node index out of range"),
+        }
+        let world = math.Mat4.mul(parent, gltf_node_transform(node)?)
+        let mesh_idx = node.opt_i64("mesh") catch { _ => fail gltf_fail("glTF node mesh index") } ?? -1i64
+        let node_prims: Vec<u64> = []
+        if mesh_idx >= 0i64 {
+            let ms = match meshes {
+                .Some(m) => m,
+                .None => fail gltf_fail("glTF node references mesh but there are no meshes"),
+            }
+            let mesh = match jindex(ms, mesh_idx.to_u64()) {
+                .Some(m) => m,
+                .None => fail gltf_fail("glTF mesh index out of range"),
+            }
+            if jget(mesh, "primitives")? is .Some(prims) {
+                let pit = prims
+                while (jnext(mut pit)?) is .Some(pc) {
+                    out_prims.push(gltf_primitive(root, bin, pc)?)
+                    node_prims.push(out_prims.len() - 1u64)
+                }
+            }
+        }
+        let name = gltf_node_name(node, meshes, mesh_idx, ni)?
+        out_nodes.push(GltfNode { name, primitives: node_prims, transform: world })
+        if jget(node, "children")? is .Some(children) {
+            let cit = children
+            while (jnext(mut cit)?) is .Some(cc) {
+                let child = cc.as_u64() catch { _ => fail gltf_fail("glTF child node index") }
+                stack.push((child, world))
+            }
+        }
+    }
+    (out_nodes, out_prims)
+}
+
+priv fn parse_root(root: std.json.Cursor, bin: [u8]) -> GltfAsset fails { GltfError } {
+    // Validate asset.version when present.
+    if jget(root, "asset")? is .Some(asset) {
+        let v = jstr(asset, "version", "")?
+        if !v.is_empty() && !v.starts_with("2.") { fail gltf_fail("glTF version not supported (need 2.x): ${v}") }
+    }
+    let meshes_opt = jget(root, "meshes")?
+    let nodes_json = jfield(root, "nodes")?
+    let materials = gltf_materials(root)?
+    let textures = gltf_textures(root)?
+    let images = gltf_images(root, bin)?
+    let (nodes, prims) = gltf_nodes(root, bin, meshes_opt, nodes_json)?
+    GltfAsset { nodes, primitives: prims, materials, textures, images }
+}
+
+/// Parses a binary glTF 2.0 file (.glb): JSON chunk + embedded BIN chunk + embedded PNG images.
+pub fn parse_glb(bytes: [u8]) -> GltfAsset fails { GltfError } {
+    if bytes.len() < 12u64 { fail gltf_fail("GLB too short") }
+    let magic = gltf_u32_at(bytes, 0u64)
+    if magic != 0x46546C67u32 { fail gltf_fail("not a GLB file (bad magic)") }
+    let version = gltf_u32_at(bytes, 4u64)
+    if version != 2u32 { fail gltf_fail("GLB version must be 2") }
+    let total = gltf_u32_at(bytes, 8u64).to_u64()
+    if total > bytes.len() || total < 12u64 { fail gltf_fail("GLB length is invalid") }
+    let off: u64 = 12u64
+    let json_off: u64 = 0
+    let json_len: u64 = 0
+    let bin_off: u64 = 0
+    let bin_len: u64 = 0
+    while off + 8u64 <= total {
+        let clen = gltf_u32_at(bytes, off).to_u64()
+        let ctype = gltf_u32_at(bytes, off + 4u64)
+        let data_off = off + 8u64
+        if data_off + clen > total { fail gltf_fail("GLB chunk is truncated") }
+        if ctype == 0x4E4F534Au32 {
+            json_off = data_off
+            json_len = clen
+        } else if ctype == 0x004E4942u32 {
+            bin_off = data_off
+            bin_len = clen
+        }
+        let pad = (4u64 - (clen % 4u64)) % 4u64
+        off = data_off + clen + pad
+    }
+    if json_len == 0u64 { fail gltf_fail("GLB has no JSON chunk") }
+    let json: [u8] = bytes[json_off..json_off + json_len]
+    let bin: [u8] = if bin_len > 0u64 { bytes[bin_off..bin_off + bin_len] } else { bytes[0..0] }
+    parse_root(std.json.Cursor.new(json), bin)?
+}
+
+/// Parses a text glTF 2.0 document with an optional external binary buffer.
+/// A `data:` base64 buffer URI is decoded when `bin` is empty.
+pub fn parse_gltf_json(json: [u8], bin: [u8]) -> GltfAsset fails { GltfError } {
+    let root = std.json.Cursor.new(json)
+    if bin.len() > 0u64 {
+        return parse_root(root, bin)?
+    }
+    let buffers = jfield(root, "buffers")?
+    let b0 = match jindex(buffers, 0u64) {
+        .Some(b) => b,
+        .None => fail gltf_fail("glTF has no buffers"),
+    }
+    let uri = jstr(b0, "uri", "")?
+    if !uri.starts_with("data:") {
+        fail gltf_fail("glTF buffer URI needs an external .bin file; pass its bytes as `bin`")
+    }
+    let parts = uri.split(",")
+    if parts.len() < 2 { fail gltf_fail("glTF buffer data URI is malformed") }
+    let encoded = gltf_bytes_of(parts[1])
+    let decoded = std.enc.base64_decode_vec(encoded.view_of(), std.enc.Base64.Standard) catch {
+        _ => fail gltf_fail("glTF buffer data URI base64 is malformed"),
+    }
+    parse_root(root, decoded.view_of())?
+}
+
+test "glb: parses a triangle, material, and node transform" {
+    let json_text = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"Tri\",\"mesh\":0,\"translation\":[1,2,3]}],\"meshes\":[{\"name\":\"TriMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"materials\":[{\"name\":\"Red\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.5,0.25,1.0,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.5}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6}],\"buffers\":[{\"byteLength\":102}]}"
+    let json = gltf_bytes_of(json_text)
+    while json.len() % 4u64 != 0u64 { json.push(' ') }
+    let bin = Vec.new<u8>()
+    // positions: (0,0,0) (1,0,0) (0,1,0)
+    bin.push_u32_le(0u32); bin.push_u32_le(0u32); bin.push_u32_le(0u32)
+    bin.push_u32_le(0x3F800000u32); bin.push_u32_le(0u32); bin.push_u32_le(0u32)
+    bin.push_u32_le(0u32); bin.push_u32_le(0x3F800000u32); bin.push_u32_le(0u32)
+    // normals: (0,0,1) x3
+    for _ in 0..3 {
+        bin.push_u32_le(0u32); bin.push_u32_le(0u32); bin.push_u32_le(0x3F800000u32)
+    }
+    // uvs: (0,0) (1,0) (0,1)
+    bin.push_u32_le(0u32); bin.push_u32_le(0u32)
+    bin.push_u32_le(0x3F800000u32); bin.push_u32_le(0u32)
+    bin.push_u32_le(0u32); bin.push_u32_le(0x3F800000u32)
+    // indices: 0, 1, 2
+    bin.push_u16_le(0u16); bin.push_u16_le(1u16); bin.push_u16_le(2u16)
+    assert bin.len() == 102
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+
+    let glb = Vec.new<u8>()
+    glb.push_u32_le(0x46546C67u32)
+    glb.push_u32_le(2u32)
+    let total = 12u64 + 8u64 + json.len() + 8u64 + bin.len()
+    glb.push_u32_le(total.to_u32())
+    glb.push_u32_le(json.len().to_u32())
+    glb.push_u32_le(0x4E4F534Au32)
+    for i in 0..json.len() { glb.push(json[i]) }
+    glb.push_u32_le(bin.len().to_u32())
+    glb.push_u32_le(0x004E4942u32)
+    for i in 0..bin.len() { glb.push(bin[i]) }
+
+    let asset = parse_glb(glb.view_of())?
+    assert asset.nodes.len() == 1 && asset.nodes[0].name == "Tri"
+    assert asset.nodes[0].primitives.len() == 1 && asset.nodes[0].primitives[0] == 0
+    let origin = math.Mat4.transform_point3(asset.nodes[0].transform, math.Vec3.new(0.0, 0.0, 0.0))
+    assert origin.x == 1.0 && origin.y == 2.0 && origin.z == 3.0
+    assert asset.primitives.len() == 1
+    let prim = asset.primitives[0]
+    assert prim.material == 0
+    assert prim.mesh.vertices.len() == 3 && prim.mesh.indices.len() == 3
+    assert prim.mesh.vertices[1].x == 1.0 && prim.mesh.vertices[2].y == 1.0
+    assert prim.mesh.vertices[1].u == 1.0 && prim.mesh.vertices[2].v == 1.0
+    assert prim.mesh.vertices[0].nz == 1.0
+    assert asset.materials.len() == 1
+    let mat = asset.materials[0]
+    assert mat.name == "Red" && mat.base_tex == -1 && mat.normal_tex == -1
+    assert mat.base_color.x > 0.49 && mat.base_color.x < 0.51
+    assert mat.base_color.y > 0.24 && mat.base_color.y < 0.26
+    assert mat.base_color.z > 0.99 && mat.metallic == 0.0 && mat.roughness == 0.5
+}
+
+test "glb: rejects short, non-GLB, and malformed documents" {
+    let short = gltf_bytes_of("glTF")
+    let r1 = try { parse_glb(short.view_of())? }
+    assert r1.is_err()
+    let bad = gltf_bytes_of("not a glb file at all")
+    let r2 = try { parse_glb(bad.view_of())? }
+    assert r2.is_err()
+    let bad_json = gltf_bytes_of("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0}]}")
+    while bad_json.len() % 4u64 != 0u64 { bad_json.push(' ') }
+    let glb = Vec.new<u8>()
+    glb.push_u32_le(0x46546C67u32)
+    glb.push_u32_le(2u32)
+    let total = 12u64 + 8u64 + bad_json.len()
+    glb.push_u32_le(total.to_u32())
+    glb.push_u32_le(bad_json.len().to_u32())
+    glb.push_u32_le(0x4E4F534Au32)
+    for i in 0..bad_json.len() { glb.push(bad_json[i]) }
+    let r3 = try { parse_glb(glb.view_of())? }
+    assert r3.is_err()
+}

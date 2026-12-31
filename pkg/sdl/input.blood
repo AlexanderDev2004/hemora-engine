@@ -1,0 +1,100 @@
+namespace hemora.sdl
+
+// SDL3 scancodes (SDL_scancode.h).
+pub const KEY_A: i32 = 4
+pub const KEY_C: i32 = 6
+pub const KEY_D: i32 = 7
+pub const KEY_P: i32 = 19
+pub const KEY_R: i32 = 21
+pub const KEY_S: i32 = 22
+pub const KEY_V: i32 = 25
+pub const KEY_W: i32 = 26
+pub const KEY_X: i32 = 27
+pub const KEY_Y: i32 = 28
+pub const KEY_Z: i32 = 29
+pub const KEY_ENTER: i32 = 40
+pub const KEY_ESCAPE: i32 = 41
+pub const KEY_BACKSPACE: i32 = 42
+pub const KEY_TAB: i32 = 43
+pub const KEY_SPACE: i32 = 44
+pub const KEY_DELETE: i32 = 76
+pub const KEY_HOME: i32 = 74
+pub const KEY_END: i32 = 77
+pub const KEY_RIGHT: i32 = 79
+pub const KEY_LEFT: i32 = 80
+pub const KEY_DOWN: i32 = 81
+pub const KEY_UP: i32 = 82
+
+/// Mouse snapshot for the current frame.
+@derive(Copy)
+pub struct Input {
+    pub mouse_x: f32
+    pub mouse_y: f32
+    pub mouse_buttons: u32
+}
+
+pub fn Input.poll() -> Input needs { Sdl3 } {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let buttons = Sdl3.SDL_GetMouseState(mut x, mut y)
+    Input { mouse_x: x, mouse_y: y, mouse_buttons: buttons }
+}
+
+/// Whether a key is held this frame.
+pub fn key_down(scancode: i32) -> bool needs { SdlShim } {
+    SdlShim.spike_sdl_key_down(scancode)
+}
+
+/// Horizontal/vertical axis from WASD or arrow keys, each in -1..1.
+pub fn move_axis() -> (f32, f32) needs { SdlShim } {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    if key_down(KEY_A) || key_down(KEY_LEFT) { x -= 1.0 }
+    if key_down(KEY_D) || key_down(KEY_RIGHT) { x += 1.0 }
+    if key_down(KEY_S) || key_down(KEY_DOWN) { y -= 1.0 }
+    if key_down(KEY_W) || key_down(KEY_UP) { y += 1.0 }
+    (x, y)
+}
+
+/// Current SDL keyboard modifier mask (SDL_KMOD_* bits).
+pub fn mod_state() -> u16 needs { Sdl3 } {
+    Sdl3.SDL_GetModState()
+}
+
+pub fn ctrl_down() -> bool needs { Sdl3 } {
+    (mod_state() & 0x00C0u16) != 0u16
+}
+
+pub fn shift_down() -> bool needs { Sdl3 } {
+    (mod_state() & 0x0003u16) != 0u16
+}
+
+/// Drains UTF-8 text typed since the last call (from SDL text input events).
+pub fn take_text_input() -> str needs { SdlShim } {
+    let buf = Vec.filled(128u64, 0u8)
+    let n = SdlShim.spike_sdl_text_take(mut buf.view_of_mut(), 128u32).to_u64()
+    if n == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+/// Replaces the system clipboard with `text`.
+pub fn clipboard_set(text: str) needs { SdlShim } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let v = std.bytes.Bytes.into_vec(b)
+    SdlShim.spike_sdl_clipboard_set(v.view_of(), v.len())
+}
+
+/// Reads the system clipboard as UTF-8 text (empty when unavailable).
+pub fn clipboard_get() -> str needs { SdlShim } {
+    let buf = Vec.filled(512u64, 0u8)
+    let n = SdlShim.spike_sdl_clipboard_get(mut buf.view_of_mut(), 512u32).to_u64()
+    if n == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+test "key codes and input snapshot are usable" {
+    let i = Input { mouse_x: 1.0, mouse_y: 2.0, mouse_buttons: 0u32 }
+    assert i.mouse_x == 1.0 && i.mouse_y == 2.0
+    assert KEY_W != KEY_S && KEY_LEFT != KEY_RIGHT
+}

@@ -1,0 +1,1276 @@
+namespace hemora.editor
+
+pub const NODE_W: f32 = 148.0
+pub const NODE_H: f32 = 44.0
+pub const NODE_HEADER_H: f32 = 18.0
+pub const PORT_SIZE: f32 = 10.0
+pub const GRAPH_PAD: f32 = 12.0
+pub const NODE_GAP: f32 = 26.0
+pub const UNDO_LIMIT: u64 = 64u64
+
+/// One editable field of the selected node, shown in the Tools panel.
+pub struct NodeField {
+    pub label: str
+    pub value: str
+    pub field: u32
+}
+
+const PALETTE: [u32; 6] = [0x22d3eeffu32, 0xff8a3dffu32, 0xff4f8bffu32, 0x3dffa8ffu32, 0xfacc15ffu32, 0xffffffffu32]
+
+/// Interactive node-graph editor state: selection, dragging, port-to-node linking,
+/// typed field edits, undo/redo snapshots, and JSON serialization of the `hemora.script.Graph`.
+pub struct GraphEditor {
+    pub graph: hemora.script.Graph
+    pub selected: i64
+    pub dragging: i64
+    pub drag_off_x: f32
+    pub drag_off_y: f32
+    pub linking_from: i64
+    pub mouse_x: f32
+    pub mouse_y: f32
+    pub dirty: bool
+    pub canvas_w: f32
+    pub canvas_h: f32
+    /// Row index into `selected_fields()` being typed into, or `-1`.
+    pub editing_field: i64
+    pub edit_buf: Vec<u8>
+    /// Caret position in `edit_buf` (0..len) and selection anchor (`-1` when none).
+    pub edit_caret: u64
+    pub edit_anchor: i64
+    pub undo_stack: Vec<str>
+    pub redo_stack: Vec<str>
+    drag_undo_pushed: bool
+}
+
+pub fn GraphEditor.new(move graph: hemora.script.Graph) -> GraphEditor {
+    let g = GraphEditor {
+        graph,
+        selected: -1i64,
+        dragging: -1i64,
+        drag_off_x: 0.0,
+        drag_off_y: 0.0,
+        linking_from: -1i64,
+        mouse_x: 0.0,
+        mouse_y: 0.0,
+        dirty: false,
+        canvas_w: 284.0,
+        canvas_h: 400.0,
+        editing_field: -1i64,
+        edit_buf: [],
+        edit_caret: 0u64,
+        edit_anchor: -1i64,
+        undo_stack: [],
+        redo_stack: [],
+        drag_undo_pushed: false,
+    }
+    g.auto_layout()
+    g
+}
+
+/// Legacy graphs have no saved positions (all zero): stack their nodes in one column.
+priv fn GraphEditor.auto_layout(mut g: GraphEditor) {
+    let all_zero = for i in 0..g.graph.nodes.len() {
+        let n = g.graph.nodes[i]
+        if n.x != 0.0 || n.y != 0.0 { break false }
+    } else {
+        true
+    }
+    if all_zero {
+        for i in 0..g.graph.nodes.len() {
+            let n = g.graph.nodes[i]
+            n.x = GRAPH_PAD
+            n.y = GRAPH_PAD + i.to_f32() * (NODE_H + NODE_GAP)
+            g.graph.nodes[i] = n
+        }
+    }
+}
+
+// ---- Undo / redo (JSON snapshots of the graph) ----
+
+pub fn GraphEditor.can_undo(g: GraphEditor) -> bool {
+    g.undo_stack.len() > 0u64
+}
+
+pub fn GraphEditor.can_redo(g: GraphEditor) -> bool {
+    g.redo_stack.len() > 0u64
+}
+
+priv fn GraphEditor.push_undo(mut g: GraphEditor) {
+    if g.undo_stack.len() >= UNDO_LIMIT {
+        let _ = g.undo_stack.try_remove(0u64)
+    }
+    g.undo_stack.push(std.json.encode(g.graph))
+    g.redo_stack.clear()
+}
+
+priv fn GraphEditor.after_history(mut g: GraphEditor) {
+    g.cancel_edit()
+    g.dragging = -1i64
+    g.linking_from = -1i64
+    g.drag_undo_pushed = false
+    if g.selected >= g.graph.nodes.len().to_i64() {
+        g.selected = -1i64
+    }
+    g.dirty = true
+}
+
+/// Restores the previous graph snapshot. Returns false when there is nothing to undo.
+pub fn GraphEditor.undo(mut g: GraphEditor) -> bool {
+    if g.undo_stack.len() == 0u64 { return false }
+    let last = g.undo_stack.len() - 1u64
+    let snap = match g.undo_stack.try_remove(last) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let decoded = std.json.decode<hemora.script.Graph>(snap) catch {
+        std.json.Bad { .. } => return false,
+    }
+    g.redo_stack.push(std.json.encode(g.graph))
+    g.graph = decoded
+    g.after_history()
+    true
+}
+
+/// Re-applies the last undone graph snapshot. Returns false when there is nothing to redo.
+pub fn GraphEditor.redo(mut g: GraphEditor) -> bool {
+    if g.redo_stack.len() == 0u64 { return false }
+    let last = g.redo_stack.len() - 1u64
+    let snap = match g.redo_stack.try_remove(last) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let decoded = std.json.decode<hemora.script.Graph>(snap) catch {
+        std.json.Bad { .. } => return false,
+    }
+    g.undo_stack.push(std.json.encode(g.graph))
+    g.graph = decoded
+    g.after_history()
+    true
+}
+
+// ---- Geometry and hit tests ----
+
+pub fn GraphEditor.node_rect(g: GraphEditor, i: u64) -> hemora.core.Rect {
+    let n = g.graph.nodes[i]
+    hemora.core.Rect.new(n.x, n.y, NODE_W, NODE_H)
+}
+
+pub fn GraphEditor.input_port_rect(g: GraphEditor, i: u64) -> hemora.core.Rect {
+    let n = g.graph.nodes[i]
+    hemora.core.Rect.new(n.x - 6.0, n.y + NODE_H * 0.5 - PORT_SIZE * 0.5, PORT_SIZE, PORT_SIZE)
+}
+
+pub fn GraphEditor.output_port_rect(g: GraphEditor, i: u64) -> hemora.core.Rect {
+    let n = g.graph.nodes[i]
+    hemora.core.Rect.new(n.x + NODE_W - 4.0, n.y + NODE_H * 0.5 - PORT_SIZE * 0.5, PORT_SIZE, PORT_SIZE)
+}
+
+/// Topmost node under a canvas-space point, or `-1`.
+pub fn GraphEditor.node_at(g: GraphEditor, x: f32, y: f32) -> i64 {
+    let i = g.graph.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if hemora.core.Rect.contains(g.node_rect(i), x, y) { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Node whose output port is under a canvas-space point (with a little hit slop), or `-1`.
+pub fn GraphEditor.output_port_at(g: GraphEditor, x: f32, y: f32) -> i64 {
+    let i = g.graph.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let p = g.output_port_rect(i)
+        let slop = hemora.core.Rect.new(p.x - 4.0, p.y - 4.0, p.w + 8.0, p.h + 8.0)
+        if hemora.core.Rect.contains(slop, x, y) { return i.to_i64() }
+    }
+    -1i64
+}
+
+// ---- Mouse interaction ----
+
+pub fn GraphEditor.mouse_down(mut g: GraphEditor, x: f32, y: f32) {
+    g.mouse_x = x
+    g.mouse_y = y
+    g.drag_undo_pushed = false
+    let port = g.output_port_at(x, y)
+    if port >= 0 {
+        g.selected = port
+        g.linking_from = port
+        g.dragging = -1i64
+        return
+    }
+    let hit = g.node_at(x, y)
+    g.selected = hit
+    if hit >= 0 {
+        let n = g.graph.nodes[hit.to_u64()]
+        g.dragging = hit
+        g.drag_off_x = x - n.x
+        g.drag_off_y = y - n.y
+    } else {
+        g.dragging = -1i64
+    }
+}
+
+pub fn GraphEditor.mouse_move(mut g: GraphEditor, x: f32, y: f32) {
+    g.mouse_x = x
+    g.mouse_y = y
+    if g.dragging >= 0 {
+        let i = g.dragging.to_u64()
+        let n = g.graph.nodes[i]
+        let max_x = std.f32.max(0.0, g.canvas_w - NODE_W)
+        let max_y = std.f32.max(0.0, g.canvas_h - NODE_H)
+        let nx = std.f32.clamp(x - g.drag_off_x, 0.0, max_x)
+        let ny = std.f32.clamp(y - g.drag_off_y, 0.0, max_y)
+        if nx != n.x || ny != n.y {
+            if !g.drag_undo_pushed {
+                g.push_undo()
+                g.drag_undo_pushed = true
+            }
+            n.x = nx
+            n.y = ny
+            g.graph.nodes[i] = n
+            g.dirty = true
+        }
+    }
+}
+
+pub fn GraphEditor.mouse_up(mut g: GraphEditor, x: f32, y: f32) {
+    g.mouse_x = x
+    g.mouse_y = y
+    if g.linking_from >= 0 {
+        let from = g.linking_from.to_u64()
+        let target = g.node_at(x, y)
+        if target >= 0 && target.to_u64() != from {
+            let cur = g.graph.nodes[from].next
+            if cur != target {
+                g.push_undo()
+                let _ = hemora.script.set_next(mut g.graph, from, target)
+                g.dirty = true
+            }
+        }
+        g.linking_from = -1i64
+    }
+    g.dragging = -1i64
+    g.drag_undo_pushed = false
+}
+
+// ---- Graph edits ----
+
+/// Appends a node at the next free row, links the previously selected node when it had no
+/// successor, and selects the new node.
+pub fn GraphEditor.add_op(mut g: GraphEditor, op: hemora.script.Op) {
+    g.push_undo()
+    let n = g.graph.nodes.len()
+    let x = GRAPH_PAD
+    let y = std.f32.min(GRAPH_PAD + n.to_f32() * (NODE_H + NODE_GAP), std.f32.max(GRAPH_PAD, g.canvas_h - NODE_H - GRAPH_PAD))
+    let prev = g.selected
+    g.graph.nodes.push(hemora.script.Node { op, next: -1i64, x, y })
+    let new_idx = (g.graph.nodes.len() - 1u64).to_i64()
+    if prev >= 0 && prev < new_idx {
+        let p = g.graph.nodes[prev.to_u64()]
+        if p.next == -1i64 {
+            p.next = new_idx
+            g.graph.nodes[prev.to_u64()] = p
+        }
+    }
+    g.selected = new_idx
+    g.dragging = -1i64
+    g.linking_from = -1i64
+    g.cancel_edit()
+    g.dirty = true
+}
+
+pub fn GraphEditor.delete_selected(mut g: GraphEditor) {
+    if g.selected < 0 || g.selected.to_u64() >= g.graph.nodes.len() { return }
+    g.push_undo()
+    if hemora.script.remove_node(mut g.graph, g.selected.to_u64()) {
+        g.selected = -1i64
+        g.dragging = -1i64
+        g.linking_from = -1i64
+        g.cancel_edit()
+        g.dirty = true
+    }
+}
+
+/// Moves the selected node on the canvas (arrow-key nudge).
+pub fn GraphEditor.nudge_selected(mut g: GraphEditor, dx: f32, dy: f32) {
+    if g.selected < 0 || g.selected.to_u64() >= g.graph.nodes.len() { return }
+    let i = g.selected.to_u64()
+    let n = g.graph.nodes[i]
+    let nx = std.f32.clamp(n.x + dx, 0.0, std.f32.max(0.0, g.canvas_w - NODE_W))
+    let ny = std.f32.clamp(n.y + dy, 0.0, std.f32.max(0.0, g.canvas_h - NODE_H))
+    if nx != n.x || ny != n.y {
+        g.push_undo()
+        n.x = nx
+        n.y = ny
+        g.graph.nodes[i] = n
+        g.dirty = true
+    }
+}
+
+/// Edits one field of the selected node with the `-` / `+` buttons (`field` matches
+/// `NodeField.field`; 99 = `next`).
+pub fn GraphEditor.adjust_selected(mut g: GraphEditor, field: u32, dir: i32) {
+    if g.selected < 0 || g.selected.to_u64() >= g.graph.nodes.len() { return }
+    let i = g.selected.to_u64()
+    let n = g.graph.nodes[i]
+    if field == 99u32 {
+        let len = g.graph.nodes.len().to_i64()
+        let cur = n.next
+        let next = if dir > 0 {
+            if cur + 1i64 >= len { -1i64 } else { cur + 1i64 }
+        } else {
+            if cur <= -1i64 { len - 1i64 } else { cur - 1i64 }
+        }
+        g.push_undo()
+        n.next = next
+        g.graph.nodes[i] = n
+        g.dirty = true
+        return
+    }
+    let d = dir.to_f32()
+    let new_op: hemora.script.Op = match n.op {
+        .Move { entity, dx, dy } => {
+            if field == 0u32 {
+                .Move { entity: step_entity(entity, dir), dx, dy }
+            } else if field == 1u32 {
+                .Move { entity, dx: dx + 0.5 * d, dy }
+            } else {
+                .Move { entity, dx, dy: dy + 0.5 * d }
+            }
+        },
+        .SetVel { entity, vx, vy } => {
+            if field == 0u32 {
+                .SetVel { entity: step_entity(entity, dir), vx, vy }
+            } else if field == 1u32 {
+                .SetVel { entity, vx: vx + 0.5 * d, vy }
+            } else {
+                .SetVel { entity, vx, vy: vy + 0.5 * d }
+            }
+        },
+        .SetColor { entity, color } => {
+            if field == 0u32 {
+                .SetColor { entity: step_entity(entity, dir), color }
+            } else {
+                .SetColor { entity, color: step_palette(color, dir) }
+            }
+        },
+        .Spawn { x, y, vx, vy, tex, color } => {
+            if field == 0u32 {
+                .Spawn { x: x + 0.5 * d, y, vx, vy, tex, color }
+            } else if field == 1u32 {
+                .Spawn { x, y: y + 0.5 * d, vx, vy, tex, color }
+            } else if field == 2u32 {
+                .Spawn { x, y, vx: vx + 0.5 * d, vy, tex, color }
+            } else if field == 3u32 {
+                .Spawn { x, y, vx, vy: vy + 0.5 * d, tex, color }
+            } else if field == 4u32 {
+                .Spawn { x, y, vx, vy, tex: step_tex(tex, dir), color }
+            } else {
+                .Spawn { x, y, vx, vy, tex, color: step_palette(color, dir) }
+            }
+        },
+        .Despawn { entity } => .Despawn { entity: step_entity(entity, dir) },
+        .Jump { node } => {
+            let len = g.graph.nodes.len().to_i64()
+            let raw = node.to_i64() + dir.to_i64()
+            let next = if raw < 0i64 { 0i64 } else if raw >= len { len - 1i64 } else { raw }
+            .Jump { node: next.to_u32() }
+        },
+    }
+    g.push_undo()
+    n.op = new_op
+    g.graph.nodes[i] = n
+    g.dirty = true
+}
+
+priv fn step_entity(entity: u64, dir: i32) -> u64 {
+    if dir > 0 {
+        entity + 1u64
+    } else if entity > 0u64 {
+        entity - 1u64
+    } else {
+        0u64
+    }
+}
+
+priv fn step_tex(tex: u32, dir: i32) -> u32 {
+    if dir > 0 {
+        tex + 1u32
+    } else if tex > 0u32 {
+        tex - 1u32
+    } else {
+        0u32
+    }
+}
+
+priv fn step_palette(color: u32, dir: i32) -> u32 {
+    let idx: i64 = -1i64
+    for i in 0..6u64 {
+        if PALETTE[i] == color { idx = i.to_i64() }
+    }
+    if idx < 0i64 {
+        if dir > 0 { return PALETTE[0] } else { return PALETTE[5] }
+    }
+    let next = (idx + dir.to_i64() + 6i64) % 6i64
+    PALETTE[next.to_u64()]
+}
+
+// ---- Text field editing ----
+
+pub fn GraphEditor.is_editing(g: GraphEditor) -> bool {
+    g.editing_field >= 0i64
+}
+
+/// Starts typing into field row `row` of the selected node, seeded with its current value.
+pub fn GraphEditor.begin_edit(mut g: GraphEditor, row: i64) {
+    if g.selected < 0 || g.selected.to_u64() >= g.graph.nodes.len() { return }
+    let fields = g.selected_fields()
+    if row < 0 || row.to_u64() >= fields.len() { return }
+    g.editing_field = row
+    g.edit_buf.clear()
+    let field = fields[row.to_u64()].field
+    if field == 99u32 {
+        let n = g.graph.nodes[g.selected.to_u64()]
+        let text = "${n.next}"
+        for i in 0..text.len() {
+            g.edit_buf.push(text.byte(i))
+        }
+    } else {
+        let text = fields[row.to_u64()].value
+        for i in 0..text.len() {
+            let ch = text.byte(i)
+            if ch != '#' {
+                g.edit_buf.push(ch)
+            }
+        }
+    }
+    g.edit_caret = g.edit_buf.len()
+    g.edit_anchor = -1i64
+}
+
+/// Selected byte range `(lo, hi)` in the edit buffer; `lo == hi` when nothing is selected.
+pub fn GraphEditor.edit_sel_range(g: GraphEditor) -> (u64, u64) {
+    let len = g.edit_buf.len()
+    let c = if g.edit_caret > len { len } else { g.edit_caret }
+    if g.edit_anchor < 0i64 {
+        return (c, c)
+    }
+    let raw = g.edit_anchor.to_u64()
+    let a = if raw > len { len } else { raw }
+    if a < c { (a, c) } else { (c, a) }
+}
+
+pub fn GraphEditor.edit_text(g: GraphEditor) -> str {
+    std.text.from_utf8_lossy(g.edit_buf.view_of())
+}
+
+pub fn GraphEditor.edit_selected_text(g: GraphEditor) -> str {
+    let (lo, hi) = g.edit_sel_range()
+    if hi <= lo { return "" }
+    std.text.from_utf8_lossy(g.edit_buf.view_of()[lo..hi])
+}
+
+pub fn GraphEditor.cancel_edit(mut g: GraphEditor) {
+    g.editing_field = -1i64
+    g.edit_buf.clear()
+    g.edit_caret = 0u64
+    g.edit_anchor = -1i64
+}
+
+priv fn GraphEditor.delete_range(mut g: GraphEditor, lo: u64, hi: u64) {
+    if hi <= lo { return }
+    let len = g.edit_buf.len()
+    let count = hi - lo
+    let i = lo
+    while i + count < len {
+        g.edit_buf[i] = g.edit_buf[i + count]
+        i += 1u64
+    }
+    let k: u64 = 0
+    while k < count {
+        let _ = g.edit_buf.try_remove(len - 1u64 - k)
+        k += 1u64
+    }
+    g.edit_caret = lo
+    g.edit_anchor = -1i64
+}
+
+priv fn GraphEditor.insert_char(mut g: GraphEditor, ch: u8) {
+    if g.edit_buf.len() >= 16u64 { return }
+    let old_len = g.edit_buf.len()
+    g.edit_buf.push(ch)
+    let i = old_len
+    while i > g.edit_caret {
+        g.edit_buf[i] = g.edit_buf[i - 1u64]
+        i -= 1u64
+    }
+    g.edit_buf[g.edit_caret] = ch
+    g.edit_caret += 1u64
+    g.edit_anchor = -1i64
+}
+
+pub fn GraphEditor.edit_push(mut g: GraphEditor, ch: u8) {
+    if g.editing_field < 0i64 { return }
+    if ch < 32u8 || ch > 126u8 { return }
+    let (lo, hi) = g.edit_sel_range()
+    if hi > lo { g.delete_range(lo, hi) }
+    g.insert_char(ch)
+}
+
+pub fn GraphEditor.edit_backspace(mut g: GraphEditor) {
+    if g.editing_field < 0i64 { return }
+    let (lo, hi) = g.edit_sel_range()
+    if hi > lo {
+        g.delete_range(lo, hi)
+        return
+    }
+    if g.edit_caret > 0u64 {
+        g.delete_range(g.edit_caret - 1u64, g.edit_caret)
+    }
+}
+
+pub fn GraphEditor.edit_delete(mut g: GraphEditor) {
+    if g.editing_field < 0i64 { return }
+    let (lo, hi) = g.edit_sel_range()
+    if hi > lo {
+        g.delete_range(lo, hi)
+        return
+    }
+    if g.edit_caret < g.edit_buf.len() {
+        g.delete_range(g.edit_caret, g.edit_caret + 1u64)
+    }
+}
+
+pub fn GraphEditor.edit_left(mut g: GraphEditor, extend: bool) {
+    if g.editing_field < 0i64 { return }
+    let (lo, hi) = g.edit_sel_range()
+    if !extend && hi > lo {
+        g.edit_caret = lo
+        g.edit_anchor = -1i64
+        return
+    }
+    if extend && g.edit_anchor < 0i64 {
+        g.edit_anchor = g.edit_caret.to_i64()
+    }
+    if g.edit_caret > 0u64 {
+        g.edit_caret -= 1u64
+    }
+    if extend && g.edit_anchor == g.edit_caret.to_i64() {
+        g.edit_anchor = -1i64
+    }
+}
+
+pub fn GraphEditor.edit_right(mut g: GraphEditor, extend: bool) {
+    if g.editing_field < 0i64 { return }
+    let (lo, hi) = g.edit_sel_range()
+    if !extend && hi > lo {
+        g.edit_caret = hi
+        g.edit_anchor = -1i64
+        return
+    }
+    if extend && g.edit_anchor < 0i64 {
+        g.edit_anchor = g.edit_caret.to_i64()
+    }
+    if g.edit_caret < g.edit_buf.len() {
+        g.edit_caret += 1u64
+    }
+    if extend && g.edit_anchor == g.edit_caret.to_i64() {
+        g.edit_anchor = -1i64
+    }
+}
+
+pub fn GraphEditor.edit_home(mut g: GraphEditor, extend: bool) {
+    if g.editing_field < 0i64 { return }
+    if extend {
+        if g.edit_anchor < 0i64 { g.edit_anchor = g.edit_caret.to_i64() }
+    } else {
+        g.edit_anchor = -1i64
+    }
+    g.edit_caret = 0u64
+    if extend && g.edit_anchor == 0i64 { g.edit_anchor = -1i64 }
+}
+
+pub fn GraphEditor.edit_end(mut g: GraphEditor, extend: bool) {
+    if g.editing_field < 0i64 { return }
+    if extend {
+        if g.edit_anchor < 0i64 { g.edit_anchor = g.edit_caret.to_i64() }
+    } else {
+        g.edit_anchor = -1i64
+    }
+    g.edit_caret = g.edit_buf.len()
+    if extend && g.edit_anchor == g.edit_caret.to_i64() { g.edit_anchor = -1i64 }
+}
+
+pub fn GraphEditor.edit_select_all(mut g: GraphEditor) {
+    if g.editing_field < 0i64 { return }
+    g.edit_anchor = 0i64
+    g.edit_caret = g.edit_buf.len()
+}
+
+/// Places the caret at `pos` (clamped) and clears any selection.
+pub fn GraphEditor.set_edit_caret(mut g: GraphEditor, pos: u64) {
+    let len = g.edit_buf.len()
+    g.edit_caret = if pos > len { len } else { pos }
+    g.edit_anchor = -1i64
+}
+
+priv fn is_word_byte(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-'
+}
+
+/// Selects the word (letters, digits, `_`, `.`, `-`) around byte position `pos`, so a
+/// double-click in a numeric or color field grabs the whole value token. Returns false
+/// and places the caret at `pos` when there is no word there.
+pub fn GraphEditor.select_word_at(mut g: GraphEditor, pos: u64) -> bool {
+    if g.editing_field < 0i64 { return false }
+    let len = g.edit_buf.len()
+    let p = if pos > len { len } else { pos }
+    let idx: i64 = -1i64
+    if p < len && is_word_byte(g.edit_buf[p]) {
+        idx = p.to_i64()
+    } else if p > 0u64 && is_word_byte(g.edit_buf[p - 1u64]) {
+        idx = (p - 1u64).to_i64()
+    }
+    if idx < 0i64 {
+        g.set_edit_caret(p)
+        return false
+    }
+    let lo = idx.to_u64()
+    let hi = idx.to_u64() + 1u64
+    while lo > 0u64 && is_word_byte(g.edit_buf[lo - 1u64]) { lo -= 1u64 }
+    while hi < len && is_word_byte(g.edit_buf[hi]) { hi += 1u64 }
+    g.edit_anchor = lo.to_i64()
+    g.edit_caret = hi
+    true
+}
+
+/// Starts a mouse-drag selection at `pos`: the anchor and caret both move there.
+pub fn GraphEditor.start_caret_drag(mut g: GraphEditor, pos: u64) {
+    let len = g.edit_buf.len()
+    let c = if pos > len { len } else { pos }
+    g.edit_caret = c
+    g.edit_anchor = c.to_i64()
+}
+
+/// Extends an in-progress drag selection to `pos`, keeping the anchor fixed.
+pub fn GraphEditor.drag_caret_to(mut g: GraphEditor, pos: u64) {
+    let len = g.edit_buf.len()
+    g.edit_caret = if pos > len { len } else { pos }
+}
+
+/// Ends a drag selection; a drag that returned to its anchor leaves no selection.
+pub fn GraphEditor.finish_caret_drag(mut g: GraphEditor) {
+    if g.edit_anchor >= 0i64 && g.edit_anchor.to_u64() == g.edit_caret {
+        g.edit_anchor = -1i64
+    }
+}
+
+/// Copies the selection, or the whole field when nothing is selected.
+pub fn GraphEditor.edit_copy(g: GraphEditor) -> str {
+    let (lo, hi) = g.edit_sel_range()
+    if hi > lo {
+        return g.edit_selected_text()
+    }
+    g.edit_text()
+}
+
+/// Cuts the selection, or clears the whole field when nothing is selected.
+pub fn GraphEditor.edit_cut(mut g: GraphEditor) -> str {
+    let (lo, hi) = g.edit_sel_range()
+    if hi > lo {
+        let text = g.edit_selected_text()
+        g.delete_range(lo, hi)
+        return text
+    }
+    let text = g.edit_text()
+    g.edit_buf.clear()
+    g.edit_caret = 0u64
+    g.edit_anchor = -1i64
+    text
+}
+
+/// Inserts printable ASCII from `text` at the caret (replacing any selection), up to 16 bytes.
+pub fn GraphEditor.edit_paste(mut g: GraphEditor, text: str) {
+    if g.editing_field < 0i64 { return }
+    let (lo, hi) = g.edit_sel_range()
+    if hi > lo { g.delete_range(lo, hi) }
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch >= 32u8 && ch <= 126u8 && g.edit_buf.len() < 16u64 {
+            g.insert_char(ch)
+        }
+    }
+}
+
+/// Applies the typed buffer to the selected node: 1 = applied, 0 = invalid value,
+/// -1 = no edit was active.
+pub fn GraphEditor.commit_edit(mut g: GraphEditor) -> i32 {
+    if g.editing_field < 0i64 { return -1 }
+    let row = g.editing_field
+    let fields = g.selected_fields()
+    if row.to_u64() >= fields.len() {
+        g.cancel_edit()
+        return 0
+    }
+    let field = fields[row.to_u64()].field
+    let text = g.edit_text()
+    g.cancel_edit()
+    if g.apply_text(field, text) { 1 } else { 0 }
+}
+
+priv fn GraphEditor.apply_text(mut g: GraphEditor, field: u32, text: str) -> bool {
+    if g.selected < 0 || g.selected.to_u64() >= g.graph.nodes.len() { return false }
+    let i = g.selected.to_u64()
+    let n = g.graph.nodes[i]
+    if field == 99u32 {
+        let v = match parse_i64_opt(text) { .Some(x) => x, .None => return false }
+        if v < -1i64 || v >= g.graph.nodes.len().to_i64() { return false }
+        if v != n.next {
+            g.push_undo()
+            n.next = v
+            g.graph.nodes[i] = n
+            g.dirty = true
+        }
+        return true
+    }
+    let new_op: hemora.script.Op = match n.op {
+        .Move { entity, dx, dy } => {
+            if field == 0u32 {
+                .Move { entity: match parse_u64_opt(text) { .Some(x) => x, .None => return false }, dx, dy }
+            } else if field == 1u32 {
+                .Move { entity, dx: match parse_f32_opt(text) { .Some(x) => x, .None => return false }, dy }
+            } else if field == 2u32 {
+                .Move { entity, dx, dy: match parse_f32_opt(text) { .Some(x) => x, .None => return false } }
+            } else {
+                return false
+            }
+        },
+        .SetVel { entity, vx, vy } => {
+            if field == 0u32 {
+                .SetVel { entity: match parse_u64_opt(text) { .Some(x) => x, .None => return false }, vx, vy }
+            } else if field == 1u32 {
+                .SetVel { entity, vx: match parse_f32_opt(text) { .Some(x) => x, .None => return false }, vy }
+            } else if field == 2u32 {
+                .SetVel { entity, vx, vy: match parse_f32_opt(text) { .Some(x) => x, .None => return false } }
+            } else {
+                return false
+            }
+        },
+        .SetColor { entity, color } => {
+            if field == 0u32 {
+                .SetColor { entity: match parse_u64_opt(text) { .Some(x) => x, .None => return false }, color }
+            } else if field == 1u32 {
+                .SetColor { entity, color: match parse_color_opt(text) { .Some(c) => c, .None => return false } }
+            } else {
+                return false
+            }
+        },
+        .Spawn { x, y, vx, vy, tex, color } => {
+            if field == 0u32 {
+                .Spawn { x: match parse_f32_opt(text) { .Some(v) => v, .None => return false }, y, vx, vy, tex, color }
+            } else if field == 1u32 {
+                .Spawn { x, y: match parse_f32_opt(text) { .Some(v) => v, .None => return false }, vx, vy, tex, color }
+            } else if field == 2u32 {
+                .Spawn { x, y, vx: match parse_f32_opt(text) { .Some(v) => v, .None => return false }, vy, tex, color }
+            } else if field == 3u32 {
+                .Spawn { x, y, vx, vy: match parse_f32_opt(text) { .Some(v) => v, .None => return false }, tex, color }
+            } else if field == 4u32 {
+                .Spawn { x, y, vx, vy, tex: match parse_u64_opt(text) { .Some(v) => v.to_u32(), .None => return false }, color }
+            } else if field == 5u32 {
+                .Spawn { x, y, vx, vy, tex, color: match parse_color_opt(text) { .Some(c) => c, .None => return false } }
+            } else {
+                return false
+            }
+        },
+        .Despawn { entity } => {
+            if field == 0u32 {
+                .Despawn { entity: match parse_u64_opt(text) { .Some(x) => x, .None => return false } }
+            } else {
+                return false
+            }
+        },
+        .Jump { node } => {
+            if field == 0u32 {
+                let v = match parse_u64_opt(text) { .Some(x) => x, .None => return false }
+                if v >= g.graph.nodes.len() { return false }
+                .Jump { node: v.to_u32() }
+            } else {
+                return false
+            }
+        },
+    }
+    if std.json.encode(n.op) == std.json.encode(new_op) { return true }
+    g.push_undo()
+    n.op = new_op
+    g.graph.nodes[i] = n
+    g.dirty = true
+    true
+}
+
+priv fn parse_f32_opt(text: str) -> Option<f32> {
+    let v = try { std.num.parse_f32(text)? } catch {
+        std.Malformed => return .None,
+    }
+    .Some(v)
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    let v = try { std.num.parse_u64(text)? } catch {
+        std.Malformed => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+priv fn parse_i64_opt(text: str) -> Option<i64> {
+    let v = try { std.num.parse_i64(text)? } catch {
+        std.Malformed => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+/// Parses `#rrggbb`, `rrggbb`, or `#rrggbbaa` / `rrggbbaa` into 0xRRGGBBAA.
+priv fn parse_color_opt(text: str) -> Option<u32> {
+    let s = if text.starts_with("#") { text[1..text.len()] } else { text }
+    let bytes = std.enc.hex_decode_vec(s) catch {
+        std.Malformed { .. } => return .None,
+    }
+    if bytes.len() == 3u64 {
+        .Some((bytes[0].to_u32() << 24) | (bytes[1].to_u32() << 16) | (bytes[2].to_u32() << 8) | 0xFFu32)
+    } else if bytes.len() == 4u64 {
+        .Some((bytes[0].to_u32() << 24) | (bytes[1].to_u32() << 16) | (bytes[2].to_u32() << 8) | bytes[3].to_u32())
+    } else {
+        .None
+    }
+}
+
+// ---- Presentation helpers ----
+
+/// Labels and formatted values for the selected node's editable fields.
+pub fn GraphEditor.selected_fields(g: GraphEditor) -> Vec<NodeField> {
+    let out = Vec.new<NodeField>()
+    if g.selected < 0 || g.selected.to_u64() >= g.graph.nodes.len() { return out }
+    let n = g.graph.nodes[g.selected.to_u64()]
+    match n.op {
+        .Move { entity, dx, dy } => {
+            out.push(NodeField { label: "entity", value: "${entity}", field: 0u32 })
+            out.push(NodeField { label: "dx", value: fmt1(dx), field: 1u32 })
+            out.push(NodeField { label: "dy", value: fmt1(dy), field: 2u32 })
+        },
+        .SetVel { entity, vx, vy } => {
+            out.push(NodeField { label: "entity", value: "${entity}", field: 0u32 })
+            out.push(NodeField { label: "vx", value: fmt1(vx), field: 1u32 })
+            out.push(NodeField { label: "vy", value: fmt1(vy), field: 2u32 })
+        },
+        .SetColor { entity, color } => {
+            out.push(NodeField { label: "entity", value: "${entity}", field: 0u32 })
+            out.push(NodeField { label: "color", value: "#${hex6(color)}", field: 1u32 })
+        },
+        .Spawn { x, y, vx, vy, tex, color } => {
+            out.push(NodeField { label: "x", value: fmt1(x), field: 0u32 })
+            out.push(NodeField { label: "y", value: fmt1(y), field: 1u32 })
+            out.push(NodeField { label: "vx", value: fmt1(vx), field: 2u32 })
+            out.push(NodeField { label: "vy", value: fmt1(vy), field: 3u32 })
+            out.push(NodeField { label: "tex", value: "${tex}", field: 4u32 })
+            out.push(NodeField { label: "color", value: "#${hex6(color)}", field: 5u32 })
+        },
+        .Despawn { entity } => {
+            out.push(NodeField { label: "entity", value: "${entity}", field: 0u32 })
+        },
+        .Jump { node } => {
+            out.push(NodeField { label: "node", value: "${node}", field: 0u32 })
+        },
+    }
+    let next_label = if n.next < 0i64 { "end" } else { "${n.next}" }
+    out.push(NodeField { label: "next", value: next_label, field: 99u32 })
+    out
+}
+
+pub fn op_name(op: hemora.script.Op) -> str {
+    match op {
+        .Move { .. } => "Move",
+        .SetVel { .. } => "SetVel",
+        .SetColor { .. } => "SetColor",
+        .Spawn { .. } => "Spawn",
+        .Despawn { .. } => "Despawn",
+        .Jump { .. } => "Jump",
+    }
+}
+
+/// One-line description shown inside a graph node box (fits ~17 characters at 8 px/glyph).
+pub fn op_summary(op: hemora.script.Op) -> str {
+    match op {
+        .Move { entity, dx, dy } => "e${entity} ${fmt1(dx)},${fmt1(dy)}",
+        .SetVel { entity, vx, vy } => "e${entity} v${fmt1(vx)},${fmt1(vy)}",
+        .SetColor { entity, color } => "e${entity} #${hex6(color)}",
+        .Spawn { x, y, tex, color, .. } => "t${tex} ${fmt1(x)},${fmt1(y)} #${hex6(color)}",
+        .Despawn { entity } => "e${entity}",
+        .Jump { node } => "-> node ${node}",
+    }
+}
+
+/// Compact JSON for the graph (includes node positions so the editor reopens the same layout).
+pub fn GraphEditor.to_json(g: GraphEditor) -> str {
+    std.json.encode(g.graph)
+}
+
+pub fn fmt1(v: f32) -> str {
+    let scaled = (v * 10.0).round().to_i64()
+    let neg = scaled < 0i64
+    let mag = if neg { -scaled } else { scaled }
+    let whole = mag / 10i64
+    let frac = mag % 10i64
+    if neg {
+        "-${whole}.${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn hex6(color: u32) -> str {
+    let rgb = [((color >> 24) & 0xFF).to_u8(), ((color >> 16) & 0xFF).to_u8(), ((color >> 8) & 0xFF).to_u8()]
+    let out = ""
+    std.enc.push_hex(mut out, rgb, 3u64)
+    out
+}
+
+test "graph editor drags, links, edits fields, deletes, and serializes" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 7u64, dx: 1.5, dy: 0.0 })
+        .op(.SetColor { entity: 7u64, color: 0x22d3eeffu32 })
+        .build()
+    let g = GraphEditor.new(move graph)
+    // auto layout gives legacy graphs (all zero) a column of positions
+    assert g.graph.nodes[0].x == GRAPH_PAD && g.graph.nodes[0].y == GRAPH_PAD
+    assert g.graph.nodes[1].y == GRAPH_PAD + NODE_H + NODE_GAP
+    assert !g.dirty && !g.can_undo() && !g.can_redo()
+
+    // select and drag node 0 by (+20, +10)
+    let r0 = g.node_rect(0u64)
+    g.mouse_down(r0.x + 10.0, r0.y + 10.0)
+    assert g.selected == 0 && g.dragging == 0
+    g.mouse_move(r0.x + 30.0, r0.y + 20.0)
+    g.mouse_up(r0.x + 30.0, r0.y + 20.0)
+    assert g.graph.nodes[0].x == GRAPH_PAD + 20.0 && g.graph.nodes[0].y == GRAPH_PAD + 10.0
+    assert g.dirty && g.selected == 0
+    assert g.can_undo() && g.undo_stack.len() == 1u64
+
+    // edit dx (+0.5) and entity (+1)
+    g.adjust_selected(1u32, 1)
+    g.adjust_selected(0u32, 1)
+    assert g.graph.nodes[0].op is .Move { entity, dx, .. } && entity == 8 && dx == 2.0
+
+    // drag from node 1's output port onto node 0 creates a link
+    let out1 = g.output_port_rect(1u64)
+    let t0 = g.node_rect(0u64)
+    g.mouse_down(out1.x + 2.0, out1.y + 2.0)
+    assert g.linking_from == 1 && g.selected == 1
+    g.mouse_up(t0.x + 20.0, t0.y + 20.0)
+    assert g.linking_from == -1 && g.graph.nodes[1].next == 0
+
+    // field 99 cycles next through 0..len-1 and -1 (end)
+    g.adjust_selected(99u32, 1)
+    assert g.graph.nodes[1].next == 1
+    g.adjust_selected(99u32, 1)
+    assert g.graph.nodes[1].next == -1
+    g.adjust_selected(99u32, -1)
+    assert g.graph.nodes[1].next == 1
+    g.adjust_selected(99u32, -1)
+    assert g.graph.nodes[1].next == 0
+
+    // add a Jump node: it is appended, selected, and linked from the previously selected node
+    g.add_op(.Jump { node: 0u32 })
+    assert g.graph.nodes.len() == 3 && g.selected == 2
+    assert g.graph.nodes[2].op is .Jump { node } && node == 0
+    let fields = g.selected_fields()
+    assert fields.len() == 2 && fields[0].label == "node" && fields[1].label == "next"
+
+    // JSON round trip keeps positions and links
+    let json = g.to_json()
+    let back = std.json.decode<hemora.script.Graph>(json)?
+    assert back.nodes.len() == 3
+    assert back.nodes[0].x == GRAPH_PAD + 20.0 && back.nodes[0].y == GRAPH_PAD + 10.0
+    assert back.nodes[1].next == 0 && back.nodes[2].op is .Jump { node } && node == 0
+
+    // deleting node 1 rewires links and keeps the rest valid
+    g.selected = 1
+    g.delete_selected()
+    assert g.graph.nodes.len() == 2 && g.selected == -1
+    assert g.graph.nodes[0].op is .Move { entity, .. } && entity == 8
+    assert g.graph.nodes[1].op is .Jump { node } && node == 0
+    assert g.dirty
+}
+
+test "graph editor undo and redo restore snapshots" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 })
+        .build()
+    let g = GraphEditor.new(move graph)
+    g.mouse_down(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    g.mouse_up(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    assert g.selected == 0
+
+    g.add_op(.SetVel { entity: 1u64, vx: 5.0, vy: 0.0 })
+    assert g.graph.nodes.len() == 2
+    g.adjust_selected(1u32, 2)
+    assert g.graph.nodes[1].op is .SetVel { vx, .. } && vx == 6.0
+    g.delete_selected()
+    assert g.graph.nodes.len() == 1
+
+    // undo delete, undo field edit, undo add
+    assert g.undo()
+    assert g.graph.nodes.len() == 2 && g.graph.nodes[1].op is .SetVel { vx, .. } && vx == 6.0
+    assert g.undo()
+    assert g.graph.nodes[1].op is .SetVel { vx, .. } && vx == 5.0
+    assert g.undo()
+    assert g.graph.nodes.len() == 1
+    assert !g.undo()
+
+    // redo re-applies add, edit, delete in order
+    assert g.redo()
+    assert g.graph.nodes.len() == 2 && g.graph.nodes[1].op is .SetVel { vx, .. } && vx == 5.0
+    assert g.redo()
+    assert g.graph.nodes[1].op is .SetVel { vx, .. } && vx == 6.0
+    assert g.redo()
+    assert g.graph.nodes.len() == 1
+    assert !g.redo()
+
+    // a new edit after undo clears the redo stack
+    assert g.undo()
+    assert g.can_redo()
+    g.add_op(.Jump { node: 0u32 })
+    assert !g.can_redo()
+}
+
+test "graph editor text fields parse numbers and colors" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 7u64, dx: 1.5, dy: 0.0 })
+        .op(.SetColor { entity: 7u64, color: 0x22d3eeffu32 })
+        .build()
+    let g = GraphEditor.new(move graph)
+    g.mouse_down(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    g.mouse_up(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    assert g.selected == 0
+
+    // typing "12" into entity
+    g.begin_edit(0i64)
+    assert g.is_editing() && g.edit_text() == "7"
+    g.edit_backspace()
+    assert g.edit_text() == ""
+    g.edit_push('1')
+    g.edit_push('2')
+    assert g.edit_text() == "12"
+    assert g.commit_edit() == 1
+    assert !g.is_editing()
+    assert g.graph.nodes[0].op is .Move { entity, .. } && entity == 12
+
+    // typing "-2.25" into dy
+    g.begin_edit(2i64)
+    while g.edit_buf.len() > 0u64 {
+        g.edit_backspace()
+    }
+    let num = "-2.25"
+    for i in 0..num.len() {
+        g.edit_push(num.byte(i))
+    }
+    assert g.commit_edit() == 1
+    assert g.graph.nodes[0].op is .Move { dy, .. } && dy == -2.25
+
+    // invalid number is rejected and leaves the graph unchanged
+    g.begin_edit(1i64)
+    g.edit_push('x')
+    assert g.commit_edit() == 0
+    assert g.graph.nodes[0].op is .Move { dx, .. } && dx == 1.5
+
+    // color hex parsing on node 1
+    g.mouse_down(GRAPH_PAD + 5.0, GRAPH_PAD + NODE_H + NODE_GAP + 5.0)
+    g.mouse_up(GRAPH_PAD + 5.0, GRAPH_PAD + NODE_H + NODE_GAP + 5.0)
+    assert g.selected == 1
+    g.begin_edit(1i64)
+    assert g.edit_text() == "22d3ee"
+    for _ in 0..6 {
+        g.edit_backspace()
+    }
+    let hex = "ff8800"
+    for i in 0..hex.len() {
+        g.edit_push(hex.byte(i))
+    }
+    assert g.commit_edit() == 1
+    assert g.graph.nodes[1].op is .SetColor { color, .. } && color == 0xff8800ff
+
+    // next field accepts -1..len-1 and seeds -1 as "-1"
+    g.begin_edit(2i64)
+    assert g.edit_text() == "-1"
+    while g.edit_buf.len() > 0u64 {
+        g.edit_backspace()
+    }
+    g.edit_push('0')
+    assert g.commit_edit() == 1
+    assert g.graph.nodes[1].next == 0
+    g.begin_edit(2i64)
+    while g.edit_buf.len() > 0u64 {
+        g.edit_backspace()
+    }
+    g.edit_push('-')
+    g.edit_push('1')
+    assert g.commit_edit() == 1
+    assert g.graph.nodes[1].next == -1
+    g.begin_edit(2i64)
+    while g.edit_buf.len() > 0u64 {
+        g.edit_backspace()
+    }
+    g.edit_push('9')
+    assert g.commit_edit() == 0
+    assert g.graph.nodes[1].next == -1
+    g.cancel_edit()
+}
+
+test "graph editor double-click word selection spans tokens" {
+    let graph = hemora.script.Builder.new().op(.Move { entity: 7u64, dx: 1.5, dy: 0.0 }).build()
+    let g = GraphEditor.new(move graph)
+    g.mouse_down(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    g.mouse_up(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    g.begin_edit(2i64)  // dy = "0.0"
+    assert g.edit_text() == "0.0"
+    // inside the number, before it, and after it all select the whole token
+    assert g.select_word_at(1u64)
+    let (lo, hi) = g.edit_sel_range()
+    assert lo == 0u64 && hi == 3u64 && g.edit_selected_text() == "0.0"
+    assert g.select_word_at(0u64) && g.edit_selected_text() == "0.0"
+    assert g.select_word_at(3u64) && g.edit_selected_text() == "0.0"
+
+    // sign and decimal point belong to the word
+    g.edit_select_all()
+    g.edit_backspace()
+    let num = "-2.25"
+    for i in 0..num.len() { g.edit_push(num.byte(i)) }
+    assert g.select_word_at(3u64) && g.edit_selected_text() == "-2.25"
+
+    // whitespace splits words: selecting "cd" stops at the space, "ab" stops before it
+    g.edit_select_all()
+    g.edit_backspace()
+    let txt = "ab cd"
+    for i in 0..txt.len() { g.edit_push(txt.byte(i)) }
+    assert g.select_word_at(4u64) && g.edit_selected_text() == "cd"
+    assert g.select_word_at(0u64) && g.edit_selected_text() == "ab"
+
+    // no word at the caret clears the selection and returns false
+    g.edit_select_all()
+    g.edit_backspace()
+    g.edit_push('+')
+    g.edit_push('+')
+    assert !g.select_word_at(1u64)
+    let (lo2, hi2) = g.edit_sel_range()
+    assert lo2 == 1u64 && hi2 == 1u64
+
+    // empty buffer is a no-op
+    g.edit_backspace()
+    g.edit_backspace()
+    assert !g.select_word_at(0u64) && g.edit_caret == 0u64
+}
+
+test "graph editor formats floats and op summaries" {
+    assert fmt1(1.5) == "1.5" && fmt1(-3.5) == "-3.5" && fmt1(0.0) == "0.0" && fmt1(20.0) == "20.0"
+    assert op_name(.SetVel { entity: 1, vx: 1.0, vy: 2.0 }) == "SetVel"
+    assert op_summary(.Jump { node: 0u32 }) == "-> node 0"
+    assert op_summary(.Move { entity: 97, dx: 1.5, dy: 0.0 }) == "e97 1.5,0.0"
+    assert op_summary(.SetColor { entity: 1, color: 0x22d3eeff }) == "e1 #22d3ee"
+}
+
+test "graph editor caret movement, selection, copy, cut, and paste" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 7u64, dx: 1.5, dy: 0.0 })
+        .build()
+    let g = GraphEditor.new(move graph)
+    g.mouse_down(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    g.mouse_up(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    assert g.selected == 0
+
+    // caret starts at the end of "7"
+    g.begin_edit(0i64)
+    assert g.edit_text() == "7" && g.edit_caret == 1u64 && g.edit_anchor == -1i64
+    // move left, insert "0" in front -> "07" with caret at 1
+    g.edit_left(false)
+    assert g.edit_caret == 0u64
+    g.edit_push('0')
+    assert g.edit_text() == "07" && g.edit_caret == 1u64
+    // forward delete removes the char at the caret
+    g.edit_delete()
+    assert g.edit_text() == "0" && g.edit_caret == 1u64
+    g.edit_home(false)
+    assert g.edit_caret == 0u64
+    g.edit_push('1')
+    assert g.edit_text() == "10" && g.edit_caret == 1u64
+    g.edit_end(false)
+    assert g.edit_caret == 2u64
+
+    // shift+left selects the last char; typing replaces the selection
+    g.edit_left(true)
+    let (lo, hi) = g.edit_sel_range()
+    assert lo == 1u64 && hi == 2u64 && g.edit_selected_text() == "0"
+    g.edit_push('2')
+    assert g.edit_text() == "12" && g.edit_anchor == -1i64
+    assert g.commit_edit() == 1
+    assert g.graph.nodes[0].op is .Move { entity, .. } && entity == 12u64
+
+    // reopen: select all, copy, cut, paste
+    g.begin_edit(0i64)
+    g.edit_select_all()
+    let (lo2, hi2) = g.edit_sel_range()
+    assert lo2 == 0u64 && hi2 == 2u64
+    assert g.edit_copy() == "12"
+    assert g.edit_cut() == "12"
+    assert g.edit_text() == "" && g.edit_caret == 0u64
+    g.edit_paste("34")
+    assert g.edit_text() == "34" && g.edit_caret == 2u64
+    // paste replaces a selection and filters non-printable / clamps to 16 chars
+    g.edit_home(false)
+    g.edit_right(false)
+    assert g.edit_caret == 1u64 && g.edit_anchor == -1i64
+    g.edit_paste("99")
+    assert g.edit_text() == "3994"
+    g.edit_paste("00000000000000000000")
+    assert g.edit_buf.len() == 16u64
+    // set_edit_caret clamps and clears selection
+    g.set_edit_caret(3u64)
+    assert g.edit_caret == 3u64 && g.edit_anchor == -1i64
+    g.set_edit_caret(999u64)
+    assert g.edit_caret == 16u64
+    g.cancel_edit()
+    assert !g.is_editing() && g.edit_caret == 0u64
+}
+
+test "graph editor mouse-drag selection" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 7u64, dx: 1.5, dy: 0.0 })
+        .build()
+    let g = GraphEditor.new(move graph)
+    g.mouse_down(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    g.mouse_up(GRAPH_PAD + 5.0, GRAPH_PAD + 5.0)
+    assert g.selected == 0
+    g.begin_edit(0i64)
+    assert g.edit_text() == "7" && g.edit_caret == 1u64
+
+    // drag from the end back to the start selects the whole value
+    g.start_caret_drag(1u64)
+    assert g.edit_anchor == 1i64 && g.edit_caret == 1u64
+    g.drag_caret_to(0u64)
+    let (lo, hi) = g.edit_sel_range()
+    assert lo == 0u64 && hi == 1u64 && g.edit_selected_text() == "7"
+    g.finish_caret_drag()
+    assert g.edit_anchor == 1i64
+    // typing replaces the dragged selection
+    g.edit_push('5')
+    assert g.edit_text() == "5" && g.edit_anchor == -1i64
+
+    // a click (drag that never moves) collapses to a caret with no selection
+    g.start_caret_drag(1u64)
+    g.finish_caret_drag()
+    assert g.edit_anchor == -1i64 && g.edit_caret == 1u64
+    let (lo2, hi2) = g.edit_sel_range()
+    assert lo2 == 1u64 && hi2 == 1u64
+    g.cancel_edit()
+}

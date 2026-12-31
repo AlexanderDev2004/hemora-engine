@@ -1,0 +1,15 @@
+Package {
+    name: "hemora.gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "math", source: .Blood }, Dep { name: "hemora.core" }]
+    ffi: Ffi {
+        symbols: ["wgpu*", "spike_wgpu_*"]
+        linux: Link {
+            c_sources: ["wgpu_shim.c"]
+            include_dirs: ["vendor/include"]
+            libs: ["wgpu_native"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+    }
+}

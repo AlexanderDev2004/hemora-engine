@@ -1,0 +1,989 @@
+namespace hemora.gpu
+
+const WHITE_PIXEL: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+const FLAT_NORMAL_PIXEL: [u8; 4] = [128u8, 128u8, 255u8, 255u8]
+
+/// A 2D RGBA8 texture with its sampler and bind group.
+@derive(Copy)
+pub struct GpuTexture {
+    pub texture: Texture
+    pub view: TextureView
+    pub sampler: Sampler
+    pub bind_group: BindGroup
+}
+
+/// One GPU context: instance + adapter + device + queue, plus default textures.
+/// `white` is a 1x1 white base-color texture and `flat_normal` a 1x1 flat normal map,
+/// used by mesh draws that do not supply their own material textures.
+@derive(Copy)
+pub struct Gpu {
+    instance: Instance
+    adapter: Adapter
+    device: Device
+    queue: Queue
+    layout: BindGroupLayout
+    mesh_layout: BindGroupLayout
+    material_layout: BindGroupLayout
+    white: GpuTexture
+    flat_normal: GpuTexture
+}
+
+pub fn gpu_error() -> str needs { WgpuShim } {
+    WgpuShim.spike_wgpu_last_error().to_str() ?? "unknown GPU error"
+}
+
+pub fn Gpu.init_headless() -> Option<Gpu> needs { Wgpu, WgpuShim } {
+    let instance = match WgpuShim.spike_wgpu_create_instance() {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    Gpu.from_instance(instance, .None)
+}
+
+pub fn Gpu.from_instance(instance: Instance, surface: Option<Surface>) -> Option<Gpu> needs { Wgpu, WgpuShim } {
+    let adapter = match WgpuShim.spike_wgpu_request_adapter(instance, surface) {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    let device = match WgpuShim.spike_wgpu_request_device(instance, adapter) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let queue = Wgpu.wgpuDeviceGetQueue(device)
+    let layout = WgpuShim.spike_wgpu_create_sprite_bind_group_layout(device)
+    let mesh_layout = WgpuShim.spike_wgpu_create_mesh_bind_group_layout(device)
+    let material_layout = WgpuShim.spike_wgpu_create_material_bind_group_layout(device)
+    let white = match create_gpu_texture(device, queue, layout, WHITE_PIXEL, 1u32, 1u32) {
+        .Some(t) => t,
+        .None => {
+            Wgpu.wgpuBindGroupLayoutRelease(material_layout)
+            Wgpu.wgpuBindGroupLayoutRelease(mesh_layout)
+            Wgpu.wgpuBindGroupLayoutRelease(layout)
+            Wgpu.wgpuQueueRelease(queue)
+            Wgpu.wgpuDeviceRelease(device)
+            Wgpu.wgpuAdapterRelease(adapter)
+            Wgpu.wgpuInstanceRelease(instance)
+            return .None
+        },
+    }
+    let flat_normal = match create_gpu_texture(device, queue, layout, FLAT_NORMAL_PIXEL, 1u32, 1u32) {
+        .Some(t) => t,
+        .None => {
+            white.close()
+            Wgpu.wgpuBindGroupLayoutRelease(material_layout)
+            Wgpu.wgpuBindGroupLayoutRelease(mesh_layout)
+            Wgpu.wgpuBindGroupLayoutRelease(layout)
+            Wgpu.wgpuQueueRelease(queue)
+            Wgpu.wgpuDeviceRelease(device)
+            Wgpu.wgpuAdapterRelease(adapter)
+            Wgpu.wgpuInstanceRelease(instance)
+            return .None
+        },
+    }
+    .Some(Gpu { instance, adapter, device, queue, layout, mesh_layout, material_layout, white, flat_normal })
+}
+
+pub fn Gpu.close(move g: Gpu) needs { Wgpu } {
+    g.white.close()
+    g.flat_normal.close()
+    Wgpu.wgpuBindGroupLayoutRelease(g.material_layout)
+    Wgpu.wgpuBindGroupLayoutRelease(g.mesh_layout)
+    Wgpu.wgpuBindGroupLayoutRelease(g.layout)
+    Wgpu.wgpuQueueRelease(g.queue)
+    Wgpu.wgpuDeviceRelease(g.device)
+    Wgpu.wgpuAdapterRelease(g.adapter)
+    Wgpu.wgpuInstanceRelease(g.instance)
+}
+
+/// Releases a render pipeline created by `create_sprite_pipeline`.
+pub fn RenderPipeline.close(p: RenderPipeline) needs { Wgpu } {
+    Wgpu.wgpuRenderPipelineRelease(p)
+}
+
+/// Builds the textured sprite pipeline for one color-target format.
+pub fn create_sprite_pipeline_for(device: Device, format: u32, layout: BindGroupLayout) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    let module = WgpuShim.spike_wgpu_create_shader_module(device, hemora.core.SPRITE_WGSL, hemora.core.SPRITE_WGSL.len())
+    let attrs = [
+        VertexAttr { format: VERTEX_FORMAT_FLOAT32X2, offset: 0u64, shader_location: 0u32 },
+        VertexAttr { format: VERTEX_FORMAT_FLOAT32X2, offset: 8u64, shader_location: 1u32 },
+        VertexAttr { format: VERTEX_FORMAT_FLOAT32X4, offset: 16u64, shader_location: 2u32 },
+    ]
+    let pipeline = WgpuShim.spike_wgpu_create_pipeline(device, module, format, attrs, hemora.core.VERTEX_STRIDE, layout)
+    Wgpu.wgpuShaderModuleRelease(module)
+    pipeline
+}
+
+pub fn Gpu.create_sprite_pipeline(g: Gpu, format: u32) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    create_sprite_pipeline_for(g.device, format, g.layout)
+}
+
+/// Builds the textured 3D mesh pipeline (depth-tested, scene uniform + material textures) for one color format.
+pub fn create_mesh_pipeline_for(device: Device, color_format: u32, scene_layout: BindGroupLayout, material_layout: BindGroupLayout) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    let module = WgpuShim.spike_wgpu_create_shader_module(device, hemora.core.MESH_WGSL, hemora.core.MESH_WGSL.len())
+    let pipeline = WgpuShim.spike_wgpu_create_mesh_pipeline(device, module, color_format, TEXTURE_FORMAT_DEPTH32_FLOAT, scene_layout, material_layout)
+    Wgpu.wgpuShaderModuleRelease(module)
+    pipeline
+}
+
+pub fn Gpu.create_mesh_pipeline(g: Gpu, color_format: u32) -> RenderPipeline needs { Wgpu, WgpuShim } {
+    create_mesh_pipeline_for(g.device, color_format, g.mesh_layout, g.material_layout)
+}
+
+/// GPU buffers for one mesh (32-byte vertices, u32 indices).
+@derive(Copy)
+pub struct GpuMesh {
+    pub vertex_buffer: Buffer
+    pub index_buffer: Buffer
+    pub vertex_bytes: u64
+    pub index_count: u32
+}
+
+pub fn Gpu.create_mesh(g: Gpu, mesh: hemora.core.Mesh) -> Option<GpuMesh> needs { Wgpu, WgpuShim } {
+    let vcount = mesh.vertices.len()
+    let icount = mesh.indices.len()
+    if vcount == 0 || icount == 0 { return .None }
+    let vbytes = vcount * 32
+    let ibytes = icount * 4
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let vb = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST,
+        size: vbytes,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    Wgpu.wgpuQueueWriteMeshVertices(g.queue, vb, 0u64, mesh.vertices.view_of(), vbytes)
+    let ib = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: BUFFER_USAGE_INDEX | BUFFER_USAGE_COPY_DST,
+        size: ibytes,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => {
+            Wgpu.wgpuBufferRelease(vb)
+            return .None
+        },
+    }
+    Wgpu.wgpuQueueWriteU32s(g.queue, ib, 0u64, mesh.indices.view_of(), ibytes)
+    .Some(GpuMesh { vertex_buffer: vb, index_buffer: ib, vertex_bytes: vbytes, index_count: icount.to_u32() })
+}
+
+pub fn GpuMesh.close(m: GpuMesh) needs { Wgpu } {
+    Wgpu.wgpuBufferRelease(m.vertex_buffer)
+    Wgpu.wgpuBufferRelease(m.index_buffer)
+}
+
+/// One mesh instance: mesh buffers, model matrix, RGB tint, and optional material textures.
+/// Missing textures fall back to the GPU's white base and flat normal textures.
+pub struct MeshDraw {
+    pub mesh: GpuMesh
+    pub model: math.Mat4
+    pub tint: math.Vec3
+    pub base: Option<GpuTexture> = .None
+    pub normal: Option<GpuTexture> = .None
+    pub normal_scale: f32 = 1.0
+}
+
+/// Records the depth-tested 3D pass: uploads per-object uniforms, binds scene (group 0)
+/// and material (group 1) bind groups, optionally restricts drawing to a viewport rect.
+priv fn record_scene_pass(
+    g: Gpu,
+    encoder: CommandEncoder,
+    color_view: TextureView,
+    depth_view: TextureView,
+    viewport: Option<hemora.core.Rect>,
+    pipeline: RenderPipeline,
+    cam: hemora.core.Camera3D,
+    light: hemora.core.DirectionalLight,
+    objects: [MeshDraw],
+) needs { Wgpu, WgpuShim } {
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let n = objects.len()
+    let ubuf_size = if n == 0 { 256u64 } else { n * 256 }
+    let ubuf = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST,
+        size: ubuf_size,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => return,
+    }
+    defer Wgpu.wgpuBufferRelease(ubuf)
+    let bind_groups: Vec<BindGroup> = []
+    defer for bi in 0..bind_groups.len() {
+        Wgpu.wgpuBindGroupRelease(bind_groups[bi])
+    }
+    let material_groups: Vec<BindGroup> = []
+    defer for bi in 0..material_groups.len() {
+        Wgpu.wgpuBindGroupRelease(material_groups[bi])
+    }
+    let view_proj = cam.view_proj()
+    for oi in 0..n {
+        let data = hemora.core.pack_scene_uniform_ex(view_proj, objects[oi].model, light, objects[oi].tint, objects[oi].normal_scale)
+        let offset = oi * 256
+        Wgpu.wgpuQueueWriteFloats(g.queue, ubuf, offset, data.view_of(), data.len() * 4)
+        bind_groups.push(WgpuShim.spike_wgpu_create_mesh_bind_group(g.device, g.mesh_layout, ubuf, offset, 208u64))
+        let base = match objects[oi].base {
+            .Some(t) => t,
+            .None => g.white,
+        }
+        let normal = match objects[oi].normal {
+            .Some(t) => t,
+            .None => g.flat_normal,
+        }
+        material_groups.push(WgpuShim.spike_wgpu_create_material_bind_group(g.device, g.material_layout, base.view, normal.view, g.white.sampler))
+    }
+
+    let pass = WgpuShim.spike_wgpu_begin_pass_depth(encoder, color_view, depth_view, 0.02, 0.04, 0.10, 1.0, LOAD_OP_CLEAR)
+    if viewport is .Some(vp) {
+        Wgpu.wgpuRenderPassEncoderSetViewport(pass, vp.x, vp.y, vp.w, vp.h, 0.0, 1.0)
+        Wgpu.wgpuRenderPassEncoderSetScissorRect(pass, vp.x.to_u32(), vp.y.to_u32(), vp.w.to_u32(), vp.h.to_u32())
+    }
+    if n > 0 {
+        Wgpu.wgpuRenderPassEncoderSetPipeline(pass, pipeline)
+        for oi in 0..n {
+            let m = objects[oi].mesh
+            Wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 0u32, bind_groups[oi], 0u64, .None)
+            Wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 1u32, material_groups[oi], 0u64, .None)
+            Wgpu.wgpuRenderPassEncoderSetVertexBuffer(pass, 0u32, m.vertex_buffer, 0u64, m.vertex_bytes)
+            Wgpu.wgpuRenderPassEncoderSetIndexBuffer(pass, m.index_buffer, INDEX_FORMAT_UINT32, 0u64, m.index_count.to_u64() * 4)
+            Wgpu.wgpuRenderPassEncoderDrawIndexed(pass, m.index_count, 1u32, 0u32, 0i32, 0u32)
+        }
+    }
+    Wgpu.wgpuRenderPassEncoderEnd(pass)
+    Wgpu.wgpuRenderPassEncoderRelease(pass)
+}
+
+/// Records the 2D sprite pass (textured, alpha-blended quads) into `view`,
+/// optionally restricted to a pixel viewport rect (top-left origin).
+priv fn record_sprite_pass(
+    g: Gpu,
+    encoder: CommandEncoder,
+    view: TextureView,
+    load_op: u32,
+    pipeline: RenderPipeline,
+    cam: hemora.core.Camera,
+    items: [hemora.core.Item],
+    textures: [GpuTexture],
+    viewport: Option<hemora.core.Rect>,
+) needs { Wgpu, WgpuShim } {
+    let vertices = hemora.core.build_vertices(cam, items)
+    let batches = hemora.core.batch_ranges(items)
+    let vbytes = vertices.len() * hemora.core.VERTEX_STRIDE
+    let vb = upload_vertices(g, vertices.view_of())
+    let pass = WgpuShim.spike_wgpu_begin_pass(encoder, view, 0.02, 0.04, 0.10, 1.0, load_op)
+    if viewport is .Some(vp) {
+        Wgpu.wgpuRenderPassEncoderSetViewport(pass, vp.x, vp.y, vp.w, vp.h, 0.0, 1.0)
+        Wgpu.wgpuRenderPassEncoderSetScissorRect(pass, vp.x.to_u32(), vp.y.to_u32(), vp.w.to_u32(), vp.h.to_u32())
+    }
+    if vb is .Some(b) && vertices.len() > 0 {
+        Wgpu.wgpuRenderPassEncoderSetPipeline(pass, pipeline)
+        Wgpu.wgpuRenderPassEncoderSetVertexBuffer(pass, 0u32, b, 0u64, vbytes)
+        for bi in 0..batches.len() {
+            let batch = batches[bi]
+            let slot = batch.tex.to_u64()
+            if slot < textures.len() {
+                Wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 0u32, textures[slot].bind_group, 0u64, .None)
+                Wgpu.wgpuRenderPassEncoderDraw(pass, batch.vertex_count.to_u32(), 1u32, batch.first_vertex.to_u32(), 0u32)
+            }
+        }
+    }
+    Wgpu.wgpuRenderPassEncoderEnd(pass)
+    Wgpu.wgpuRenderPassEncoderRelease(pass)
+    match vb {
+        .Some(b) => Wgpu.wgpuBufferRelease(b),
+        .None => (),
+    }
+}
+
+/// Renders 3D mesh instances offscreen with a depth buffer and returns RGBA8 pixels.
+/// `w * 4` must be a multiple of 256 (512x288 works).
+pub fn Gpu.render_meshes_offscreen(
+    g: Gpu,
+    pipeline: RenderPipeline,
+    cam: hemora.core.Camera3D,
+    light: hemora.core.DirectionalLight,
+    objects: [MeshDraw],
+    w: u64,
+    h: u64,
+) -> Option<Vec<u8>> needs { Wgpu, WgpuShim } {
+    if (w * 4) % 256 != 0 { return .None }
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let tex = Wgpu.wgpuDeviceCreateTexture(g.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(tex)
+    let color_view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(color_view)
+
+    let depth = Wgpu.wgpuDeviceCreateTexture(g.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_DEPTH32_FLOAT,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(depth)
+    let depth_view = Wgpu.wgpuTextureCreateView(depth, .None)
+    defer Wgpu.wgpuTextureViewRelease(depth_view)
+
+    let pixels_len = w * h * 4
+    let readback = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST,
+        size: pixels_len,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    defer Wgpu.wgpuBufferRelease(readback)
+
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(g.device, .None)
+    record_scene_pass(g, encoder, color_view, depth_view, .None, pipeline, cam, light, objects)
+    Wgpu.wgpuCommandEncoderCopyTextureToBuffer(
+        encoder,
+        TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0u32,
+            origin: Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+            aspect: 1u32,
+        },
+        TexelCopyBufferInfo {
+            layout: TexelCopyBufferLayout {
+                offset: 0u64,
+                bytes_per_row: (w * 4).to_u32(),
+                rows_per_image: h.to_u32(),
+            },
+            buffer: readback,
+        },
+        Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+    )
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(g.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuDevicePoll(g.device, 1u32, .None)
+
+    let pixels = Vec.filled(pixels_len, 0u8)
+    if !WgpuShim.spike_wgpu_map_read(g.device, readback, 0u64, pixels_len, mut pixels.view_of_mut()) {
+        return .None
+    }
+    .Some(pixels)
+}
+
+/// Renders a 3D scene inside `viewport` (pixels, top-left origin) and a 2D UI draw list
+/// on top, into one offscreen RGBA8 image. Returns RGBA8 pixels.
+pub fn Gpu.render_editor_offscreen(
+    g: Gpu,
+    mesh_pipeline: RenderPipeline,
+    sprite_pipeline: RenderPipeline,
+    cam3d: hemora.core.Camera3D,
+    light: hemora.core.DirectionalLight,
+    objects: [MeshDraw],
+    viewport: hemora.core.Rect,
+    cam2d: hemora.core.Camera,
+    items: [hemora.core.Item],
+    textures: [GpuTexture],
+    w: u64,
+    h: u64,
+) -> Option<Vec<u8>> needs { Wgpu, WgpuShim } {
+    if (w * 4) % 256 != 0 { return .None }
+    if viewport.w <= 0.0 || viewport.h <= 0.0 { return .None }
+    if viewport.x < 0.0 || viewport.y < 0.0 || viewport.x + viewport.w > w.to_f32() || viewport.y + viewport.h > h.to_f32() {
+        return .None
+    }
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let tex = Wgpu.wgpuDeviceCreateTexture(g.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(tex)
+    let color_view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(color_view)
+    let depth = Wgpu.wgpuDeviceCreateTexture(g.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_DEPTH32_FLOAT,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(depth)
+    let depth_view = Wgpu.wgpuTextureCreateView(depth, .None)
+    defer Wgpu.wgpuTextureViewRelease(depth_view)
+    let pixels_len = w * h * 4
+    let readback = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST,
+        size: pixels_len,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    defer Wgpu.wgpuBufferRelease(readback)
+
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(g.device, .None)
+    record_scene_pass(g, encoder, color_view, depth_view, .Some(viewport), mesh_pipeline, cam3d, light, objects)
+    record_sprite_pass(g, encoder, color_view, LOAD_OP_LOAD, sprite_pipeline, cam2d, items, textures, .None)
+    Wgpu.wgpuCommandEncoderCopyTextureToBuffer(
+        encoder,
+        TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0u32,
+            origin: Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+            aspect: 1u32,
+        },
+        TexelCopyBufferInfo {
+            layout: TexelCopyBufferLayout {
+                offset: 0u64,
+                bytes_per_row: (w * 4).to_u32(),
+                rows_per_image: h.to_u32(),
+            },
+            buffer: readback,
+        },
+        Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+    )
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(g.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuDevicePoll(g.device, 1u32, .None)
+
+    let pixels = Vec.filled(pixels_len, 0u8)
+    if !WgpuShim.spike_wgpu_map_read(g.device, readback, 0u64, pixels_len, mut pixels.view_of_mut()) {
+        return .None
+    }
+    .Some(pixels)
+}
+
+/// Renders a 2D preview scene inside `viewport` (pixels, top-left origin) and a 2D UI
+/// draw list on top, into one offscreen RGBA8 image. Returns RGBA8 pixels.
+pub fn Gpu.render_editor_preview_offscreen(
+    g: Gpu,
+    sprite_pipeline: RenderPipeline,
+    cam: hemora.core.Camera,
+    items: [hemora.core.Item],
+    textures: [GpuTexture],
+    viewport: hemora.core.Rect,
+    cam2d: hemora.core.Camera,
+    ui_items: [hemora.core.Item],
+    ui_textures: [GpuTexture],
+    w: u64,
+    h: u64,
+) -> Option<Vec<u8>> needs { Wgpu, WgpuShim } {
+    if (w * 4) % 256 != 0 { return .None }
+    if viewport.w <= 0.0 || viewport.h <= 0.0 { return .None }
+    if viewport.x < 0.0 || viewport.y < 0.0 || viewport.x + viewport.w > w.to_f32() || viewport.y + viewport.h > h.to_f32() {
+        return .None
+    }
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let tex = Wgpu.wgpuDeviceCreateTexture(g.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(tex)
+    let view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(view)
+    let pixels_len = w * h * 4
+    let readback = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST,
+        size: pixels_len,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    defer Wgpu.wgpuBufferRelease(readback)
+
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(g.device, .None)
+    record_sprite_pass(g, encoder, view, LOAD_OP_CLEAR, sprite_pipeline, cam, items, textures, .Some(viewport))
+    record_sprite_pass(g, encoder, view, LOAD_OP_LOAD, sprite_pipeline, cam2d, ui_items, ui_textures, .None)
+    Wgpu.wgpuCommandEncoderCopyTextureToBuffer(
+        encoder,
+        TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0u32,
+            origin: Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+            aspect: 1u32,
+        },
+        TexelCopyBufferInfo {
+            layout: TexelCopyBufferLayout {
+                offset: 0u64,
+                bytes_per_row: (w * 4).to_u32(),
+                rows_per_image: h.to_u32(),
+            },
+            buffer: readback,
+        },
+        Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+    )
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(g.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuDevicePoll(g.device, 1u32, .None)
+
+    let pixels = Vec.filled(pixels_len, 0u8)
+    if !WgpuShim.spike_wgpu_map_read(g.device, readback, 0u64, pixels_len, mut pixels.view_of_mut()) {
+        return .None
+    }
+    .Some(pixels)
+}
+
+/// Uploads RGBA8 pixels to a new GPU texture and binds it with a linear, clamp-to-edge sampler.
+pub fn Gpu.create_texture(g: Gpu, rgba: [u8], w: u32, h: u32) -> Option<GpuTexture> needs { Wgpu, WgpuShim } {
+    create_gpu_texture(g.device, g.queue, g.layout, rgba, w, h)
+}
+
+priv fn create_gpu_texture(device: Device, queue: Queue, layout: BindGroupLayout, rgba: [u8], w: u32, h: u32) -> Option<GpuTexture> needs { Wgpu, WgpuShim } {
+    if w == 0u32 || h == 0u32 { return .None }
+    if rgba.len() != w.to_u64() * h.to_u64() * 4u64 { return .None }
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let sampler = match Wgpu.wgpuDeviceCreateSampler(device, SamplerDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        address_mode_u: ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: ADDRESS_MODE_CLAMP_TO_EDGE,
+        mag_filter: FILTER_MODE_LINEAR,
+        min_filter: FILTER_MODE_LINEAR,
+        mipmap_filter: MIPMAP_FILTER_MODE_NEAREST,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 32.0,
+        compare: 0u32,
+        max_anisotropy: 1u16,
+    }) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let texture = Wgpu.wgpuDeviceCreateTexture(device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_TEXTURE_BINDING | TEXTURE_USAGE_COPY_DST,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    Wgpu.wgpuQueueWriteTexture(
+        queue,
+        TexelCopyTextureInfo {
+            texture,
+            mip_level: 0u32,
+            origin: Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+            aspect: 1u32,
+        },
+        rgba,
+        rgba.len(),
+        TexelCopyBufferLayout { offset: 0u64, bytes_per_row: w * 4, rows_per_image: h },
+        Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+    )
+    let view = Wgpu.wgpuTextureCreateView(texture, .None)
+    let bind_group = WgpuShim.spike_wgpu_create_bind_group(device, layout, view, sampler)
+    .Some(GpuTexture { texture, view, sampler, bind_group })
+}
+
+pub fn GpuTexture.close(t: GpuTexture) needs { Wgpu } {
+    Wgpu.wgpuBindGroupRelease(t.bind_group)
+    Wgpu.wgpuSamplerRelease(t.sampler)
+    Wgpu.wgpuTextureViewRelease(t.view)
+    Wgpu.wgpuTextureRelease(t.texture)
+}
+
+/// Creates a vertex buffer and uploads the frame's sprite vertices.
+priv fn upload_vertices(g: Gpu, vertices: [hemora.core.SpriteVertex]) -> Option<Buffer> needs { Wgpu } {
+    let vbytes = vertices.len() * hemora.core.VERTEX_STRIDE
+    let vb = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: StringView { data: 0u64, length: 0u64 },
+        usage: BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST,
+        size: vbytes,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    Wgpu.wgpuQueueWriteBuffer(g.queue, vb, 0u64, vertices, vbytes)
+    .Some(vb)
+}
+
+/// Renders `items` to an offscreen RGBA8 texture and returns tightly packed RGBA8 pixels.
+/// `w * 4` must be a multiple of 256 (WebGPU copy row alignment); 512x288 works.
+pub fn Gpu.render_offscreen(
+    g: Gpu,
+    pipeline: RenderPipeline,
+    cam: hemora.core.Camera,
+    items: [hemora.core.Item],
+    textures: [GpuTexture],
+    w: u64,
+    h: u64,
+) -> Option<Vec<u8>> needs { Wgpu, WgpuShim } {
+    if (w * 4) % 256 != 0 { return .None }
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let tex = Wgpu.wgpuDeviceCreateTexture(g.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(tex)
+    let view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(view)
+
+    let pixels_len = w * h * 4
+    let readback = match Wgpu.wgpuDeviceCreateBuffer(g.device, BufferDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST,
+        size: pixels_len,
+        mapped_at_creation: 0u32,
+    }) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    defer Wgpu.wgpuBufferRelease(readback)
+
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(g.device, .None)
+    record_sprite_pass(g, encoder, view, LOAD_OP_CLEAR, pipeline, cam, items, textures, .None)
+    Wgpu.wgpuCommandEncoderCopyTextureToBuffer(
+        encoder,
+        TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0u32,
+            origin: Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+            aspect: 1u32,
+        },
+        TexelCopyBufferInfo {
+            layout: TexelCopyBufferLayout {
+                offset: 0u64,
+                bytes_per_row: (w * 4).to_u32(),
+                rows_per_image: h.to_u32(),
+            },
+            buffer: readback,
+        },
+        Extent3d { width: w.to_u32(), height: h.to_u32(), depth_or_array_layers: 1u32 },
+    )
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(g.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuDevicePoll(g.device, 1u32, .None)
+
+    let pixels = Vec.filled(pixels_len, 0u8)
+    if !WgpuShim.spike_wgpu_map_read(g.device, readback, 0u64, pixels_len, mut pixels.view_of_mut()) {
+        return .None
+    }
+    .Some(pixels)
+}
+
+/// A GPU surface renderer: owns the wgpu surface, pipelines, and swapchain configuration.
+/// Window creation and event handling stay in the caller (e.g. `hemora.sdl`).
+/// Linear: consume it with `Renderer.close` when done.
+pub linear struct Renderer {
+    surface: Surface
+    gpu: Gpu
+    pipeline: RenderPipeline
+    mesh_pipeline: RenderPipeline
+    format: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// Creates a renderer over an X11 window (Display* and Window XID from `hemora.sdl.x11_handles`).
+pub fn Renderer.create_x11(display: u64, xwindow: u64, width: u32, height: u32) -> Option<Renderer> needs { Wgpu, WgpuShim } {
+    let instance = match WgpuShim.spike_wgpu_create_instance() {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let surface = match WgpuShim.spike_wgpu_create_surface_xlib(instance, display, xwindow) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let gpu = match Gpu.from_instance(instance, .Some(surface)) {
+        .Some(g) => g,
+        .None => return .None,
+    }
+    let format = WgpuShim.spike_wgpu_pick_format(surface, gpu.adapter)
+    if format == 0u32 { return .None }
+    let pipeline = create_sprite_pipeline_for(gpu.device, format, gpu.layout)
+    let mesh_pipeline = create_mesh_pipeline_for(gpu.device, format, gpu.mesh_layout, gpu.material_layout)
+    let r = Renderer { surface, gpu, pipeline, mesh_pipeline, format, width, height }
+    r.configure()
+    .Some(r)
+}
+
+priv fn Renderer.configure(r: Renderer) needs { Wgpu } {
+    Wgpu.wgpuSurfaceConfigure(r.surface, SurfaceConfiguration {
+        next_in_chain: 0u64,
+        device: r.gpu.device,
+        format: r.format,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+        width: r.width,
+        height: r.height,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+        alpha_mode: COMPOSITE_ALPHA_MODE_AUTO,
+        present_mode: PRESENT_MODE_FIFO,
+    })
+}
+
+/// The GPU context behind this renderer. Handles are Copy; do not close the renderer
+/// while the returned context is still in use.
+pub fn Renderer.gpu(r: Renderer) -> Gpu {
+    r.gpu
+}
+
+/// Uploads an RGBA8 image using the renderer's GPU device.
+pub fn Renderer.create_texture(r: Renderer, rgba: [u8], w: u32, h: u32) -> Option<GpuTexture> needs { Wgpu, WgpuShim } {
+    r.gpu.create_texture(rgba, w, h)
+}
+
+/// Uploads mesh buffers using the renderer's GPU device.
+pub fn Renderer.create_mesh(r: Renderer, mesh: hemora.core.Mesh) -> Option<GpuMesh> needs { Wgpu, WgpuShim } {
+    r.gpu.create_mesh(mesh)
+}
+
+/// Draws one frame of `items` (batched by texture) and presents it. Returns false if the surface was lost.
+pub fn Renderer.draw(r: Renderer, cam: hemora.core.Camera, items: [hemora.core.Item], textures: [GpuTexture]) -> bool needs { Wgpu, WgpuShim } {
+    let status: u32 = 0u32
+    let tex = match WgpuShim.spike_wgpu_next_texture(r.surface, mut status) {
+        .Some(t) => t,
+        .None => {
+            if status == SURFACE_STATUS_OUTDATED {
+                r.configure()
+                return true
+            }
+            return false
+        },
+    }
+    let view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(view)
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(r.gpu.device, .None)
+    record_sprite_pass(r.gpu, encoder, view, LOAD_OP_CLEAR, r.pipeline, cam, items, textures, .None)
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(r.gpu.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuSurfacePresent(r.surface)
+    let _ = Wgpu.wgpuDevicePoll(r.gpu.device, 0u32, .None)
+    true
+}
+
+/// Draws one 3D frame of mesh instances (depth-tested) and presents it.
+pub fn Renderer.draw_meshes(
+    r: Renderer,
+    cam: hemora.core.Camera3D,
+    light: hemora.core.DirectionalLight,
+    objects: [MeshDraw],
+) -> bool needs { Wgpu, WgpuShim } {
+    let status: u32 = 0u32
+    let tex = match WgpuShim.spike_wgpu_next_texture(r.surface, mut status) {
+        .Some(t) => t,
+        .None => {
+            if status == SURFACE_STATUS_OUTDATED {
+                r.configure()
+                return true
+            }
+            return false
+        },
+    }
+    let view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(view)
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let depth = Wgpu.wgpuDeviceCreateTexture(r.gpu.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: r.width, height: r.height, depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_DEPTH32_FLOAT,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(depth)
+    let depth_view = Wgpu.wgpuTextureCreateView(depth, .None)
+    defer Wgpu.wgpuTextureViewRelease(depth_view)
+
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(r.gpu.device, .None)
+    record_scene_pass(r.gpu, encoder, view, depth_view, .None, r.mesh_pipeline, cam, light, objects)
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(r.gpu.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuSurfacePresent(r.surface)
+    let _ = Wgpu.wgpuDevicePoll(r.gpu.device, 0u32, .None)
+    true
+}
+
+/// Draws an editor frame: the 3D scene inside `viewport` (pixels, top-left origin), then
+/// the 2D UI draw list over the whole window, and presents it.
+pub fn Renderer.draw_editor_frame(
+    r: Renderer,
+    cam3d: hemora.core.Camera3D,
+    light: hemora.core.DirectionalLight,
+    objects: [MeshDraw],
+    viewport: hemora.core.Rect,
+    cam2d: hemora.core.Camera,
+    items: [hemora.core.Item],
+    textures: [GpuTexture],
+) -> bool needs { Wgpu, WgpuShim } {
+    if viewport.w <= 0.0 || viewport.h <= 0.0 { return false }
+    if viewport.x < 0.0 || viewport.y < 0.0 || viewport.x + viewport.w > r.width.to_f32() || viewport.y + viewport.h > r.height.to_f32() {
+        return false
+    }
+    let status: u32 = 0u32
+    let tex = match WgpuShim.spike_wgpu_next_texture(r.surface, mut status) {
+        .Some(t) => t,
+        .None => {
+            if status == SURFACE_STATUS_OUTDATED {
+                r.configure()
+                return true
+            }
+            return false
+        },
+    }
+    let view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(view)
+    let empty_label = StringView { data: 0u64, length: 0u64 }
+    let depth = Wgpu.wgpuDeviceCreateTexture(r.gpu.device, TextureDescriptor {
+        next_in_chain: 0u64,
+        label: empty_label,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+        dimension: TEXTURE_DIMENSION_2D,
+        size: Extent3d { width: r.width, height: r.height, depth_or_array_layers: 1u32 },
+        format: TEXTURE_FORMAT_DEPTH32_FLOAT,
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        view_format_count: 0u64,
+        view_formats: 0u64,
+    })
+    defer Wgpu.wgpuTextureRelease(depth)
+    let depth_view = Wgpu.wgpuTextureCreateView(depth, .None)
+    defer Wgpu.wgpuTextureViewRelease(depth_view)
+
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(r.gpu.device, .None)
+    record_scene_pass(r.gpu, encoder, view, depth_view, .Some(viewport), r.mesh_pipeline, cam3d, light, objects)
+    record_sprite_pass(r.gpu, encoder, view, LOAD_OP_LOAD, r.pipeline, cam2d, items, textures, .None)
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(r.gpu.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuSurfacePresent(r.surface)
+    let _ = Wgpu.wgpuDevicePoll(r.gpu.device, 0u32, .None)
+    true
+}
+
+/// Draws an editor play-preview frame: a 2D scene inside `viewport` (pixels, top-left
+/// origin), then the 2D UI draw list over the whole window, and presents it.
+pub fn Renderer.draw_editor_preview_frame(
+    r: Renderer,
+    cam: hemora.core.Camera,
+    items: [hemora.core.Item],
+    textures: [GpuTexture],
+    viewport: hemora.core.Rect,
+    cam2d: hemora.core.Camera,
+    ui_items: [hemora.core.Item],
+    ui_textures: [GpuTexture],
+) -> bool needs { Wgpu, WgpuShim } {
+    if viewport.w <= 0.0 || viewport.h <= 0.0 { return false }
+    if viewport.x < 0.0 || viewport.y < 0.0 || viewport.x + viewport.w > r.width.to_f32() || viewport.y + viewport.h > r.height.to_f32() {
+        return false
+    }
+    let status: u32 = 0u32
+    let tex = match WgpuShim.spike_wgpu_next_texture(r.surface, mut status) {
+        .Some(t) => t,
+        .None => {
+            if status == SURFACE_STATUS_OUTDATED {
+                r.configure()
+                return true
+            }
+            return false
+        },
+    }
+    let view = Wgpu.wgpuTextureCreateView(tex, .None)
+    defer Wgpu.wgpuTextureViewRelease(view)
+    let encoder = Wgpu.wgpuDeviceCreateCommandEncoder(r.gpu.device, .None)
+    record_sprite_pass(r.gpu, encoder, view, LOAD_OP_CLEAR, r.pipeline, cam, items, textures, .Some(viewport))
+    record_sprite_pass(r.gpu, encoder, view, LOAD_OP_LOAD, r.pipeline, cam2d, ui_items, ui_textures, .None)
+    let cmd = Wgpu.wgpuCommandEncoderFinish(encoder, .None)
+    Wgpu.wgpuCommandEncoderRelease(encoder)
+    defer Wgpu.wgpuCommandBufferRelease(cmd)
+    let cmds = [cmd]
+    Wgpu.wgpuQueueSubmit(r.gpu.queue, 1u64, cmds)
+    let _ = Wgpu.wgpuSurfacePresent(r.surface)
+    let _ = Wgpu.wgpuDevicePoll(r.gpu.device, 0u32, .None)
+    true
+}
+
+/// Releases the pipelines, surface, and GPU context.
+pub fn Renderer.close(move r: Renderer) needs { Wgpu } {
+    let Renderer { surface, gpu, pipeline, mesh_pipeline, .. } = r
+    Wgpu.wgpuRenderPipelineRelease(pipeline)
+    Wgpu.wgpuRenderPipelineRelease(mesh_pipeline)
+    Wgpu.wgpuSurfaceRelease(surface)
+    gpu.close()
+}

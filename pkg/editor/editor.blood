@@ -1,0 +1,1177 @@
+namespace hemora.editor
+
+/// Two presses within this many milliseconds and `DOUBLE_CLICK_DIST` pixels are a double-click.
+pub const DOUBLE_CLICK_MS: f64 = 400.0
+pub const DOUBLE_CLICK_DIST: f32 = 6.0
+
+/// A row in the Hierarchy panel and its details in the Tools panel.
+pub struct SceneObject {
+    pub name: str
+    pub kind: str
+    pub detail: str
+    pub detail2: str
+}
+
+/// The editor shell: owns the panel layout, hierarchy selection, node graph editor,
+/// status line, and all hit-testing/drawing for one editor frame.
+pub struct Editor {
+    pub layout: Layout
+    pub graph: GraphEditor
+    pub objects: Vec<SceneObject>
+    pub selected_object: i64
+    pub status: str
+    pub graph_path: str
+    pub graph_name: str
+    pub save_requested: bool
+    pub fps: u32
+    pub mouse_x: f32
+    pub mouse_y: f32
+    /// Play-in-editor: when true the viewport renders the live preview scene.
+    pub playing: bool
+    /// Which scene the play preview shows: 3D crate scene (default) or the 2D sprite scene.
+    pub play_view_3d: bool
+    pub preview: Preview
+    pub preview3d: Preview3D
+    /// True while the mouse is dragging a text selection inside an editing field.
+    pub text_dragging: bool
+    /// Timestamp (ms) and position of the previous mouse press, for double-click detection.
+    pub last_click_ms: f64
+    pub last_click_x: f32
+    pub last_click_y: f32
+    play_step: hemora.core.FixedStep
+}
+
+pub fn Editor.new(
+    width: f32,
+    height: f32,
+    move graph: hemora.script.Graph,
+    graph_path: str,
+    graph_name: str,
+    move objects: Vec<SceneObject>,
+) -> Editor {
+    let selected: i64 = if objects.len() > 0u64 { 0i64 } else { -1i64 }
+    let layout = Layout.compute(width, height)
+    let graph_panel = content_rect(layout.node_graph)
+    let graph_ed = GraphEditor.new(move graph)
+    graph_ed.canvas_w = std.f32.max(0.0, graph_panel.w - 16.0)
+    graph_ed.canvas_h = std.f32.max(0.0, graph_panel.h - 44.0)
+    Editor {
+        layout,
+        graph: graph_ed,
+        objects,
+        selected_object: selected,
+        status: "Ready - edit the node graph and press Save",
+        graph_path: graph_path.clone(),
+        graph_name: graph_name.clone(),
+        save_requested: false,
+        fps: 0u32,
+        mouse_x: -1.0,
+        mouse_y: -1.0,
+        playing: false,
+        play_view_3d: true,
+        preview: Preview.new(),
+        preview3d: Preview3D.new(),
+        text_dragging: false,
+        last_click_ms: -1.0,
+        last_click_x: -1000.0,
+        last_click_y: -1000.0,
+        play_step: hemora.core.FixedStep.new(1.0 / 60.0, 8),
+    }
+}
+
+// ---- Deterministic hit rectangles (shared by drawing and input) ----
+
+pub fn Editor.save_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(e.layout.width - 104.0, 7.0, 92.0, 20.0)
+}
+
+pub fn Editor.undo_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(376.0, 7.0, 56.0, 20.0)
+}
+
+pub fn Editor.redo_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(438.0, 7.0, 56.0, 20.0)
+}
+
+pub fn Editor.play_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(506.0, 7.0, 72.0, 20.0)
+}
+
+pub fn Editor.play_view_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(588.0, 7.0, 88.0, 20.0)
+}
+
+pub fn Editor.hierarchy_row(e: Editor, i: u64) -> hemora.core.Rect {
+    let c = inner_rect(content_rect(e.layout.hierarchy), PAD)
+    hemora.core.Rect.new(c.x, c.y + 6.0 + i.to_f32() * 26.0, c.w, 22.0)
+}
+
+pub fn Editor.add_move_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.node_graph)
+    hemora.core.Rect.new(c.x + 8.0, c.y + 8.0, 68.0, 20.0)
+}
+
+pub fn Editor.add_jump_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.node_graph)
+    hemora.core.Rect.new(c.x + 82.0, c.y + 8.0, 68.0, 20.0)
+}
+
+pub fn Editor.delete_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.node_graph)
+    hemora.core.Rect.new(c.x + 156.0, c.y + 8.0, 60.0, 20.0)
+}
+
+pub fn Editor.graph_save_button(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.node_graph)
+    hemora.core.Rect.new(c.x + 222.0, c.y + 8.0, 60.0, 20.0)
+}
+
+pub fn Editor.graph_canvas(e: Editor) -> hemora.core.Rect {
+    let c = content_rect(e.layout.node_graph)
+    hemora.core.Rect.new(c.x + 8.0, c.y + 36.0, std.f32.max(0.0, c.w - 16.0), std.f32.max(0.0, c.h - 44.0))
+}
+
+pub fn Editor.fields_top(e: Editor) -> f32 {
+    e.layout.tools.y + TITLE_H + 8.0 + 116.0
+}
+
+pub fn Editor.field_minus_rect(e: Editor, i: u64) -> hemora.core.Rect {
+    let row = inner_rect(content_rect(e.layout.tools), PAD)
+    hemora.core.Rect.new(row.x + row.w - 40.0, e.fields_top() + i.to_f32() * 20.0, 18.0, 18.0)
+}
+
+pub fn Editor.field_plus_rect(e: Editor, i: u64) -> hemora.core.Rect {
+    let row = inner_rect(content_rect(e.layout.tools), PAD)
+    hemora.core.Rect.new(row.x + row.w - 18.0, e.fields_top() + i.to_f32() * 20.0, 18.0, 18.0)
+}
+
+pub fn Editor.field_row_rect(e: Editor, i: u64) -> hemora.core.Rect {
+    let row = inner_rect(content_rect(e.layout.tools), PAD)
+    hemora.core.Rect.new(row.x, e.fields_top() + i.to_f32() * 20.0, row.w, 18.0)
+}
+
+/// Field row under a screen point, excluding its `-` / `+` buttons; `-1` when none.
+pub fn Editor.field_row_at(e: Editor, x: f32, y: f32) -> i64 {
+    let fields = e.graph.selected_fields()
+    for i in 0..fields.len() {
+        if hemora.core.Rect.contains(e.field_row_rect(i), x, y) {
+            if hemora.core.Rect.contains(e.field_minus_rect(i), x, y) || hemora.core.Rect.contains(e.field_plus_rect(i), x, y) {
+                return -1i64
+            }
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+// ---- Input ----
+
+pub fn Editor.mouse_down(mut e: Editor, x: f32, y: f32) {
+    e.mouse_down_at(x, y, -1.0)
+}
+
+/// Mouse press with a millisecond timestamp (negative = untimed, never a double-click).
+/// Two presses within `DOUBLE_CLICK_MS` and `DOUBLE_CLICK_DIST` count as a double-click:
+/// in a text field it starts editing and selects the word under the cursor.
+pub fn Editor.mouse_down_at(mut e: Editor, x: f32, y: f32, now_ms: f64) {
+    let is_double = now_ms >= 0.0
+        && e.last_click_ms >= 0.0
+        && now_ms >= e.last_click_ms
+        && now_ms - e.last_click_ms <= DOUBLE_CLICK_MS
+        && std.f32.abs(x - e.last_click_x) <= DOUBLE_CLICK_DIST
+        && std.f32.abs(y - e.last_click_y) <= DOUBLE_CLICK_DIST
+    if now_ms >= 0.0 {
+        e.last_click_ms = now_ms
+        e.last_click_x = x
+        e.last_click_y = y
+    } else {
+        e.last_click_ms = -1.0
+    }
+    if is_double {
+        let dbl_row = e.field_row_at(x, y)
+        if dbl_row >= 0 {
+            if e.graph.is_editing() && e.graph.editing_field != dbl_row {
+                let _ = e.commit_edit()
+            }
+            if !e.graph.is_editing() {
+                e.graph.begin_edit(dbl_row)
+            }
+            e.text_dragging = false
+            if e.graph.is_editing() && e.graph.editing_field == dbl_row {
+                let _ = e.select_word_at_x(x)
+                let fields = e.graph.selected_fields()
+                if dbl_row.to_u64() < fields.len() {
+                    e.status = "Editing ${fields[dbl_row.to_u64()].label}: word selected"
+                }
+            }
+            return
+        }
+    }
+    e.mouse_x = x
+    e.mouse_y = y
+    if e.graph.is_editing() {
+        let same_row = e.field_row_at(x, y)
+        if same_row >= 0 && same_row == e.graph.editing_field {
+            e.begin_text_drag(x)
+            return
+        }
+        let _ = e.commit_edit()
+    }
+    if hemora.core.Rect.contains(e.save_button(), x, y) {
+        e.save_requested = true
+        e.status = "Saving graph..."
+        return
+    }
+    if hemora.core.Rect.contains(e.undo_button(), x, y) {
+        e.undo()
+        return
+    }
+    if hemora.core.Rect.contains(e.redo_button(), x, y) {
+        e.redo()
+        return
+    }
+    if hemora.core.Rect.contains(e.play_button(), x, y) {
+        e.toggle_play()
+        return
+    }
+    if hemora.core.Rect.contains(e.play_view_button(), x, y) {
+        e.toggle_play_view()
+        return
+    }
+    for i in 0..e.objects.len() {
+        if hemora.core.Rect.contains(e.hierarchy_row(i), x, y) {
+            e.selected_object = i.to_i64()
+            e.graph.selected = -1i64
+            e.status = "Selected ${e.objects[i].name}"
+            return
+        }
+    }
+    if hemora.core.Rect.contains(e.add_move_button(), x, y) {
+        e.graph.add_op(.Move { entity: 1u64, dx: 1.0, dy: 0.0 })
+        e.status = "Added Move node"
+        return
+    }
+    if hemora.core.Rect.contains(e.add_jump_button(), x, y) {
+        e.graph.add_op(.Jump { node: 0u32 })
+        e.status = "Added Jump node"
+        return
+    }
+    if hemora.core.Rect.contains(e.delete_button(), x, y) {
+        if e.graph.selected >= 0 {
+            e.graph.delete_selected()
+            e.status = "Deleted node"
+        }
+        return
+    }
+    if hemora.core.Rect.contains(e.graph_save_button(), x, y) {
+        e.save_requested = true
+        e.status = "Saving graph..."
+        return
+    }
+    let fields = e.graph.selected_fields()
+    for i in 0..fields.len() {
+        if hemora.core.Rect.contains(e.field_minus_rect(i), x, y) {
+            e.graph.adjust_selected(fields[i].field, -1)
+            e.status = "Edited ${fields[i].label}"
+            return
+        }
+        if hemora.core.Rect.contains(e.field_plus_rect(i), x, y) {
+            e.graph.adjust_selected(fields[i].field, 1)
+            e.status = "Edited ${fields[i].label}"
+            return
+        }
+    }
+    let row = e.field_row_at(x, y)
+    if row >= 0 {
+        e.graph.begin_edit(row)
+        e.begin_text_drag(x)
+        if row.to_u64() < fields.len() {
+            e.status = "Editing ${fields[row.to_u64()].label}: type a value, Enter applies, Esc cancels"
+        }
+        return
+    }
+    let canvas = e.graph_canvas()
+    if hemora.core.Rect.contains(canvas, x, y) {
+        e.graph.canvas_w = canvas.w
+        e.graph.canvas_h = canvas.h
+        e.graph.mouse_down(x - canvas.x, y - canvas.y)
+        if e.graph.selected >= 0 {
+            e.status = "Selected node ${e.graph.selected}"
+        }
+    }
+}
+
+pub fn Editor.mouse_move(mut e: Editor, x: f32, y: f32) {
+    e.mouse_x = x
+    e.mouse_y = y
+    if e.text_dragging && e.graph.is_editing() {
+        e.edit_drag_to_x(x)
+        return
+    }
+    let canvas = e.graph_canvas()
+    e.graph.canvas_w = canvas.w
+    e.graph.canvas_h = canvas.h
+    e.graph.mouse_move(x - canvas.x, y - canvas.y)
+}
+
+pub fn Editor.mouse_up(mut e: Editor, x: f32, y: f32) {
+    e.mouse_x = x
+    e.mouse_y = y
+    if e.text_dragging {
+        e.graph.finish_caret_drag()
+        e.text_dragging = false
+        return
+    }
+    let canvas = e.graph_canvas()
+    e.graph.canvas_w = canvas.w
+    e.graph.canvas_h = canvas.h
+    e.graph.mouse_up(x - canvas.x, y - canvas.y)
+    if e.graph.dirty && e.status == "Selected node ${e.graph.selected}" {
+        e.status = "Moved or linked node ${e.graph.selected}"
+    }
+}
+
+pub fn Editor.delete_selected(mut e: Editor) {
+    if e.graph.is_editing() { return }
+    if e.graph.selected >= 0 {
+        e.graph.delete_selected()
+        e.status = "Deleted node"
+    }
+}
+
+pub fn Editor.nudge_selected(mut e: Editor, dx: f32, dy: f32) {
+    if e.graph.is_editing() { return }
+    let canvas = e.graph_canvas()
+    e.graph.canvas_w = canvas.w
+    e.graph.canvas_h = canvas.h
+    e.graph.nudge_selected(dx, dy)
+}
+
+// ---- Undo / redo ----
+
+pub fn Editor.undo(mut e: Editor) {
+    if e.graph.undo() {
+        e.status = "Undo (${e.graph.undo_stack.len()} more)"
+    } else {
+        e.status = "Nothing to undo"
+    }
+}
+
+pub fn Editor.redo(mut e: Editor) {
+    if e.graph.redo() {
+        e.status = "Redo (${e.graph.redo_stack.len()} more)"
+    } else {
+        e.status = "Nothing to redo"
+    }
+}
+
+// ---- Text field editing ----
+
+pub fn Editor.is_editing(e: Editor) -> bool {
+    e.graph.is_editing()
+}
+
+pub fn Editor.edit_push_char(mut e: Editor, ch: u8) {
+    e.graph.edit_push(ch)
+}
+
+pub fn Editor.edit_backspace(mut e: Editor) {
+    e.graph.edit_backspace()
+}
+
+pub fn Editor.edit_delete(mut e: Editor) {
+    e.graph.edit_delete()
+}
+
+pub fn Editor.edit_left(mut e: Editor, extend: bool) {
+    e.graph.edit_left(extend)
+}
+
+pub fn Editor.edit_right(mut e: Editor, extend: bool) {
+    e.graph.edit_right(extend)
+}
+
+pub fn Editor.edit_home(mut e: Editor, extend: bool) {
+    e.graph.edit_home(extend)
+}
+
+pub fn Editor.edit_end(mut e: Editor, extend: bool) {
+    e.graph.edit_end(extend)
+}
+
+pub fn Editor.edit_select_all(mut e: Editor) {
+    e.graph.edit_select_all()
+}
+
+/// Character index nearest screen x inside the active field row.
+priv fn Editor.edit_caret_pos_for_x(e: Editor, x: f32) -> u64 {
+    if !e.graph.is_editing() { return 0u64 }
+    let row = e.graph.editing_field
+    if row < 0i64 { return 0u64 }
+    let mr = e.field_minus_rect(row.to_u64())
+    let len = e.graph.edit_buf.len()
+    let start = mr.x - 10.0 - len.to_f32() * 8.0
+    let raw = ((x - start) / 8.0).round()
+    if raw <= 0.0 {
+        0u64
+    } else if raw >= len.to_f32() {
+        len
+    } else {
+        raw.to_u64()
+    }
+}
+
+/// Places the caret at the character nearest screen x and clears any selection.
+pub fn Editor.edit_place_caret(mut e: Editor, x: f32) {
+    if !e.graph.is_editing() { return }
+    let pos = e.edit_caret_pos_for_x(x)
+    e.graph.set_edit_caret(pos)
+}
+
+/// Starts a mouse-drag selection at screen x (anchor = caret position).
+pub fn Editor.begin_text_drag(mut e: Editor, x: f32) {
+    if !e.graph.is_editing() { return }
+    let pos = e.edit_caret_pos_for_x(x)
+    e.graph.start_caret_drag(pos)
+    e.text_dragging = true
+}
+
+/// Selects the word around screen x in the active field (double-click behavior).
+/// Returns false and leaves a caret when the click is not on a word.
+pub fn Editor.select_word_at_x(mut e: Editor, x: f32) -> bool {
+    if !e.graph.is_editing() { return false }
+    let pos = e.edit_caret_pos_for_x(x)
+    e.graph.select_word_at(pos)
+}
+
+/// Extends the active mouse-drag selection to screen x.
+pub fn Editor.edit_drag_to_x(mut e: Editor, x: f32) {
+    if !e.graph.is_editing() { return }
+    let pos = e.edit_caret_pos_for_x(x)
+    e.graph.drag_caret_to(pos)
+}
+
+/// Copies the field selection (or the whole value when nothing is selected).
+pub fn Editor.edit_copy_text(e: Editor) -> str {
+    e.graph.edit_copy()
+}
+
+/// Cuts the field selection (or the whole value when nothing is selected).
+pub fn Editor.edit_cut_text(mut e: Editor) -> str {
+    e.graph.edit_cut()
+}
+
+/// Pastes text at the caret, replacing any selection.
+pub fn Editor.edit_paste_text(mut e: Editor, text: str) {
+    e.graph.edit_paste(text)
+}
+
+pub fn Editor.edit_cancel(mut e: Editor) {
+    e.text_dragging = false
+    if e.graph.is_editing() {
+        e.graph.cancel_edit()
+        e.status = "Edit cancelled"
+    }
+}
+
+/// Applies the typed buffer; returns 1 = applied, 0 = invalid value, -1 = not editing.
+pub fn Editor.commit_edit(mut e: Editor) -> i32 {
+    e.text_dragging = false
+    if !e.graph.is_editing() { return -1 }
+    let fields = e.graph.selected_fields()
+    let row = e.graph.editing_field
+    let label = if row >= 0 && row.to_u64() < fields.len() {
+        fields[row.to_u64()].label
+    } else {
+        "field"
+    }
+    let r = e.graph.commit_edit()
+    if r == 1 {
+        e.status = "Set ${label}"
+    } else if r == 0 {
+        e.status = "Invalid ${label} - kept previous value"
+    }
+    r
+}
+
+// ---- Play-in-editor preview ----
+
+pub fn Editor.toggle_play(mut e: Editor) {
+    e.playing = !e.playing
+    if e.playing {
+        e.preview.reset()
+        e.preview3d.reset()
+        e.play_step = hemora.core.FixedStep.new(1.0 / 60.0, 8)
+        e.status = "Play: the edited graph drives the preview scene"
+    } else {
+        e.status = "Stopped play preview"
+    }
+}
+
+/// Switches the play preview between the 3D scene and the 2D sprite scene.
+pub fn Editor.toggle_play_view(mut e: Editor) {
+    e.play_view_3d = !e.play_view_3d
+    if e.play_view_3d {
+        e.status = "Play view: 3D scene"
+    } else {
+        e.status = "Play view: 2D scene"
+    }
+}
+
+priv fn Editor.preview_tick_once(mut e: Editor) {
+    e.preview.step(e.graph.graph, PREVIEW_FIXED_DT)
+    e.preview3d.step(e.preview.world, PREVIEW_FIXED_DT)
+}
+
+/// Advances the preview in fixed 60 Hz steps while playing (safe to call every frame).
+pub fn Editor.preview_advance(mut e: Editor, dt: f64) {
+    if !e.playing { return }
+    let steps = e.play_step.advance(dt)
+    let i: u64 = 0
+    while i < steps {
+        e.preview_tick_once()
+        i += 1u64
+    }
+}
+
+/// Steps the preview exactly `n` fixed ticks (used by headless/selftest paths).
+pub fn Editor.preview_step_n(mut e: Editor, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        e.preview_tick_once()
+        i += 1u64
+    }
+}
+
+pub fn Editor.preview_items(e: Editor) -> Vec<hemora.core.Item> {
+    e.preview.items()
+}
+
+pub fn Editor.graph_json(e: Editor) -> str {
+    e.graph.to_json()
+}
+
+pub fn Editor.mark_saved(mut e: Editor) {
+    e.save_requested = false
+    e.graph.dirty = false
+    e.status = "Saved ${e.graph.graph.nodes.len()} nodes to ${e.graph_name}"
+}
+
+pub fn Editor.mark_save_failed(mut e: Editor, reason: str) {
+    e.save_requested = false
+    e.status = "Save failed: ${reason}"
+}
+
+// ---- Drawing ----
+
+pub fn Editor.build_items(e: Editor) -> Vec<hemora.core.Item> {
+    let c = Canvas.new(e.layout.height)
+    e.draw_into(mut c)
+    Canvas.build(move c)
+}
+
+priv fn draw_panel(mut c: Canvas, font: Font, r: hemora.core.Rect, title: str, right: str, fill_content: bool) {
+    if fill_content {
+        c.rect(r.x, r.y, r.w, r.h, COL_PANEL)
+    }
+    c.rect(r.x, r.y, r.w, TITLE_H, COL_PANEL_HEADER)
+    c.text(font, r.x + 8.0, r.y + 3.0, title, COL_ACCENT, 1.0)
+    if right.len() > 0 {
+        let rw = font.text_width(right, 1.0)
+        c.text(font, r.x + r.w - rw - 8.0, r.y + 3.0, right, COL_TEXT_DIM, 1.0)
+    }
+    c.frame(r, COL_BORDER, 1.0)
+}
+
+priv fn draw_button(mut c: Canvas, font: Font, r: hemora.core.Rect, label: str, hot: bool) {
+    c.rect(r.x, r.y, r.w, r.h, if hot { COL_ACCENT_DIM } else { COL_BUTTON })
+    c.frame(r, COL_BORDER, 1.0)
+    let tw = font.text_width(label, 1.0)
+    c.text(font, r.x + (r.w - tw) * 0.5, r.y + 2.0, label, if hot { COL_TEXT } else { COL_TEXT_DIM }, 1.0)
+}
+
+priv fn Editor.draw_into(e: Editor, mut c: Canvas) {
+    let font = Font.default()
+    let l = e.layout
+    // No full-window fill: the GPU's 3D pass already cleared the frame, and the
+    // Viewport panel's content area must stay transparent for the 3D scene to show.
+
+    // ---- Toolbar ----
+    let tb = l.toolbar
+    c.rect(tb.x, tb.y, tb.w, tb.h, COL_PANEL_HEADER)
+    c.rect(tb.x, tb.y + tb.h - 1.0, tb.w, 1.0, COL_BORDER)
+    c.text(font, 12.0, 9.0, "HEMORA EDITOR", COL_ACCENT, 1.0)
+    c.text(font, 136.0, 9.0, "2D + 3D  |  CODE + NODE CODE", COL_TEXT_DIM, 1.0)
+    draw_button(mut c, font, e.undo_button(), "Undo", e.graph.can_undo())
+    draw_button(mut c, font, e.redo_button(), "Redo", e.graph.can_redo())
+    let pb = e.play_button()
+    if e.playing {
+        c.rect(pb.x, pb.y, pb.w, pb.h, 0x7f1d1dff)
+        c.frame(pb, COL_WARN, 1.0)
+        let pw = font.text_width("Stop", 1.0)
+        c.text(font, pb.x + (pb.w - pw) * 0.5, pb.y + 2.0, "Stop", COL_TEXT, 1.0)
+    } else {
+        c.rect(pb.x, pb.y, pb.w, pb.h, COL_ACCENT_DIM)
+        c.frame(pb, COL_ACCENT, 1.0)
+        let pw = font.text_width("Play", 1.0)
+        c.text(font, pb.x + (pb.w - pw) * 0.5, pb.y + 2.0, "Play", COL_TEXT, 1.0)
+    }
+    let view_label = if e.play_view_3d { "View: 3D" } else { "View: 2D" }
+    draw_button(mut c, font, e.play_view_button(), view_label, e.playing)
+    let sb = e.save_button()
+    let hot = e.graph.dirty
+    c.rect(sb.x, sb.y, sb.w, sb.h, if hot { COL_ACCENT } else { COL_BUTTON })
+    c.frame(sb, COL_BORDER, 1.0)
+    let save_label = if hot { "Save *" } else { "Saved" }
+    let slw = font.text_width(save_label, 1.0)
+    c.text(font, sb.x + (sb.w - slw) * 0.5, sb.y + 2.0, save_label, if hot { COL_BG } else { COL_TEXT_DIM }, 1.0)
+    let state = if hot { "UNSAVED CHANGES" } else { "ALL CHANGES SAVED" }
+    let stw = font.text_width(state, 1.0)
+    c.text(font, sb.x - stw - 12.0, 9.0, state, if hot { COL_WARN } else { COL_GOOD }, 1.0)
+
+    // ---- Hierarchy ----
+    let hr = l.hierarchy
+    draw_panel(mut c, font, hr, "HIERARCHY", "${e.objects.len()} objects", true)
+    for i in 0..e.objects.len() {
+        let row = e.hierarchy_row(i)
+        let obj = e.objects[i]
+        if e.selected_object == i.to_i64() {
+            c.rect(row.x, row.y, row.w, row.h, COL_SELECT)
+        } else if hemora.core.Rect.contains(row, e.mouse_x, e.mouse_y) {
+            c.rect(row.x, row.y, row.w, row.h, COL_BUTTON)
+        }
+        c.rect(row.x + 6.0, row.y + 7.0, 8.0, 8.0, if obj.kind == "glTF Mesh" { COL_ACCENT } else { COL_TEXT_DIM })
+        let kw = font.text_width(obj.kind, 1.0)
+        c.text_max(font, row.x + 20.0, row.y + 3.0, obj.name, COL_TEXT, 1.0, row.w - 20.0 - kw - 12.0)
+        c.text(font, row.x + row.w - kw - 6.0, row.y + 3.0, obj.kind, COL_TEXT_DIM, 1.0)
+    }
+
+    // ---- Tools / Inspector ----
+    let tr = l.tools
+    draw_panel(mut c, font, tr, "TOOLS / INSPECTOR", "", true)
+    let row = inner_rect(content_rect(tr), PAD)
+    let top = row.y
+    c.text(font, row.x, top, "SCENE OBJECT", COL_TEXT_DIM, 1.0)
+    if e.selected_object >= 0 && e.selected_object.to_u64() < e.objects.len() {
+        let obj = e.objects[e.selected_object.to_u64()]
+        c.text_max(font, row.x, top + 18.0, obj.name, COL_ACCENT, 1.0, row.w)
+        c.text_max(font, row.x, top + 34.0, "${obj.kind}  -  ${obj.detail}", COL_TEXT, 1.0, row.w)
+        c.text_max(font, row.x, top + 50.0, obj.detail2, COL_TEXT_DIM, 1.0, row.w)
+    } else {
+        c.text(font, row.x, top + 18.0, "(nothing selected)", COL_TEXT_DIM, 1.0)
+    }
+    c.rect(row.x, top + 70.0, row.w, 1.0, COL_BORDER)
+    c.text(font, row.x, top + 78.0, "GRAPH NODE", COL_TEXT_DIM, 1.0)
+    if e.graph.selected >= 0 && e.graph.selected.to_u64() < e.graph.graph.nodes.len() {
+        let node = e.graph.graph.nodes[e.graph.selected.to_u64()]
+        let title = "Node ${e.graph.selected}  -  ${op_name(node.op)}"
+        c.text_max(font, row.x, top + 96.0, title, COL_ACCENT, 1.0, row.w)
+        let fields = e.graph.selected_fields()
+        let ftop = e.fields_top()
+        for i in 0..fields.len() {
+            let ry = ftop + i.to_f32() * 20.0
+            let editing = e.graph.editing_field == i.to_i64()
+            c.rect(row.x, ry, row.w, 18.0, if editing { COL_NODE_SEL } else { COL_BUTTON })
+            if editing {
+                c.frame(hemora.core.Rect.new(row.x, ry, row.w, 18.0), COL_ACCENT, 1.0)
+            }
+            c.text(font, row.x + 4.0, ry + 1.0, fields[i].label, if editing { COL_ACCENT } else { COL_TEXT_DIM }, 1.0)
+            let mr = e.field_minus_rect(i)
+            if editing {
+                let text = e.graph.edit_text()
+                let tw = font.text_width(text, 1.0)
+                let tx = mr.x - 10.0 - tw
+                let (lo, hi) = e.graph.edit_sel_range()
+                if hi > lo {
+                    c.rect(tx + lo.to_f32() * 8.0, ry + 2.0, (hi - lo).to_f32() * 8.0, 14.0, COL_ACCENT_DIM)
+                }
+                c.text(font, tx, ry + 1.0, text, COL_TEXT, 1.0)
+                c.rect(tx + e.graph.edit_caret.to_f32() * 8.0, ry + 3.0, 2.0, 12.0, COL_ACCENT)
+            } else {
+                let vw = font.text_width(fields[i].value, 1.0)
+                c.text(font, mr.x - 4.0 - vw, ry + 1.0, fields[i].value, COL_TEXT, 1.0)
+            }
+            c.rect(mr.x, mr.y, mr.w, mr.h, COL_PANEL_HEADER)
+            c.frame(mr, COL_BORDER, 1.0)
+            c.text(font, mr.x + 5.0, mr.y + 1.0, "-", COL_TEXT, 1.0)
+            let pr = e.field_plus_rect(i)
+            c.rect(pr.x, pr.y, pr.w, pr.h, COL_PANEL_HEADER)
+            c.frame(pr, COL_BORDER, 1.0)
+            c.text(font, pr.x + 5.0, pr.y + 1.0, "+", COL_TEXT, 1.0)
+        }
+    } else {
+        c.text(font, row.x, top + 96.0, "(select a node in the graph)", COL_TEXT_DIM, 1.0)
+    }
+
+    // ---- Viewport (3D scene or play preview is rendered by the GPU inside this panel's content rect) ----
+    let vr = l.viewport
+    let vr_right = if e.playing {
+        if e.play_view_3d { "PLAY PREVIEW - 3D" } else { "PLAY PREVIEW - 2D" }
+    } else {
+        "3D - PERSPECTIVE"
+    }
+    draw_panel(mut c, font, vr, "VIEWPORT", vr_right, false)
+    let vc = content_rect(vr)
+    if e.playing {
+        c.frame(vc, COL_ACCENT_DIM, 1.0)
+        let play_label = "PLAYING  -  tick ${e.preview.tick}"
+        let plw = font.text_width(play_label, 1.0)
+        c.rect(vc.x + 10.0, vc.y + 10.0, plw + 12.0, 20.0, COL_PILL)
+        c.text(font, vc.x + 16.0, vc.y + 12.0, play_label, COL_ACCENT, 1.0)
+        let live = if e.play_view_3d {
+            "3D scene - crate, cube, pyramid - hero follows entity 97"
+        } else {
+            "2D scene - 98 sprites"
+        }
+        let lvw = font.text_width(live, 1.0)
+        c.rect(vc.x + 10.0, vc.y + 34.0, lvw + 12.0, 20.0, COL_PILL)
+        c.text(font, vc.x + 16.0, vc.y + 36.0, live, COL_TEXT_DIM, 1.0)
+    }
+    if e.selected_object >= 0 && e.selected_object.to_u64() < e.objects.len() {
+        let o = e.objects[e.selected_object.to_u64()]
+        let label = "${o.name}  -  ${o.detail}  -  ${o.detail2}"
+        let lw = font.text_width(label, 1.0)
+        let px = vc.x + 10.0
+        let py = vc.y + vc.h - 30.0
+        c.rect(px, py, lw + 12.0, 20.0, COL_PILL)
+        c.text(font, px + 6.0, py + 2.0, label, COL_TEXT, 1.0)
+    }
+    let hint = if e.playing {
+        "Space stops play  |  View switches 2D/3D  |  graph edits apply live"
+    } else {
+        "drag nodes  |  drag ports to link  |  arrows nudge  |  Del removes"
+    }
+    let hw = font.text_width(hint, 1.0)
+    c.rect(vc.x + vc.w - hw - 22.0, vc.y + 10.0, hw + 12.0, 20.0, COL_PILL)
+    c.text(font, vc.x + vc.w - hw - 16.0, vc.y + 12.0, hint, COL_TEXT_DIM, 1.0)
+
+    // ---- Node Graph ----
+    let gr = l.node_graph
+    draw_panel(mut c, font, gr, "NODE GRAPH", e.graph_name, true)
+    draw_button(mut c, font, e.add_move_button(), "+ Move", false)
+    draw_button(mut c, font, e.add_jump_button(), "+ Jump", false)
+    draw_button(mut c, font, e.delete_button(), "Delete", e.graph.selected >= 0)
+    draw_button(mut c, font, e.graph_save_button(), "Save", e.graph.dirty)
+    let canvas = e.graph_canvas()
+    c.rect(canvas.x, canvas.y, canvas.w, canvas.h, COL_BG)
+    c.frame(canvas, COL_BORDER, 1.0)
+    let nodes = e.graph.graph.nodes
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.next >= 0 && n.next.to_u64() < nodes.len() {
+            let from = e.graph.node_rect(i)
+            let to = e.graph.node_rect(n.next.to_u64())
+            let sx = canvas.x + from.x + NODE_W
+            let sy = canvas.y + from.y + NODE_H * 0.5
+            let tx = canvas.x + to.x - 6.0
+            let ty = canvas.y + to.y + NODE_H * 0.5
+            let midx = if tx < sx { sx + 16.0 } else { (sx + tx) * 0.5 }
+            c.hline(sx, midx, sy, 2.0, COL_LINK)
+            c.vline(midx, sy, ty, 2.0, COL_LINK)
+            c.hline(midx, tx, ty, 2.0, COL_LINK)
+        }
+    }
+    if e.graph.linking_from >= 0 && e.graph.linking_from.to_u64() < nodes.len() {
+        let from = e.graph.node_rect(e.graph.linking_from.to_u64())
+        let sx = canvas.x + from.x + NODE_W
+        let sy = canvas.y + from.y + NODE_H * 0.5
+        let mx = canvas.x + e.graph.mouse_x
+        let my = canvas.y + e.graph.mouse_y
+        let midx = if mx < sx { sx + 16.0 } else { mx }
+        c.hline(sx, midx, sy, 2.0, COL_ACCENT)
+        c.vline(midx, sy, my, 2.0, COL_ACCENT)
+        if mx > midx { c.hline(midx, mx, my, 2.0, COL_ACCENT) }
+    }
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let r = e.graph.node_rect(i)
+        let sr = hemora.core.Rect.new(canvas.x + r.x, canvas.y + r.y, r.w, r.h)
+        let sel = e.graph.selected == i.to_i64()
+        c.rect(sr.x, sr.y, sr.w, sr.h, if sel { COL_NODE_SEL } else { COL_NODE })
+        c.rect(sr.x + 1.0, sr.y + 1.0, sr.w - 2.0, NODE_HEADER_H - 1.0, if sel { COL_ACCENT_DIM } else { COL_PANEL_HEADER })
+        c.frame(sr, if sel { COL_ACCENT } else { COL_BORDER }, 1.0)
+        c.text(font, sr.x + 6.0, sr.y + 1.0, "NODE ${i}", if sel { COL_TEXT } else { COL_ACCENT }, 1.0)
+        let on = op_name(n.op)
+        let ow = font.text_width(on, 1.0)
+        c.text(font, sr.x + sr.w - ow - 6.0, sr.y + 1.0, on, COL_TEXT_DIM, 1.0)
+        c.text_max(font, sr.x + 6.0, sr.y + NODE_HEADER_H + 4.0, op_summary(n.op), COL_TEXT, 1.0, sr.w - 12.0)
+        let in_r = e.graph.input_port_rect(i)
+        let out_r = e.graph.output_port_rect(i)
+        c.rect(canvas.x + in_r.x, canvas.y + in_r.y, in_r.w, in_r.h, COL_TEXT_DIM)
+        c.rect(canvas.x + out_r.x, canvas.y + out_r.y, out_r.w, out_r.h, if sel { COL_ACCENT } else { COL_PORT })
+    }
+
+    // ---- Status bar ----
+    let sr = l.status
+    c.rect(sr.x, sr.y, sr.w, sr.h, COL_PANEL_HEADER)
+    c.rect(sr.x, sr.y, sr.w, 1.0, COL_BORDER)
+    c.text_max(font, 10.0, sr.y + 3.0, e.status, COL_TEXT_DIM, 1.0, sr.w - 420.0)
+    let sel_text = if e.graph.selected >= 0 {
+        "node ${e.graph.selected}"
+    } else if e.selected_object >= 0 {
+        "object ${e.selected_object}"
+    } else {
+        "none"
+    }
+    let mode = if e.playing { "PLAY" } else { "EDIT" }
+    let right = "${mode}  |  nodes ${e.graph.graph.nodes.len()}  |  selected ${sel_text}  |  ${e.layout.width.to_u32()}x${e.layout.height.to_u32()}  |  ${e.fps} fps"
+    let rw = font.text_width(right, 1.0)
+    c.text(font, sr.w - rw - 10.0, sr.y + 3.0, right, COL_TEXT_DIM, 1.0)
+}
+
+test "editor panels: hierarchy select, add/edit node, drag, save request, delete" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .op(.Jump { node: 0u32 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    objects.push(SceneObject { name: "Crate", kind: "glTF Mesh", detail: "crate.glb", detail2: "24v 12t" })
+    objects.push(SceneObject { name: "Sun", kind: "Directional Light", detail: "intensity 1.1", detail2: "ambient 0.25" })
+    let e = Editor.new(1280.0, 720.0, move graph, "examples/demo/assets/patrol.json", "patrol.json", move objects)
+    assert e.layout.viewport.w == 1280.0 - LEFT_W - RIGHT_W
+    assert e.selected_object == 0 && !e.save_requested
+
+    // select Sun in the hierarchy
+    let row1 = e.hierarchy_row(1u64)
+    e.mouse_down(row1.x + 10.0, row1.y + 10.0)
+    assert e.selected_object == 1 && e.graph.selected == -1
+    // clicking the graph canvas selects node 0 while the scene selection stays highlighted
+    let canvas = e.graph_canvas()
+    let n0 = e.graph.node_rect(0u64)
+    e.mouse_down(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+    assert e.graph.selected == 0 && e.selected_object == 1
+    // edit entity with the + button in the Tools panel
+    let plus0 = e.field_plus_rect(0u64)
+    e.mouse_down(plus0.x + 4.0, plus0.y + 4.0)
+    assert e.graph.graph.nodes[0].op is .Move { entity, .. } && entity == 98
+
+    // drag node 0 down by 30 px
+    let n0b = e.graph.node_rect(0u64)
+    e.mouse_down(canvas.x + n0b.x + 10.0, canvas.y + n0b.y + 10.0)
+    e.mouse_move(canvas.x + n0b.x + 10.0, canvas.y + n0b.y + 40.0)
+    e.mouse_up(canvas.x + n0b.x + 10.0, canvas.y + n0b.y + 40.0)
+    assert e.graph.graph.nodes[0].y == n0b.y + 30.0
+
+    // add a Jump node from the graph toolbar
+    let add = e.add_jump_button()
+    e.mouse_down(add.x + 4.0, add.y + 4.0)
+    assert e.graph.graph.nodes.len() == 3 && e.graph.selected == 2
+    // delete it with the keyboard action
+    e.delete_selected()
+    assert e.graph.graph.nodes.len() == 2 && e.graph.selected == -1
+
+    // save button sets the request; mark_saved clears dirty
+    let sb = e.save_button()
+    e.mouse_down(sb.x + 4.0, sb.y + 4.0)
+    assert e.save_requested
+    e.mark_saved()
+    assert !e.save_requested && !e.graph.dirty
+
+    // drawn items include panel quads and glyphs, sorted white before font
+    let items = e.build_items()
+    assert items.len() > 100
+    let seen_font = false
+    let bad_order = false
+    for i in 0..items.len() {
+        if items[i].tex == TEX_FONT { seen_font = true }
+        if seen_font && items[i].tex == TEX_WHITE { bad_order = true }
+    }
+    assert !bad_order
+}
+
+test "editor: play preview, undo/redo, and typed fields" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .op(.SetColor { entity: 97u64, color: 0xffffffffu32 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    objects.push(SceneObject { name: "Crate", kind: "glTF Mesh", detail: "crate.glb", detail2: "24v 12t" })
+    let e = Editor.new(1280.0, 720.0, move graph, "examples/demo/assets/patrol.json", "patrol.json", move objects)
+
+    // Play button toggles the preview and steps it in fixed 60 Hz ticks
+    let pb = e.play_button()
+    e.mouse_down(pb.x + 4.0, pb.y + 4.0)
+    assert e.playing && e.preview.tick == 0u64
+    e.preview_advance(1.0 / 30.0)
+    assert e.preview.tick == 2u64
+    let items = e.preview_items()
+    assert items.len() == 98u64
+    let found = false
+    for i in 0..items.len() {
+        if items[i].tex == 2u32 && items[i].pos.y == -50.0 && items[i].pos.x == 3.0 {
+            found = true
+        }
+    }
+    assert found
+
+    // select node 0 and edit dx by typing: click the dx row, replace 1.5 with 4.0
+    let canvas = e.graph_canvas()
+    let n0 = e.graph.node_rect(0u64)
+    e.mouse_down(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    e.mouse_up(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    assert e.graph.selected == 0
+    let row1 = e.field_row_rect(1u64)
+    e.mouse_down(row1.x + 10.0, row1.y + 4.0)
+    e.mouse_up(row1.x + 10.0, row1.y + 4.0)
+    assert e.is_editing() && e.graph.edit_text() == "1.5"
+    e.edit_select_all()
+    e.edit_backspace()
+    e.edit_push_char('4')
+    e.edit_push_char('.')
+    e.edit_push_char('0')
+    assert e.commit_edit() == 1
+    assert !e.is_editing()
+    assert e.graph.graph.nodes[0].op is .Move { dx, .. } && dx == 4.0
+
+    // edits while playing apply on the next preview tick: 3.0 + 4.0 = 7.0
+    e.preview_step_n(1u64)
+    let items2 = e.preview_items()
+    let found2 = false
+    for i in 0..items2.len() {
+        if items2[i].tex == 2u32 && items2[i].pos.x == 7.0 {
+            found2 = true
+        }
+    }
+    assert found2
+
+    // undo/redo via toolbar buttons restores the graph
+    let ub = e.undo_button()
+    e.mouse_down(ub.x + 4.0, ub.y + 4.0)
+    assert e.graph.graph.nodes[0].op is .Move { dx, .. } && dx == 1.5
+    let rb = e.redo_button()
+    e.mouse_down(rb.x + 4.0, rb.y + 4.0)
+    assert e.graph.graph.nodes[0].op is .Move { dx, .. } && dx == 4.0
+
+    // invalid typed value keeps the previous value
+    e.mouse_down(row1.x + 10.0, row1.y + 4.0)
+    e.mouse_up(row1.x + 10.0, row1.y + 4.0)
+    assert e.is_editing()
+    e.edit_select_all()
+    e.edit_push_char('?')
+    assert e.commit_edit() == 0
+    assert e.graph.graph.nodes[0].op is .Move { dx, .. } && dx == 4.0
+
+    // cancel leaves the graph untouched
+    e.mouse_down(row1.x + 10.0, row1.y + 4.0)
+    e.mouse_up(row1.x + 10.0, row1.y + 4.0)
+    e.edit_push_char('9')
+    e.edit_cancel()
+    assert !e.is_editing() && e.graph.graph.nodes[0].op is .Move { dx, .. } && dx == 4.0
+
+    // Stop button leaves play mode
+    e.mouse_down(pb.x + 4.0, pb.y + 4.0)
+    assert !e.playing
+}
+
+test "editor: 3D play preview, view toggle, caret movement and clipboard" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .op(.SetColor { entity: 97u64, color: 0xffffffffu32 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    objects.push(SceneObject { name: "Crate", kind: "glTF Mesh", detail: "crate.glb", detail2: "24v 12t" })
+    let e = Editor.new(1280.0, 720.0, move graph, "examples/demo/assets/patrol.json", "patrol.json", move objects)
+
+    // default play view is the 3D scene; both previews step together
+    assert e.play_view_3d
+    let pb = e.play_button()
+    e.mouse_down(pb.x + 4.0, pb.y + 4.0)
+    assert e.playing && e.play_view_3d
+    e.preview_advance(1.0 / 60.0)
+    assert e.preview.tick == 1u64 && e.preview3d.tick == 1u64
+    assert e.preview3d.actors.len() == 6u64
+    if hemora.core.World.position(e.preview.world, 97u32) is .Some(pos) {
+        assert pos.x == 1.5
+        assert e.preview3d.actors[0].pos.x == pos.x * PREVIEW3D_SCALE
+    } else {
+        assert false
+    }
+    // view button switches 3D -> 2D -> 3D
+    let vb = e.play_view_button()
+    e.mouse_down(vb.x + 4.0, vb.y + 4.0)
+    assert !e.play_view_3d
+    e.mouse_down(vb.x + 4.0, vb.y + 4.0)
+    assert e.play_view_3d
+    e.mouse_down(pb.x + 4.0, pb.y + 4.0)
+    assert !e.playing
+
+    // select node 0 and start editing dx
+    let canvas = e.graph_canvas()
+    let n0 = e.graph.node_rect(0u64)
+    e.mouse_down(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    e.mouse_up(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    let row1 = e.field_row_rect(1u64)
+    e.mouse_down(row1.x + 10.0, row1.y + 4.0)
+    e.mouse_up(row1.x + 10.0, row1.y + 4.0)
+    assert e.is_editing() && e.graph.edit_text() == "1.5"
+    // clicking near the left edge put the caret at 0; Home/Right/End move it
+    assert e.graph.edit_caret == 0u64
+    e.edit_right(false)
+    e.edit_push_char('9')
+    assert e.graph.edit_text() == "19.5" && e.graph.edit_caret == 2u64
+    e.edit_end(false)
+    assert e.graph.edit_caret == 4u64
+    e.edit_left(false)
+    assert e.graph.edit_caret == 3u64
+    // select all, copy, cut, paste
+    e.edit_select_all()
+    let copied = e.edit_copy_text()
+    assert copied == "19.5"
+    assert e.edit_cut_text() == "19.5"
+    assert e.graph.edit_text() == ""
+    e.edit_paste_text(copied)
+    assert e.graph.edit_text() == "19.5"
+    // shift+right extends a selection; Delete removes it
+    e.edit_home(false)
+    e.edit_right(false)
+    e.edit_right(false)
+    e.edit_right(true)
+    let (lo, hi) = e.graph.edit_sel_range()
+    assert lo == 2u64 && hi == 3u64
+    e.edit_delete()
+    assert e.graph.edit_text() == "195"
+    assert e.commit_edit() == 1
+    assert e.graph.graph.nodes[0].op is .Move { dx, .. } && dx == 195.0
+}
+
+test "editor: mouse-drag text selection" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 7u64, dx: 1.5, dy: 0.0 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    let e = Editor.new(1280.0, 720.0, move graph, "out/g.json", "g.json", move objects)
+    let canvas = e.graph_canvas()
+    let n0 = e.graph.node_rect(0u64)
+    e.mouse_down(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    e.mouse_up(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    let row = e.field_row_rect(1u64)
+    let mr = e.field_minus_rect(1u64)
+    // text "1.5" is right-aligned ending 10 px left of the minus button (8 px per char)
+    let end_x = mr.x - 10.0
+    let start_x = end_x - 24.0
+    let y = row.y + 4.0
+
+    // press just left of the text, drag right past the end -> selects all three chars
+    e.mouse_down(start_x - 2.0, y)
+    assert e.is_editing() && e.text_dragging && e.graph.edit_text() == "1.5"
+    assert e.graph.edit_caret == 0u64
+    e.mouse_move(end_x + 2.0, y)
+    let (lo, hi) = e.graph.edit_sel_range()
+    assert lo == 0u64 && hi == 3u64
+    e.mouse_up(end_x + 2.0, y)
+    assert !e.text_dragging
+    let (lo2, hi2) = e.graph.edit_sel_range()
+    assert lo2 == 0u64 && hi2 == 3u64
+
+    // typing replaces the dragged selection
+    e.edit_push_char('4')
+    assert e.graph.edit_text() == "4"
+
+    // drag backwards: from the end to the middle selects the trailing characters
+    e.edit_cancel()
+    let row2 = e.field_row_rect(1u64)
+    e.mouse_down(row2.x + 10.0, y)
+    assert e.is_editing() && e.graph.edit_text() == "1.5"
+    e.edit_select_all()
+    e.edit_push_char('4')
+    e.edit_push_char('.')
+    e.edit_push_char('2')
+    e.edit_push_char('5')  // "4.25" (4 chars)
+    // "4.25" is 32 px wide: start = mr.x - 10 - 32
+    let end4 = mr.x - 10.0
+    let start4 = end4 - 32.0
+    e.mouse_down(end4 + 1.0, y)  // same row: starts drag at caret 4
+    assert e.graph.edit_caret == 4u64 && e.text_dragging
+    e.mouse_move(start4 + 8.0, y)  // drag to caret 1
+    let (lo3, hi3) = e.graph.edit_sel_range()
+    assert lo3 == 1u64 && hi3 == 4u64
+    e.mouse_up(start4 + 8.0, y)
+    assert e.graph.edit_selected_text() == ".25"
+    // Delete removes the selected range, leaving "4"
+    e.edit_delete()
+    assert e.graph.edit_text() == "4"
+    assert e.commit_edit() == 1
+    assert e.graph.graph.nodes[0].op is .Move { dx, .. } && dx == 4.0
+
+    // a plain click (press + release without moving) leaves a caret and no selection
+    let row3 = e.field_row_rect(1u64)
+    e.mouse_down(row3.x + 10.0, y)
+    assert e.is_editing() && e.text_dragging
+    e.mouse_up(row3.x + 10.0, y)
+    let (lo4, hi4) = e.graph.edit_sel_range()
+    assert lo4 == hi4 && e.graph.edit_anchor == -1i64
+    e.edit_cancel()
+}
+
+test "editor: double-click selects a word in a field" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 7u64, dx: 1.5, dy: -2.5 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    let e = Editor.new(1280.0, 720.0, move graph, "out/g.json", "g.json", move objects)
+    let canvas = e.graph_canvas()
+    let n0 = e.graph.node_rect(0u64)
+    e.mouse_down(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    e.mouse_up(canvas.x + n0.x + 8.0, canvas.y + n0.y + 8.0)
+    assert e.graph.selected == 0
+
+    // dy row shows "-2.5" (4 chars = 32 px, right-aligned before the minus button)
+    let row2 = e.field_row_rect(2u64)
+    let mr2 = e.field_minus_rect(2u64)
+    let y = row2.y + 4.0
+    let end_x = mr2.x - 10.0
+    let mid_x = end_x - 16.0
+    // one press: starts editing, leaves a caret with no selection
+    e.mouse_down_at(mid_x, y, 1000.0)
+    e.mouse_up(mid_x, y)
+    assert e.is_editing() && e.graph.edit_text() == "-2.5"
+    let (lo, hi) = e.graph.edit_sel_range()
+    assert lo == hi
+    // second press 120 ms later within 6 px: selects the whole number word
+    e.mouse_down_at(mid_x + 2.0, y + 1.0, 1120.0)
+    let (lo2, hi2) = e.graph.edit_sel_range()
+    assert lo2 == 0u64 && hi2 == 4u64 && e.graph.edit_selected_text() == "-2.5"
+    assert !e.text_dragging
+    e.mouse_up(mid_x + 2.0, y + 1.0)
+    // typing replaces the selected word
+    e.edit_push_char('7')
+    assert e.graph.edit_text() == "7"
+    e.edit_select_all()
+    e.edit_backspace()
+    let t = "12.5"
+    for i in 0..t.len() { e.edit_push_char(t.byte(i)) }
+    // a slow second press (beyond 400 ms) is not a double-click: caret only
+    e.mouse_down_at(mid_x, y, 2000.0)
+    e.mouse_up(mid_x, y)
+    let (lo3, hi3) = e.graph.edit_sel_range()
+    assert lo3 == hi3
+    e.mouse_down_at(mid_x, y, 2450.0)
+    e.mouse_up(mid_x, y)
+    let (lo4, hi4) = e.graph.edit_sel_range()
+    assert lo4 == hi4
+    // two fast presses far apart (> 6 px) are not a double-click either
+    e.mouse_down_at(mid_x, y, 2600.0)
+    e.mouse_up(mid_x, y)
+    e.mouse_down_at(mid_x + 10.0, y, 2700.0)
+    e.mouse_up(mid_x + 10.0, y)
+    let (lo5, hi5) = e.graph.edit_sel_range()
+    assert lo5 == hi5
+    // double-clicking another field commits the first edit and selects the new word
+    let row1 = e.field_row_rect(1u64)
+    let y1 = row1.y + 4.0
+    e.mouse_down_at(row1.x + 10.0, y1, 3000.0)
+    e.mouse_up(row1.x + 10.0, y1)
+    e.mouse_down_at(row1.x + 10.0, y1, 3100.0)
+    let (lo6, hi6) = e.graph.edit_sel_range()
+    e.mouse_up(row1.x + 10.0, y1)
+    assert e.is_editing() && e.graph.editing_field == 1i64
+    assert e.graph.edit_text() == "1.5" && lo6 == 0u64 && hi6 == 3u64
+    assert e.graph.graph.nodes[0].op is .Move { dy, .. } && dy == 12.5
+    // double-click on the graph canvas does not start a text edit
+    e.edit_cancel()
+    e.mouse_down_at(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0, 4000.0)
+    e.mouse_up(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+    e.mouse_down_at(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0, 4100.0)
+    e.mouse_up(canvas.x + n0.x + 10.0, canvas.y + n0.y + 10.0)
+    assert !e.is_editing() && e.graph.selected == 0
+}
