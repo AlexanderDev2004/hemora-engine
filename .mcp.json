@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "hemora": {
+      "type": "stdio",
+      "command": "./out/hemora_mcp",
+      "args": []
+    }
+  }
+}

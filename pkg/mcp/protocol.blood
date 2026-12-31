@@ -1,0 +1,351 @@
+namespace hemora.mcp
+
+pub const PROTOCOL_VERSION: str = "2024-11-05"
+pub const SERVER_NAME: str = "hemora-mcp"
+pub const SERVER_VERSION: str = "0.1.0"
+
+pub const INSTRUCTIONS: str = "Hemora is an open-source 2D+3D game engine written in Blood. Use graph_inspect, graph_validate, and graph_edit to work on Node Code graphs (for example examples/demo/assets/patrol.json), graph_pack to build HGR1 binary assets, preview_simulate to run headless 2D/3D physics previews, localization_lookup for locale tables, and hemora_info or components_list for engine and component APIs."
+
+pub const TOOLS_JSON: str = """
+[
+  {
+    "name": "hemora_info",
+    "description": "Return the Hemora engine overview: packages, script ops, 2D/3D physics constants, components, MCP tools, and build commands.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+  },
+  {
+    "name": "components_list",
+    "description": "List the reusable hemora.components modules (input, events, effects, localization, camera_rig, animation, timer, random) with summaries and types.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+  },
+  {
+    "name": "graph_inspect",
+    "description": "Read a Node Code graph JSON file and return its entry, node count, and every node with op, fields, next link, and editor x/y position.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"path": {"type": "string", "description": "Path to the graph JSON file"}},
+      "required": ["path"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "graph_validate",
+    "description": "Validate a Node Code graph JSON file: entry range, next links, Jump targets, finite node positions. Reports nodes unreachable from the entry as warnings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"path": {"type": "string", "description": "Path to the graph JSON file"}},
+      "required": ["path"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "graph_edit",
+    "description": "Apply structured edits to a Node Code graph JSON file and save it (save:false to preview). Operations: add_node {kind, fields..., link_from?, next?, x?, y?}, remove_node {index}, set_next {from, to}, set_op {index, kind, fields...}, move_node {index, x, y}, set_entry {entry}. Node kinds and fields: Move {entity,dx,dy}, SetVel {entity,vx,vy}, SetColor {entity,color}, Spawn {x,y,vx,vy,tex,color}, Despawn {entity}, Jump {node}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "description": "Path to the graph JSON file"},
+        "save": {"type": "boolean", "description": "Write the edited graph back to path (default true)"},
+        "operations": {
+          "type": "array",
+          "items": {"type": "object", "properties": {"op": {"type": "string"}}, "required": ["op"]},
+          "description": "Edits applied in order"
+        }
+      },
+      "required": ["path", "operations"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "graph_pack",
+    "description": "Convert a Node Code graph JSON file into the compact binary HGR1 asset (scrambled payload) that shipping games load instead of JSON.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "in": {"type": "string", "description": "Input graph JSON path"},
+        "out": {"type": "string", "description": "Output binary HGR1 path"}
+      },
+      "required": ["in", "out"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "preview_simulate",
+    "description": "Run the headless 2D or 3D play preview with a Node Code graph for N fixed steps and return entity/actor state: positions, velocities, rotation quaternions, angular velocity, angles, and colors. Verifies scripts and physics without a GPU.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {"type": "string", "enum": ["2d", "3d"], "description": "Preview scene (default 2d)"},
+        "path": {"type": "string", "description": "Optional graph JSON path; defaults to Move entity 97 dx=1.5 looping"},
+        "ticks": {"type": "integer", "description": "Fixed steps to run (default 60, max 3600)"},
+        "dt": {"type": "number", "description": "Seconds per step (default 1/60, clamped 0.0001..0.05)"}
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "localization_lookup",
+    "description": "Load a locale table JSON ({locale: {key: text}}) and look up a key with default-locale fallback, or list locales and key count when key is omitted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "description": "Path to the locale table JSON"},
+        "locale": {"type": "string", "description": "Locale to use (defaults to the first locale in the file)"},
+        "key": {"type": "string", "description": "Key to look up"}
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    }
+  }
+]
+"""
+
+priv fn raw_id(c: std.json.Cursor) -> str {
+    let r = c.raw() catch { std.json.Bad { .. } => return "null" }
+    std.text.from_utf8_lossy(r)
+}
+
+priv fn rpc_result(id_raw: str, result_json: str) -> str {
+    let j = Json.new()
+    j.raw("{"); j.key("jsonrpc"); j.str("2.0")
+    j.raw(","); j.key("id"); j.raw(id_raw)
+    j.raw(","); j.key("result"); j.raw(result_json)
+    j.raw("}")
+    j.finish()
+}
+
+priv fn rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let j = Json.new()
+    j.raw("{"); j.key("jsonrpc"); j.str("2.0")
+    j.raw(","); j.key("id"); j.raw(id_raw)
+    j.raw(","); j.key("error"); j.raw("{"); j.key("code"); j.int(code)
+    j.raw(","); j.key("message"); j.str(message); j.raw("}}")
+    j.finish()
+}
+
+priv fn tool_content(text: str, is_error: bool) -> str {
+    let j = Json.new()
+    j.raw("{"); j.key("content"); j.raw("[{"); j.key("type"); j.str("text")
+    j.raw(","); j.key("text"); j.str(text); j.raw("}]")
+    if is_error {
+        j.raw(","); j.key("isError"); j.bool(true)
+    }
+    j.raw("}")
+    j.finish()
+}
+
+/// Handles one newline-delimited JSON-RPC message. Returns the response line, or `.None`
+/// for notifications (messages without an `id`, including `notifications/initialized`).
+pub fn handle_message(line: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let method = match root.opt_str("method") catch { std.json.Bad { .. } => .None } {
+        .Some(m) => m,
+        .None => return .Some(rpc_error("null", -32700i64, "parse error: expected a JSON-RPC request object")),
+    }
+    let id_cursor = root.get_field("id") catch { std.json.Bad { .. } => .None }
+    if id_cursor is .None {
+        return .None  // notification: never reply
+    }
+    let id_raw = match id_cursor {
+        .Some(c) => raw_id(c),
+        .None => "null",
+    }
+    let params = match root.get_field("params") catch { std.json.Bad { .. } => .None } {
+        .Some(c) => c,
+        .None => root,
+    }
+    if method == "initialize" {
+        let version = arg_str(params, "protocolVersion", PROTOCOL_VERSION)
+        let j = Json.new()
+        j.raw("{"); j.key("protocolVersion"); j.str(version)
+        j.raw(","); j.key("capabilities"); j.raw("{"); j.key("tools"); j.raw("{"); j.key("listChanged"); j.bool(false); j.raw("}}")
+        j.raw(","); j.key("serverInfo"); j.raw("{"); j.key("name"); j.str(SERVER_NAME)
+        j.raw(","); j.key("version"); j.str(SERVER_VERSION); j.raw("}")
+        j.raw(","); j.key("instructions"); j.str(INSTRUCTIONS)
+        j.raw("}")
+        return .Some(rpc_result(id_raw, j.finish()))
+    }
+    if method == "ping" {
+        return .Some(rpc_result(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        let j = Json.new()
+        j.raw("{"); j.key("tools"); j.raw(json_compact(TOOLS_JSON)); j.raw("}")
+        return .Some(rpc_result(id_raw, j.finish()))
+    }
+    if method == "tools/call" {
+        let name = arg_str(params, "name", "")
+        if name.len() == 0u64 {
+            return .Some(rpc_error(id_raw, -32602i64, "tools/call requires params.name"))
+        }
+        let empty = std.bytes.of_str("{}")
+        let args = match params.get_field("arguments") catch { std.json.Bad { .. } => .None } {
+            .Some(c) => c,
+            .None => std.json.Cursor.new(empty.view_of()),
+        }
+        let res = call_tool(name, args)
+        let result = if res.ok {
+            tool_content(res.text, false)
+        } else {
+            tool_content(res.text, true)
+        }
+        return .Some(rpc_result(id_raw, result))
+    }
+    .Some(rpc_error(id_raw, -32601i64, "method not found: ${method}"))
+}
+
+// ---- Tests ----
+
+priv fn result_text(resp: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(resp)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let result = c.field("result")?
+    let content = result.field("content")?
+    let it = content
+    match it.next_elem()? {
+        .Some(e) => e.str_or("text", "")?.clone(),
+        .None => "",
+    }
+}
+
+priv fn result_is_error(resp: str) -> bool fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(resp)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let result = c.field("result")?
+    match result.opt_bool("isError")? {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+test "mcp protocol: initialize, tools/list, ping, notifications, errors" {
+    provide { std.sys.Host } {
+        let init = handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}") ?? ""
+        assert init.contains("\"jsonrpc\":\"2.0\"") && init.contains("\"id\":1")
+        assert init.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert init.contains("\"name\":\"hemora-mcp\"") && init.contains("\"tools\"") && init.contains("\"instructions\"")
+        // default protocol version when the client omits it
+        let init_default = handle_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\"}") ?? ""
+        assert init_default.contains("\"protocolVersion\":\"2024-11-05\"")
+        // string ids are echoed verbatim
+        let list = handle_message("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"tools/list\"}") ?? ""
+        assert list.contains("\"id\":\"abc\"")
+        assert list.contains("\"graph_inspect\"") && list.contains("\"graph_edit\"") && list.contains("\"graph_pack\"")
+        assert list.contains("\"preview_simulate\"") && list.contains("\"inputSchema\"")
+        let ping = handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}") ?? ""
+        assert ping.contains("\"result\":{}")
+        // notifications never get a response
+        assert handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}") is .None
+        // unknown method -> -32601
+        let unknown = handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}") ?? ""
+        assert unknown.contains("-32601") && unknown.contains("\"id\":3")
+        // malformed request -> -32700 with null id
+        let bad = handle_message("not json") ?? ""
+        assert bad.contains("-32700") && bad.contains("\"id\":null")
+        // tools/call with an unknown tool is a tool error, not a protocol error
+        let call = handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}") ?? ""
+        assert result_is_error(call)? && result_text(call)? == "unknown tool: nope"
+        // tools/call without a name -> -32602
+        let missing = handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{}}") ?? ""
+        assert missing.contains("-32602")
+        // engine info and component list tools work without arguments
+        let info = handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"hemora_info\",\"arguments\":{}}}") ?? ""
+        let info_text = result_text(info)?
+        assert info_text.contains("\"name\":\"Hemora\"") && info_text.contains("\"friction\":0.4")
+        assert info_text.contains("\"camera_rig\"") && info_text.contains("\"preview_simulate\"")
+        let comps = handle_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"components_list\"}}") ?? ""
+        let comps_text = result_text(comps)?
+        assert comps_text.contains("\"input\"") && comps_text.contains("\"localization\"") && comps_text.contains("\"animation\"")
+    }
+}
+
+test "mcp graph tools: inspect, validate, edit, pack, simulate, localization" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("out")?
+        let path = "out/mcp_test_graph.json"
+        let seed = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":97,\"dx\":1.5,\"dy\":0.0}},\"next\":1},{\"op\":{\"Jump\":{\"node\":0}},\"next\":-1}]}"
+        let wb = std.bytes.Bytes.new()
+        wb.push_str(seed)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(wb))?
+
+        let inspect = handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_inspect\",\"arguments\":{\"path\":\"out/mcp_test_graph.json\"}}}") ?? ""
+        let itext = result_text(inspect)?
+        assert !result_is_error(inspect)? && itext.contains("\"op\":\"Move\"") && itext.contains("\"entity\":97") && itext.contains("\"node_count\":2")
+        assert itext.contains("\"next\":1") && itext.contains("\"op\":\"Jump\"")
+
+        let validate = handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_validate\",\"arguments\":{\"path\":\"out/mcp_test_graph.json\"}}}") ?? ""
+        let vtext = result_text(validate)?
+        assert vtext.contains("\"valid\":true") && vtext.contains("\"errors\":[]")
+
+        // edit: change node 0 dx to 2.5, add a SetColor node linked from node 1, move node 0
+        let edit_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_edit\",\"arguments\":{\"path\":\"out/mcp_test_graph.json\",\"operations\":[{\"op\":\"set_op\",\"index\":0,\"kind\":\"Move\",\"entity\":97,\"dx\":2.5,\"dy\":0.0},{\"op\":\"add_node\",\"kind\":\"SetColor\",\"entity\":97,\"color\":4278190335,\"link_from\":1},{\"op\":\"move_node\",\"index\":0,\"x\":20,\"y\":30}]}}}"
+        let edit = handle_message(edit_req) ?? ""
+        let etext = result_text(edit)?
+        assert !result_is_error(edit)? && etext.contains("\"saved\":true") && etext.contains("\"node_count\":3") && etext.contains("\"applied\":3")
+        let bytes = std.sys.Fs.read(path)?
+        let text = std.text.from_utf8(bytes)?
+        let back = std.json.decode<hemora.script.Graph>(text)?
+        assert back.nodes.len() == 3u64
+        assert back.nodes[0].op is .Move { dx, .. } && dx == 2.5
+        assert back.nodes[0].x == 20.0 && back.nodes[0].y == 30.0
+        assert back.nodes[1].next == 2i64
+        assert back.nodes[2].op is .SetColor { entity, color } && entity == 97u64 && color == 0xff0000ffu32
+
+        // an invalid edit (out-of-range remove) is rejected without touching the file
+        let bad_edit = handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_edit\",\"arguments\":{\"path\":\"out/mcp_test_graph.json\",\"operations\":[{\"op\":\"remove_node\",\"index\":99}]}}}") ?? ""
+        assert result_is_error(bad_edit)? && result_text(bad_edit)?.contains("out of range")
+        assert std.json.decode<hemora.script.Graph>(std.text.from_utf8(std.sys.Fs.read(path)?)?)?.nodes.len() == 3u64
+
+        // pack the edited graph into HGR1 and decode it back
+        let pack = handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_pack\",\"arguments\":{\"in\":\"out/mcp_test_graph.json\",\"out\":\"out/mcp_test_graph.hgr\"}}}") ?? ""
+        assert !result_is_error(pack)? && result_text(pack)?.contains("\"nodes\":3")
+        let packed = std.sys.Fs.read("out/mcp_test_graph.hgr")?
+        let unpacked = hemora.script.decode_binary(packed.view_of())?
+        assert unpacked.nodes.len() == 3u64 && unpacked.nodes[0].x == 20.0
+
+        // linear graph for deterministic simulation: entity 97 moves +1 in x per tick
+        let lin_path = "out/mcp_test_linear.json"
+        let lin = "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":97,\"dx\":1.0,\"dy\":0.0}},\"next\":-1}]}"
+        let lb = std.bytes.Bytes.new()
+        lb.push_str(lin)
+        std.sys.Fs.write(lin_path, std.bytes.Bytes.into_vec(lb))?
+        let sim2 = handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"preview_simulate\",\"arguments\":{\"mode\":\"2d\",\"path\":\"out/mcp_test_linear.json\",\"ticks\":10}}}") ?? ""
+        let s2 = result_text(sim2)?
+        assert !result_is_error(sim2)? && s2.contains("\"mode\":\"2d\"") && s2.contains("\"tick\":10")
+        assert s2.contains("\"x\":10") && s2.contains("\"alive\":98")
+        let sim3 = handle_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"preview_simulate\",\"arguments\":{\"mode\":\"3d\",\"path\":\"out/mcp_test_linear.json\",\"ticks\":10}}}") ?? ""
+        let s3 = result_text(sim3)?
+        assert !result_is_error(sim3)? && s3.contains("\"mode\":\"3d\"") && s3.contains("\"hero\":true")
+        assert s3.contains("\"kind\":\"crate\"") && s3.contains("\"rot\":[") && s3.contains("\"ang_vel\":[")
+        // hero x = entity x (10) * PREVIEW3D_SCALE (0.012) = 0.12 (check numerically)
+        let s3b = std.bytes.of_str(s3)
+        let s3c = std.json.Cursor.new(s3b.view_of())
+        let actors = s3c.field("actors")?
+        let ait = actors
+        let first = match ait.next_elem()? {
+            .Some(v) => v,
+            .None => { assert false; s3c },
+        }
+        let pos_arr = first.field("pos")?
+        let hero_x = pos_arr.index(0u64)?.as_f64()?
+        assert std.f32.abs(hero_x.to_f32() - 0.12) < 0.001
+
+        // localization lookup with fallback and locale selection
+        let loc_path = "out/mcp_test_locales.json"
+        let loc = "{\"en\":{\"title\":\"Hemora\",\"start\":\"Start\"},\"id\":{\"title\":\"Hemora ID\"}}"
+        let lbb = std.bytes.Bytes.new()
+        lbb.push_str(loc)
+        std.sys.Fs.write(loc_path, std.bytes.Bytes.into_vec(lbb))?
+        let l1 = handle_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"localization_lookup\",\"arguments\":{\"path\":\"out/mcp_test_locales.json\",\"locale\":\"id\",\"key\":\"title\"}}}") ?? ""
+        let l1t = result_text(l1)?
+        assert !result_is_error(l1)? && l1t.contains("\"found\":true") && l1t.contains("\"text\":\"Hemora ID\"")
+        let l2 = handle_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"localization_lookup\",\"arguments\":{\"path\":\"out/mcp_test_locales.json\",\"locale\":\"id\",\"key\":\"start\"}}}") ?? ""
+        assert result_text(l2)?.contains("\"text\":\"Start\"")  // falls back to default locale
+        let l3 = handle_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"localization_lookup\",\"arguments\":{\"path\":\"out/mcp_test_locales.json\"}}}") ?? ""
+        assert result_text(l3)?.contains("\"locales\":[\"en\",\"id\"]") && result_text(l3)?.contains("\"key_count\":3")
+        let l4 = handle_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"localization_lookup\",\"arguments\":{\"path\":\"out/mcp_test_locales.json\",\"locale\":\"fr\",\"key\":\"title\"}}}") ?? ""
+        assert result_is_error(l4)? && result_text(l4)?.contains("unknown locale")
+    }
+}

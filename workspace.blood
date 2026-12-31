@@ -1,3 +1,3 @@
 Workspace {
-    members: ["pkg/core", "pkg/gpu", "pkg/sdl", "pkg/script", "pkg/components", "pkg/editor", "examples/demo", "examples/editor"]
+    members: ["pkg/core", "pkg/gpu", "pkg/sdl", "pkg/script", "pkg/components", "pkg/mcp", "pkg/editor", "examples/demo", "examples/editor"]
 }

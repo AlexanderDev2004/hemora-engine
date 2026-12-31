@@ -1,0 +1,641 @@
+namespace hemora.mcp
+
+@derive(Eq, Show)
+pub struct ToolError {
+    pub message: str
+}
+
+pub struct ToolResult {
+    pub ok: bool
+    pub text: str
+}
+
+priv fn ok_json(text: str) -> ToolResult {
+    ToolResult { ok: true, text: text.clone() }
+}
+
+priv fn err_text(message: str) -> ToolResult {
+    ToolResult { ok: false, text: message.clone() }
+}
+
+// ---- Argument helpers (missing or mistyped fields fall back) ----
+
+priv fn arg_u64(a: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    match a.opt_u64(key) catch { std.json.Bad { .. } => .None } {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn arg_i64(a: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    match a.opt_i64(key) catch { std.json.Bad { .. } => .None } {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn arg_f32(a: std.json.Cursor, key: str, fallback: f32) -> f32 {
+    match a.opt_f64(key) catch { std.json.Bad { .. } => .None } {
+        .Some(v) => v.to_f32(),
+        .None => fallback,
+    }
+}
+
+priv fn arg_str(a: std.json.Cursor, key: str, fallback: str) -> str {
+    match a.opt_str(key) catch { std.json.Bad { .. } => .None } {
+        .Some(v) => v.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn arg_bool(a: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match a.opt_bool(key) catch { std.json.Bad { .. } => .None } {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn has_arg(a: std.json.Cursor, key: str) -> bool {
+    match a.get_field(key) catch { std.json.Bad { .. } => .None } {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// ---- File helpers ----
+
+struct LoadedGraph {
+    ok: bool
+    error: str
+    graph: hemora.script.Graph
+}
+
+priv fn load_graph_file(path: str) -> LoadedGraph needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return LoadedGraph { ok: false, error: "cannot read ${path}", graph: hemora.script.Graph { entry: 0u32, nodes: [] } },
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return LoadedGraph { ok: false, error: "${path} is not valid UTF-8", graph: hemora.script.Graph { entry: 0u32, nodes: [] } },
+    }
+    let g = std.json.decode<hemora.script.Graph>(text) catch {
+        std.json.Bad { .. } => return LoadedGraph { ok: false, error: "${path} is not valid graph JSON", graph: hemora.script.Graph { entry: 0u32, nodes: [] } },
+    }
+    LoadedGraph { ok: true, error: "", graph: g }
+}
+
+priv fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(b))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// ---- Graph summary and validation ----
+
+pub fn op_kind(op: hemora.script.Op) -> str {
+    match op {
+        .Move { .. } => "Move",
+        .SetVel { .. } => "SetVel",
+        .SetColor { .. } => "SetColor",
+        .Spawn { .. } => "Spawn",
+        .Despawn { .. } => "Despawn",
+        .Jump { .. } => "Jump",
+    }
+}
+
+priv fn write_op_fields(mut j: Json, op: hemora.script.Op) {
+    match op {
+        .Move { entity, dx, dy } => {
+            j.key("entity"); j.uint(entity)
+            j.raw(","); j.key("dx"); j.num(dx)
+            j.raw(","); j.key("dy"); j.num(dy)
+        },
+        .SetVel { entity, vx, vy } => {
+            j.key("entity"); j.uint(entity)
+            j.raw(","); j.key("vx"); j.num(vx)
+            j.raw(","); j.key("vy"); j.num(vy)
+        },
+        .SetColor { entity, color } => {
+            j.key("entity"); j.uint(entity)
+            j.raw(","); j.key("color"); j.uint(color.to_u64())
+        },
+        .Spawn { x, y, vx, vy, tex, color } => {
+            j.key("x"); j.num(x)
+            j.raw(","); j.key("y"); j.num(y)
+            j.raw(","); j.key("vx"); j.num(vx)
+            j.raw(","); j.key("vy"); j.num(vy)
+            j.raw(","); j.key("tex"); j.uint(tex.to_u64())
+            j.raw(","); j.key("color"); j.uint(color.to_u64())
+        },
+        .Despawn { entity } => {
+            j.key("entity"); j.uint(entity)
+        },
+        .Jump { node } => {
+            j.key("node"); j.uint(node.to_u64())
+        },
+    }
+}
+
+/// Writes `"entry":..., "node_count":..., "nodes":[...]` (without surrounding braces).
+priv fn write_graph_summary(mut j: Json, g: hemora.script.Graph) {
+    j.key("entry"); j.uint(g.entry.to_u64())
+    j.raw(","); j.key("node_count"); j.uint(g.nodes.len())
+    j.raw(","); j.key("nodes"); j.raw("[")
+    for i in 0..g.nodes.len() {
+        if i > 0u64 { j.raw(",") }
+        let n = g.nodes[i]
+        j.raw("{"); j.key("index"); j.uint(i)
+        j.raw(","); j.key("op"); j.str(op_kind(n.op))
+        j.raw(","); j.key("fields"); j.raw("{"); write_op_fields(mut j, n.op); j.raw("}")
+        j.raw(","); j.key("next"); j.int(n.next)
+        j.raw(","); j.key("x"); j.num(n.x)
+        j.raw(","); j.key("y"); j.num(n.y)
+        j.raw("}")
+    }
+    j.raw("]")
+}
+
+pub fn graph_summary_json(g: hemora.script.Graph) -> str {
+    let j = Json.new()
+    j.raw("{")
+    write_graph_summary(mut j, g)
+    j.raw("}")
+    j.finish()
+}
+
+/// Structural problems that make a graph unrunnable (entry, links, jump targets, positions).
+pub fn validate_graph(g: hemora.script.Graph) -> Vec<str> {
+    let errors: Vec<str> = []
+    if g.nodes.len() == 0u64 {
+        if g.entry != 0u32 {
+            errors.push("entry ${g.entry} is invalid for an empty graph")
+        }
+    } else if g.entry.to_u64() >= g.nodes.len() {
+        errors.push("entry ${g.entry} is out of range (0..${g.nodes.len() - 1u64})")
+    }
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.next < -1i64 || n.next >= g.nodes.len().to_i64() {
+            errors.push("node ${i}: next ${n.next} is out of range")
+        }
+        if !std.f32.is_finite(n.x) || !std.f32.is_finite(n.y) {
+            errors.push("node ${i}: editor position is not finite")
+        }
+        if n.op is .Jump { node } {
+            if node.to_u64() >= g.nodes.len() {
+                errors.push("node ${i}: jump target ${node} is out of range")
+            }
+        }
+    }
+    errors
+}
+
+/// Nodes that cannot be reached from the entry by following `next` or `Jump` links.
+pub fn unreachable_nodes(g: hemora.script.Graph) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if g.nodes.len() == 0u64 { return out }
+    let seen = Vec.filled(g.nodes.len(), false)
+    let stack: Vec<u64> = []
+    if g.entry.to_u64() < g.nodes.len() {
+        stack.push(g.entry.to_u64())
+    }
+    while stack.len() > 0u64 {
+        let i = stack.pop() ?? 0u64
+        if seen[i] { continue }
+        seen[i] = true
+        let n = g.nodes[i]
+        if n.next >= 0i64 && n.next.to_u64() < g.nodes.len() {
+            stack.push(n.next.to_u64())
+        }
+        if n.op is .Jump { node } {
+            if node.to_u64() < g.nodes.len() {
+                stack.push(node.to_u64())
+            }
+        }
+    }
+    for i in 0..g.nodes.len() {
+        if !seen[i] { out.push(i) }
+    }
+    out
+}
+
+priv fn op_from_args(kind: str, a: std.json.Cursor) -> Option<hemora.script.Op> {
+    if kind == "Move" {
+        .Some(.Move { entity: arg_u64(a, "entity", 0u64), dx: arg_f32(a, "dx", 1.0), dy: arg_f32(a, "dy", 0.0) })
+    } else if kind == "SetVel" {
+        .Some(.SetVel { entity: arg_u64(a, "entity", 0u64), vx: arg_f32(a, "vx", 0.0), vy: arg_f32(a, "vy", 0.0) })
+    } else if kind == "SetColor" {
+        let c = arg_u64(a, "color", 0xffffffffu64)
+        if c > 4294967295u64 { return .None }
+        .Some(.SetColor { entity: arg_u64(a, "entity", 0u64), color: c.to_u32() })
+    } else if kind == "Spawn" {
+        let tex = arg_u64(a, "tex", 0u64)
+        let color = arg_u64(a, "color", 0xffffffffu64)
+        if tex > 4294967295u64 || color > 4294967295u64 { return .None }
+        .Some(.Spawn {
+            x: arg_f32(a, "x", 0.0), y: arg_f32(a, "y", 0.0),
+            vx: arg_f32(a, "vx", 0.0), vy: arg_f32(a, "vy", 0.0),
+            tex: tex.to_u32(), color: color.to_u32(),
+        })
+    } else if kind == "Despawn" {
+        .Some(.Despawn { entity: arg_u64(a, "entity", 0u64) })
+    } else if kind == "Jump" {
+        let node = arg_u64(a, "node", 0u64)
+        if node > 4294967295u64 { return .None }
+        .Some(.Jump { node: node.to_u32() })
+    } else {
+        .None
+    }
+}
+
+// ---- Tools ----
+
+priv fn tool_graph_inspect(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let path = arg_str(args, "path", "")
+    if path.len() == 0u64 { return err_text("graph_inspect requires 'path'") }
+    let loaded = load_graph_file(path)
+    if !loaded.ok { return err_text(loaded.error) }
+    let g = loaded.graph
+    let j = Json.new()
+    j.raw("{"); j.key("path"); j.str(path)
+    j.raw(","); write_graph_summary(mut j, g)
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+priv fn tool_graph_validate(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let path = arg_str(args, "path", "")
+    if path.len() == 0u64 { return err_text("graph_validate requires 'path'") }
+    let loaded = load_graph_file(path)
+    if !loaded.ok { return err_text(loaded.error) }
+    let g = loaded.graph
+    let errors = validate_graph(g)
+    let unreachable = unreachable_nodes(g)
+    let warnings: Vec<str> = []
+    for i in 0..unreachable.len() {
+        warnings.push("node ${unreachable[i]} is unreachable from the entry")
+    }
+    let j = Json.new()
+    j.raw("{"); j.key("path"); j.str(path)
+    j.raw(","); j.key("valid"); j.bool(errors.len() == 0u64)
+    j.raw(","); j.key("node_count"); j.uint(g.nodes.len())
+    j.raw(","); j.key("errors"); j.str_array(errors)
+    j.raw(","); j.key("warnings"); j.str_array(warnings)
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+priv fn tool_graph_edit(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let path = arg_str(args, "path", "")
+    if path.len() == 0u64 { return err_text("graph_edit requires 'path'") }
+    let loaded = load_graph_file(path)
+    if !loaded.ok { return err_text(loaded.error) }
+    let g = loaded.graph
+    let save = arg_bool(args, "save", true)
+    let ops = match args.get_field("operations") catch { std.json.Bad { .. } => .None } {
+        .Some(c) => c,
+        .None => return err_text("graph_edit requires an 'operations' array"),
+    }
+    let it = ops
+    let el = it.next_elem() catch { std.json.Bad { .. } => .None }
+    let applied: u64 = 0u64
+    while el is .Some(opcur) {
+        let opname = arg_str(opcur, "op", "")
+        if opname == "add_node" {
+            let kind = arg_str(opcur, "kind", "")
+            let op = match op_from_args(kind, opcur) {
+                .Some(v) => v,
+                .None => return err_text("operation ${applied}: unknown node kind '${kind}'"),
+            }
+            let idx = g.nodes.len()
+            let x = arg_f32(opcur, "x", hemora.editor.GRAPH_PAD)
+            let y = arg_f32(opcur, "y", hemora.editor.GRAPH_PAD + idx.to_f32() * (hemora.editor.NODE_H + hemora.editor.NODE_GAP))
+            let next = arg_i64(opcur, "next", -1i64)
+            g.nodes.push(hemora.script.Node { op, next, x, y })
+            if has_arg(opcur, "link_from") {
+                let from = arg_i64(opcur, "link_from", -1i64)
+                if from >= 0i64 && from.to_u64() < idx && g.nodes[from.to_u64()].next == -1i64 {
+                    let _ = hemora.script.set_next(mut g, from.to_u64(), idx.to_i64())
+                }
+            }
+        } else if opname == "remove_node" {
+            let index = arg_u64(opcur, "index", 0u64)
+            if !hemora.script.remove_node(mut g, index) {
+                return err_text("operation ${applied}: remove_node index ${index} is out of range")
+            }
+        } else if opname == "set_next" {
+            let from = arg_u64(opcur, "from", 0u64)
+            let to = arg_i64(opcur, "to", -1i64)
+            if !hemora.script.set_next(mut g, from, to) {
+                return err_text("operation ${applied}: set_next (${from} -> ${to}) is invalid")
+            }
+        } else if opname == "set_op" {
+            let index = arg_u64(opcur, "index", 0u64)
+            if index >= g.nodes.len() {
+                return err_text("operation ${applied}: set_op index ${index} is out of range")
+            }
+            let kind = arg_str(opcur, "kind", "")
+            let op = match op_from_args(kind, opcur) {
+                .Some(v) => v,
+                .None => return err_text("operation ${applied}: unknown node kind '${kind}'"),
+            }
+            let n = g.nodes[index]
+            n.op = op
+            g.nodes[index] = n
+        } else if opname == "move_node" {
+            let index = arg_u64(opcur, "index", 0u64)
+            if index >= g.nodes.len() {
+                return err_text("operation ${applied}: move_node index ${index} is out of range")
+            }
+            let n = g.nodes[index]
+            n.x = arg_f32(opcur, "x", n.x)
+            n.y = arg_f32(opcur, "y", n.y)
+            g.nodes[index] = n
+        } else if opname == "set_entry" {
+            let entry = arg_u64(opcur, "entry", 0u64)
+            let bad = entry > 4294967295u64 || (g.nodes.len() > 0u64 && entry >= g.nodes.len()) || (g.nodes.len() == 0u64 && entry != 0u64)
+            if bad {
+                return err_text("operation ${applied}: entry ${entry} is out of range")
+            }
+            g.entry = entry.to_u32()
+        } else {
+            return err_text("operation ${applied}: unknown op '${opname}'")
+        }
+        applied += 1u64
+        el = it.next_elem() catch { std.json.Bad { .. } => .None }
+    }
+    let errors = validate_graph(g)
+    if errors.len() > 0u64 {
+        return err_text("graph validation failed: ${errors[0]}")
+    }
+    let saved = false
+    if save {
+        let b = std.bytes.Bytes.new()
+        b.push_str(std.json.encode(g))
+        b.push_byte(10u8)
+        if !write_text_file(path, std.bytes.Bytes.into_str_lossy(b)) {
+            return err_text("cannot write ${path}")
+        }
+        saved = true
+    }
+    let j = Json.new()
+    j.raw("{"); j.key("path"); j.str(path)
+    j.raw(","); j.key("applied"); j.uint(applied)
+    j.raw(","); j.key("saved"); j.bool(saved)
+    j.raw(","); write_graph_summary(mut j, g)
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+priv fn tool_graph_pack(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let in_path = arg_str(args, "in", "")
+    let out_path = arg_str(args, "out", "")
+    if in_path.len() == 0u64 || out_path.len() == 0u64 {
+        return err_text("graph_pack requires 'in' and 'out'")
+    }
+    let loaded = load_graph_file(in_path)
+    if !loaded.ok { return err_text(loaded.error) }
+    let g = loaded.graph
+    let errors = validate_graph(g)
+    if errors.len() > 0u64 {
+        return err_text("graph validation failed: ${errors[0]}")
+    }
+    let packed = hemora.script.encode_binary(g)
+    let size = packed.len()
+    let ok = try {
+        std.sys.Fs.write(out_path, packed)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok { return err_text("cannot write ${out_path}") }
+    let j = Json.new()
+    j.raw("{"); j.key("in"); j.str(in_path)
+    j.raw(","); j.key("out"); j.str(out_path)
+    j.raw(","); j.key("bytes"); j.uint(size)
+    j.raw(","); j.key("nodes"); j.uint(g.nodes.len())
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+// ---- Preview simulation tool ----
+
+priv fn write_vec2(mut j: Json, v: math.Vec2) {
+    j.raw("["); j.num(v.x); j.raw(","); j.num(v.y); j.raw("]")
+}
+
+priv fn write_quat(mut j: Json, q: math.Quat) {
+    j.raw("[")
+    j.num(q.x); j.raw(","); j.num(q.y); j.raw(","); j.num(q.z); j.raw(","); j.num(q.w)
+    j.raw("]")
+}
+
+priv fn write_entity97(mut j: Json, w: hemora.core.World) {
+    let pos = match hemora.core.World.position(w, 97u32) { .Some(v) => v, .None => math.Vec2.ZERO }
+    let ang = match hemora.core.World.angle(w, 97u32) { .Some(v) => v, .None => 0.0 }
+    let col = match hemora.core.World.color(w, 97u32) { .Some(v) => v, .None => 0u32 }
+    j.raw("{"); j.key("x"); j.num(pos.x)
+    j.raw(","); j.key("y"); j.num(pos.y)
+    j.raw(","); j.key("angle"); j.num(ang)
+    j.raw(","); j.key("color"); j.uint(col.to_u64())
+    j.raw("}")
+}
+
+priv fn actor_kind_name(k: u32) -> str {
+    if k == hemora.editor.ACTOR_CUBE {
+        "cube"
+    } else if k == hemora.editor.ACTOR_PYRAMID {
+        "pyramid"
+    } else {
+        "crate"
+    }
+}
+
+/// Runs the 2D preview world (98 sprites + graph-driven entity 97) or the 3D physics
+/// preview (hero + five rigid-body actors) for `ticks` fixed steps and returns the state.
+priv fn tool_preview_simulate(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let mode = arg_str(args, "mode", "2d")
+    if mode != "2d" && mode != "3d" {
+        return err_text("preview_simulate mode must be '2d' or '3d'")
+    }
+    let path = arg_str(args, "path", "")
+    let graph = hemora.script.Builder.new().op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 }).jump(0).build()
+    if path.len() > 0u64 {
+        let loaded = load_graph_file(path)
+        if !loaded.ok { return err_text(loaded.error) }
+        graph = loaded.graph
+        let errors = validate_graph(graph)
+        if errors.len() > 0u64 {
+            return err_text("graph validation failed: ${errors[0]}")
+        }
+    }
+    let raw_ticks = arg_u64(args, "ticks", 60u64)
+    let ticks = std.num.min(raw_ticks, 3600u64)
+    let dt = std.f32.clamp(arg_f32(args, "dt", 1.0 / 60.0), 0.0001, 0.05)
+    let p2 = hemora.editor.Preview.new()
+    if mode == "2d" {
+        let i: u64 = 0u64
+        while i < ticks {
+            p2.step(graph, dt)
+            i += 1u64
+        }
+        let items = p2.world.draw_items()
+        let j = Json.new()
+        j.raw("{"); j.key("mode"); j.str("2d")
+        j.raw(","); j.key("ticks"); j.uint(ticks)
+        j.raw(","); j.key("tick"); j.uint(p2.tick)
+        j.raw(","); j.key("time"); j.num(p2.time)
+        j.raw(","); j.key("alive"); j.uint(p2.world.count_alive())
+        j.raw(","); j.key("entity97"); write_entity97(mut j, p2.world)
+        j.raw(","); j.key("sprites"); j.raw("[")
+        let sample = std.num.min(items.len(), 8u64)
+        for k in 0..sample {
+            if k > 0u64 { j.raw(",") }
+            let it = items[k]
+            j.raw("{"); j.key("x"); j.num(it.pos.x)
+            j.raw(","); j.key("y"); j.num(it.pos.y)
+            j.raw(","); j.key("angle"); j.num(it.angle)
+            j.raw(","); j.key("tex"); j.uint(it.tex.to_u64())
+            j.raw(","); j.key("color"); j.uint(it.color.to_u64())
+            j.raw("}")
+        }
+        j.raw("]}")
+        return ok_json(j.finish())
+    }
+    let p3 = hemora.editor.Preview3D.new()
+    let i: u64 = 0u64
+    while i < ticks {
+        p2.step(graph, dt)
+        p3.step(p2.world, dt)
+        i += 1u64
+    }
+    let j = Json.new()
+    j.raw("{"); j.key("mode"); j.str("3d")
+    j.raw(","); j.key("ticks"); j.uint(ticks)
+    j.raw(","); j.key("tick"); j.uint(p3.tick)
+    j.raw(","); j.key("time"); j.num(p3.time)
+    j.raw(","); j.key("entity97"); write_entity97(mut j, p2.world)
+    j.raw(","); j.key("actors"); j.raw("[")
+    for k in 0..p3.actors.len() {
+        if k > 0u64 { j.raw(",") }
+        let a = p3.actors[k]
+        j.raw("{"); j.key("hero"); j.bool(a.hero)
+        j.raw(","); j.key("kind"); j.str(actor_kind_name(a.kind))
+        j.raw(","); j.key("pos"); j.vec3(a.pos)
+        j.raw(","); j.key("vel"); j.vec3(a.vel)
+        j.raw(","); j.key("rot"); write_quat(mut j, a.rot)
+        j.raw(","); j.key("ang_vel"); j.vec3(a.ang_vel)
+        j.raw(","); j.key("radius"); j.num(a.radius)
+        j.raw(","); j.key("tint"); j.vec3(a.tint)
+        j.raw("}")
+    }
+    j.raw("]}")
+    ok_json(j.finish())
+}
+
+// ---- Localization tool ----
+
+priv fn tool_localization_lookup(args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let path = arg_str(args, "path", "")
+    if path.len() == 0u64 { return err_text("localization_lookup requires 'path'") }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return err_text("cannot read ${path}"),
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return err_text("${path} is not valid UTF-8"),
+    }
+    let l = hemora.components.Localization.new("en")
+    if !l.merge_json(text) {
+        return err_text("${path} is not a valid locale table JSON ({locale: {key: text}})")
+    }
+    let locales = l.locales()
+    if locales.len() > 0u64 {
+        l.default_locale = locales[0].clone()
+        l.current_locale = locales[0].clone()
+    }
+    let locale = arg_str(args, "locale", "")
+    if locale.len() > 0u64 {
+        if !l.set_locale(locale) {
+            return err_text("unknown locale '${locale}' (available: ${locales.len()})")
+        }
+    }
+    let key = arg_str(args, "key", "")
+    let j = Json.new()
+    j.raw("{"); j.key("path"); j.str(path)
+    j.raw(","); j.key("locale"); j.str(l.current_locale)
+    if key.len() > 0u64 {
+        j.raw(","); j.key("key"); j.str(key)
+        j.raw(","); j.key("found"); j.bool(l.has(key))
+        j.raw(","); j.key("text"); j.str(l.get(key))
+    } else {
+        j.raw(","); j.key("locales"); j.str_array(locales)
+        j.raw(","); j.key("key_count"); j.uint(l.key_count())
+    }
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+// ---- Static engine/component information ----
+
+pub const COMPONENTS_JSON: str = """
+{
+  "package": "hemora.components",
+  "modules": [
+    {"name": "input", "summary": "RawInput snapshots and InputMap named actions (keys, mouse buttons, axis keys, analog axes) with pressed/down/released/axis", "types": ["RawInput", "InputMap", "Binding"]},
+    {"name": "events", "summary": "EventBus publish/subscribe with per-subscriber inboxes and wildcard topic", "types": ["Event", "EventBus"]},
+    {"name": "effects", "summary": "Timed shake/flash/fade effect pool with decaying offsets and alphas", "types": ["Effects", "EffectKind", "Effect"]},
+    {"name": "localization", "summary": "Locale string table with default fallback and JSON merge", "types": ["Localization"]},
+    {"name": "camera_rig", "summary": "Cinemachine-style 2D follow rig: damping, dead zone, look-ahead, zoom clamp, offset, shake", "types": ["CameraRig"]},
+    {"name": "animation", "summary": "Easing curves, Tween, atlas SpriteAnimation, KeyframeTrack", "types": ["Easing", "Tween", "SpriteAnimation", "KeyframeTrack"]},
+    {"name": "timer", "summary": "One-shot and repeating timers with progress/remaining", "types": ["Timer"]},
+    {"name": "random", "summary": "Deterministic SplitMix64 Random: unit, range, range_i64, chance", "types": ["Random"]}
+  ]
+}
+"""
+
+priv fn tool_components_list() -> ToolResult {
+    ok_json(COMPONENTS_JSON)
+}
+
+priv fn tool_hemora_info() -> ToolResult {
+    let j = Json.new()
+    j.raw("{"); j.key("name"); j.str("Hemora")
+    j.raw(","); j.key("version"); j.str("0.1.0")
+    j.raw(","); j.key("language"); j.str("Blood 0.0.28 AOT native (LLVM)")
+    j.raw(","); j.key("packages"); j.raw("[\"hemora.core\",\"hemora.gpu\",\"hemora.sdl\",\"hemora.script\",\"hemora.components\",\"hemora.editor\",\"hemora.demo\",\"hemora.editorapp\",\"hemora.mcp\"]")
+    j.raw(","); j.key("script_ops"); j.raw("[\"Move\",\"SetVel\",\"SetColor\",\"Spawn\",\"Despawn\",\"Jump\"]")
+    j.raw(","); j.key("physics"); j.raw("{\"2d\":{\"rotation\":true,\"angular_velocity\":\"rad/s\",\"impulse\":\"apply_impulse(index,jx,jy,rx,ry)\",\"torque\":\"apply_torque(index,torque,dt)\"},\"3d\":{")
+    j.key("gravity"); j.num(hemora.editor.PREVIEW3D_GRAVITY)
+    j.raw(","); j.key("floor_y"); j.num(hemora.editor.PREVIEW3D_FLOOR_Y)
+    j.raw(","); j.key("arena_radius"); j.num(hemora.editor.PREVIEW3D_ARENA_R)
+    j.raw(","); j.key("restitution"); j.num(hemora.editor.PREVIEW3D_RESTITUTION)
+    j.raw(","); j.key("wall_restitution"); j.num(hemora.editor.PREVIEW3D_WALL_RESTITUTION)
+    j.raw(","); j.key("friction"); j.num(hemora.editor.PREVIEW3D_FRICTION)
+    j.raw(","); j.key("roll_rate"); j.num(hemora.editor.PREVIEW3D_ROLL_RATE)
+    j.raw(","); j.key("sleep_velocity"); j.num(hemora.editor.PREVIEW3D_SLEEP_VY)
+    j.raw(","); j.key("floor_damp"); j.num(hemora.editor.PREVIEW3D_FLOOR_DAMP)
+    j.raw(","); j.key("hero_max_velocity"); j.num(hemora.editor.PREVIEW3D_HERO_MAX_VEL)
+    j.raw("}}")
+    j.raw(","); j.key("components"); j.raw("[\"input\",\"events\",\"effects\",\"localization\",\"camera_rig\",\"animation\",\"timer\",\"random\"]")
+    j.raw(","); j.key("mcp_tools"); j.raw("[\"hemora_info\",\"components_list\",\"graph_inspect\",\"graph_validate\",\"graph_edit\",\"graph_pack\",\"preview_simulate\",\"localization_lookup\"]")
+    j.raw(","); j.key("commands"); j.raw("{\"test\":\"blood test\",\"check\":\"blood check\",\"editor\":\"blood build hemora.editorapp.main -o out/hemora_editor\",\"mcp\":\"blood build hemora.mcp.main -o out/hemora_mcp\",\"pack_graph\":\"out/hemora_editor --pack-graph in.json out.hgr\",\"release\":\"scripts/package-release.sh hemora.demo.main out/release/hemora_demo\"}")
+    j.raw("}")
+    ok_json(j.finish())
+}
+
+/// Dispatches a tool call by name. `args` is the JSON-RPC `arguments` object.
+pub fn call_tool(name: str, args: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    if name == "hemora_info" { return tool_hemora_info() }
+    if name == "components_list" { return tool_components_list() }
+    if name == "graph_inspect" { return tool_graph_inspect(args) }
+    if name == "graph_validate" { return tool_graph_validate(args) }
+    if name == "graph_edit" { return tool_graph_edit(args) }
+    if name == "graph_pack" { return tool_graph_pack(args) }
+    if name == "preview_simulate" { return tool_preview_simulate(args) }
+    if name == "localization_lookup" { return tool_localization_lookup(args) }
+    err_text("unknown tool: ${name}")
+}
