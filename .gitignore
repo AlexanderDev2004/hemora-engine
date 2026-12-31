@@ -8,3 +8,4 @@
 *.obj
 /out/
 /hemora_demo
+.amp/portals/

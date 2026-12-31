@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Prepare an orb for Hemora Engine: system build deps, Blood 0.0.28, wgpu-native v29.
+# Idempotent and non-interactive; safe to rerun on a warm snapshot.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+log() { printf '[setup] %s\n' "$*"; }
+now() { date +%s; }
+t0=$(now)
+
+if [ "$(id -u)" -eq 0 ]; then
+    SUDO=""
+else
+    if ! command -v sudo >/dev/null 2>&1; then
+        echo "[setup] sudo is required to install system packages" >&2
+        exit 1
+    fi
+    SUDO="sudo"
+fi
+
+# 1. System packages: install only what is missing.
+PACKAGES=(clang lld libsdl3-dev libvulkan1 mesa-vulkan-drivers xvfb imagemagick fonts-dejavu-core unzip curl ca-certificates)
+MISSING=()
+for pkg in "${PACKAGES[@]}"; do
+    if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+        MISSING+=("$pkg")
+    fi
+done
+if [ "${#MISSING[@]}" -gt 0 ]; then
+    t=$(now)
+    log "installing packages: ${MISSING[*]}"
+    $SUDO apt-get update -qq
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${MISSING[@]}"
+    log "packages installed in $(( $(now) - t ))s"
+else
+    log "system packages already present"
+fi
+
+# 2. Blood toolchain (pinned).
+BLOOD_VERSION="0.0.28"
+BLOOD_BIN="$HOME/.blood/bin/blood"
+need_blood=1
+if [ -x "$BLOOD_BIN" ] && "$BLOOD_BIN" --version 2>/dev/null | grep -q "blood $BLOOD_VERSION"; then
+    need_blood=0
+fi
+if [ "$need_blood" -eq 1 ]; then
+    t=$(now)
+    log "installing Blood $BLOOD_VERSION"
+    curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+    log "Blood installed in $(( $(now) - t ))s"
+else
+    log "Blood $BLOOD_VERSION already installed"
+fi
+if [ ! -x "$BLOOD_BIN" ]; then
+    echo "[setup] Blood binary missing after install: $BLOOD_BIN" >&2
+    exit 1
+fi
+# Make blood reachable from non-interactive shells and supervised services.
+$SUDO mkdir -p /usr/local/bin
+$SUDO ln -sf "$BLOOD_BIN" /usr/local/bin/blood
+if [ -x "$HOME/.blood/bin/blood-dev" ]; then
+    $SUDO ln -sf "$HOME/.blood/bin/blood-dev" /usr/local/bin/blood-dev
+fi
+
+# 3. wgpu-native v29 (webgpu headers are vendored in pkg/gpu/vendor/include).
+WGPU_VERSION="v29.0.1.1"
+if [ ! -f /usr/local/lib/libwgpu_native.so ]; then
+    t=$(now)
+    log "installing wgpu-native $WGPU_VERSION"
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+    curl -fsSL --compressed -o "$TMP/wgpu.zip" \
+        "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
+    unzip -q "$TMP/wgpu.zip" -d "$TMP/wgpu"
+    $SUDO mkdir -p /usr/local/lib
+    $SUDO cp "$TMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/
+    rm -rf "$TMP"
+    trap - EXIT
+    if command -v ldconfig >/dev/null 2>&1; then
+        $SUDO ldconfig 2>/dev/null || true
+    fi
+    log "wgpu-native installed in $(( $(now) - t ))s"
+else
+    log "wgpu-native already present"
+fi
+
+# 4. Script permissions and sanity checks.
+chmod +x scripts/*.sh 2>/dev/null || true
+
+if [ ! -f /usr/share/vulkan/icd.d/lvp_icd.json ]; then
+    echo "[setup] warning: Mesa lavapipe Vulkan ICD missing; headless GPU tests need mesa-vulkan-drivers" >&2
+fi
+log "blood: $(blood --version)"
+log "clang: $(clang --version | head -n 1)"
+log "ready in $(( $(now) - t0 ))s"
