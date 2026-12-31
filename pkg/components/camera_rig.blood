@@ -1,0 +1,127 @@
+namespace hemora.components
+
+/// Cinemachine-style 2D camera rig: smooth follow with exponential damping, an optional
+/// dead zone, velocity look-ahead, clamped zoom, an offset, and an external shake offset.
+@derive(Copy)
+pub struct CameraRig {
+    pub target: math.Vec2
+    pub position: math.Vec2
+    pub offset: math.Vec2
+    /// Follow response rate in 1/s (higher = snappier); `<= 0` snaps instantly.
+    pub damping: f32
+    /// Half-extents around the camera position where target motion is ignored.
+    pub dead_zone: math.Vec2
+    /// Seconds of target velocity to lead by.
+    pub look_ahead: f32
+    pub zoom: f32
+    pub min_zoom: f32
+    pub max_zoom: f32
+    pub view_w: f32
+    pub view_h: f32
+}
+
+pub fn CameraRig.new(center: math.Vec2, view_w: f32, view_h: f32) -> CameraRig {
+    CameraRig {
+        target: center,
+        position: center,
+        offset: math.Vec2.ZERO,
+        damping: 5.0,
+        dead_zone: math.Vec2.ZERO,
+        look_ahead: 0.0,
+        zoom: 1.0,
+        min_zoom: 0.25,
+        max_zoom: 4.0,
+        view_w,
+        view_h,
+    }
+}
+
+/// Jumps the camera straight to `target` with no smoothing.
+pub fn CameraRig.snap(mut r: CameraRig, target: math.Vec2) {
+    r.target = target
+    r.position = target
+}
+
+/// Follows `target` moving at `target_vel` for `dt` seconds.
+pub fn CameraRig.follow(mut r: CameraRig, target: math.Vec2, target_vel: math.Vec2, dt: f32) {
+    if dt <= 0.0 {
+        r.target = target
+        return
+    }
+    r.target = target
+    let lead = math.Vec2.scale(target_vel, r.look_ahead)
+    let desired = math.Vec2.new(target.x + lead.x, target.y + lead.y)
+    // dead zone: hold the camera while the desired point stays inside the box
+    let dx = desired.x - r.position.x
+    let dy = desired.y - r.position.y
+    let want_x = if std.f32.abs(dx) <= r.dead_zone.x { r.position.x } else { desired.x - if dx > 0.0 { r.dead_zone.x } else { -r.dead_zone.x } }
+    let want_y = if std.f32.abs(dy) <= r.dead_zone.y { r.position.y } else { desired.y - if dy > 0.0 { r.dead_zone.y } else { -r.dead_zone.y } }
+    let alpha = if r.damping > 0.0 { 1.0 - std.f32.exp(-r.damping * dt) } else { 1.0 }
+    r.position = math.Vec2.new(
+        r.position.x + (want_x - r.position.x) * alpha,
+        r.position.y + (want_y - r.position.y) * alpha,
+    )
+}
+
+pub fn CameraRig.set_zoom(mut r: CameraRig, zoom: f32) {
+    r.zoom = std.f32.clamp(zoom, r.min_zoom, r.max_zoom)
+}
+
+pub fn CameraRig.zoom_by(mut r: CameraRig, delta: f32) {
+    r.set_zoom(r.zoom + delta)
+}
+
+/// Builds the render camera for this rig, adding `shake` (e.g. `Effects.shake_offset()`).
+pub fn CameraRig.camera(r: CameraRig, shake: math.Vec2) -> hemora.core.Camera {
+    hemora.core.Camera {
+        center: math.Vec2.new(r.position.x + r.offset.x + shake.x, r.position.y + r.offset.y + shake.y),
+        zoom: r.zoom,
+        view_w: r.view_w,
+        view_h: r.view_h,
+    }
+}
+
+test "camera rig follows with damping, dead zone, look-ahead, and zoom clamps" {
+    let rig = CameraRig.new(math.Vec2.ZERO, 320.0, 180.0)
+    rig.damping = 10.0
+    rig.follow(math.Vec2.new(10.0, 0.0), math.Vec2.ZERO, 1.0 / 60.0)
+    assert rig.position.x > 0.0 && rig.position.x < 10.0  // smoothed, not snapped
+    assert rig.position.x > 1.0  // but moved a good fraction at damping 10
+    // converge over time
+    let i: u64 = 0u64
+    while i < 300u64 {
+        rig.follow(math.Vec2.new(10.0, 0.0), math.Vec2.ZERO, 1.0 / 60.0)
+        i += 1u64
+    }
+    assert std.f32.abs(rig.position.x - 10.0) < 0.001
+    // snap is immediate
+    rig.snap(math.Vec2.new(-5.0, 3.0))
+    assert rig.position.x == -5.0 && rig.position.y == 3.0
+
+    // look-ahead leads a moving target by vel * look_ahead
+    let lead = CameraRig.new(math.Vec2.ZERO, 320.0, 180.0)
+    lead.damping = 0.0  // instant
+    lead.look_ahead = 0.5
+    lead.follow(math.Vec2.new(0.0, 0.0), math.Vec2.new(10.0, 0.0), 1.0 / 60.0)
+    assert lead.position.x == 5.0
+
+    // dead zone holds the camera while the target stays inside the box
+    let dz = CameraRig.new(math.Vec2.ZERO, 320.0, 180.0)
+    dz.damping = 0.0
+    dz.dead_zone = math.Vec2.new(2.0, 2.0)
+    dz.follow(math.Vec2.new(1.5, -1.5), math.Vec2.ZERO, 1.0 / 60.0)
+    assert dz.position.x == 0.0 && dz.position.y == 0.0
+    dz.follow(math.Vec2.new(5.0, 0.0), math.Vec2.ZERO, 1.0 / 60.0)
+    assert dz.position.x == 3.0  // follows once the target leaves the dead zone
+
+    // zoom is clamped to the rig limits
+    let z = CameraRig.new(math.Vec2.ZERO, 320.0, 180.0)
+    z.set_zoom(10.0)
+    assert z.zoom == 4.0
+    z.zoom_by(-10.0)
+    assert z.zoom == 0.25
+    z.offset = math.Vec2.new(1.0, 2.0)
+    let cam = z.camera(math.Vec2.new(0.5, -0.5))
+    assert cam.center.x == 1.5 && cam.center.y == 1.5 && cam.zoom == 0.25
+    assert cam.view_w == 320.0 && cam.view_h == 180.0
+}

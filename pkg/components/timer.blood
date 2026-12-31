@@ -1,0 +1,71 @@
+namespace hemora.components
+
+/// A one-shot or repeating timer. `step` returns true on the tick the timer fires.
+@derive(Copy)
+pub struct Timer {
+    pub duration: f32
+    pub elapsed: f32
+    pub repeating: bool
+    pub finished: bool
+}
+
+pub fn Timer.new(duration: f32, repeating: bool) -> Timer {
+    Timer { duration: if duration > 0.0 { duration } else { 0.0 }, elapsed: 0.0, repeating, finished: false }
+}
+
+/// Advances the timer by `dt`; returns true when it reaches `duration`.
+/// One-shot timers stay finished until `reset`; repeating timers wrap (at most one fire per call).
+pub fn Timer.step(mut t: Timer, dt: f32) -> bool {
+    if t.finished || dt <= 0.0 { return false }
+    t.elapsed += dt
+    if t.elapsed >= t.duration {
+        if t.repeating {
+            if t.duration > 0.0 {
+                t.elapsed -= t.duration
+            } else {
+                t.elapsed = 0.0
+            }
+        } else {
+            t.elapsed = t.duration
+            t.finished = true
+        }
+        return true
+    }
+    false
+}
+
+pub fn Timer.reset(mut t: Timer) {
+    t.elapsed = 0.0
+    t.finished = false
+}
+
+pub fn Timer.progress(t: Timer) -> f32 {
+    if t.duration <= 0.0 { return 1.0 }
+    std.f32.clamp(t.elapsed / t.duration, 0.0, 1.0)
+}
+
+pub fn Timer.remaining(t: Timer) -> f32 {
+    std.f32.max(0.0, t.duration - t.elapsed)
+}
+
+pub fn Timer.done(t: Timer) -> bool {
+    t.finished
+}
+
+test "timer fires once, repeats, resets, and reports progress" {
+    let one = Timer.new(1.0, false)
+    assert !one.step(0.4) && one.progress() == 0.4
+    assert one.step(0.7)
+    assert one.done() && one.progress() == 1.0 && one.remaining() == 0.0
+    assert !one.step(0.5)  // finished timers stay quiet
+    one.reset()
+    assert !one.done() && one.elapsed == 0.0
+
+    let rep = Timer.new(0.5, true)
+    assert !rep.step(0.25)
+    assert rep.step(0.25)
+    assert !rep.done() && rep.elapsed == 0.0
+    assert !rep.step(0.49)
+    assert rep.step(0.02)
+    assert rep.elapsed > 0.0 && rep.elapsed < 0.02
+}

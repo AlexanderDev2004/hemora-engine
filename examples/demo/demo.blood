@@ -139,6 +139,7 @@ priv fn build_scene() -> (hemora.core.World, Vec<hemora.core.Entity>) {
         let e = w.spawn(math.Vec2.new(x, y), math.Vec2.new(vx, vy))
         let slot = i % 5
         let _ = w.set_sprite(e, hemora.core.Sprite { size: math.Vec2.new(16.0, 16.0), tex: (i % 4).to_u32(), color: palette[slot] })
+        let _ = w.set_angular_velocity(hemora.core.Entity.index(e), ((rng >> 11) % 160u64).to_f32() / 80.0 - 1.0)
         spawned.push(e)
         i += 1
     }
@@ -332,6 +333,12 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
     }
     let step = hemora.core.FixedStep.new(1.0 / 60.0, 8)
     let cam = hemora.core.Camera.new(320.0, 180.0)
+    // hemora.components: named input actions (edge-triggered) and camera shake effects.
+    let imap = hemora.components.InputMap.new()
+    imap.bind_key("spawn", hemora.sdl.KEY_SPACE)
+    imap.bind_key("remove", hemora.sdl.KEY_R)
+    imap.bind_key("quit", hemora.sdl.KEY_ESCAPE)
+    let fx = hemora.components.Effects.new()
     let t0 = std.perf.now_ns()
     let last = t0
     let open: bool = true
@@ -351,24 +358,40 @@ priv fn run_windowed(frame_limit: u64) needs { std.sys.Stdio, std.sys.Fs, hemora
             s += 1
         }
         let input = hemora.sdl.Input.poll()
-        if hemora.sdl.key_down(hemora.sdl.KEY_ESCAPE) { break }
-        if hemora.sdl.key_down(hemora.sdl.KEY_SPACE) {
-            let mw = cam.screen_to_world(input.mouse_x, input.mouse_y, r.width.to_f32(), r.height.to_f32())
+        let raw = hemora.components.RawInput.new()
+        raw.set_key(hemora.sdl.KEY_SPACE, hemora.sdl.key_down(hemora.sdl.KEY_SPACE))
+        raw.set_key(hemora.sdl.KEY_R, hemora.sdl.key_down(hemora.sdl.KEY_R))
+        raw.set_key(hemora.sdl.KEY_ESCAPE, hemora.sdl.key_down(hemora.sdl.KEY_ESCAPE))
+        imap.update(raw)
+        if imap.down("quit") { break }
+        fx.step(dt.to_f32())
+        let shake = fx.shake_offset()
+        let view = hemora.core.Camera {
+            center: math.Vec2.new(cam.center.x + shake.x, cam.center.y + shake.y),
+            zoom: cam.zoom,
+            view_w: cam.view_w,
+            view_h: cam.view_h,
+        }
+        if imap.pressed("spawn") {
+            let mw = view.screen_to_world(input.mouse_x, input.mouse_y, r.width.to_f32(), r.height.to_f32())
             let e = w.spawn(mw, math.Vec2.new(30.0, 20.0))
             let _ = w.set_sprite(e, hemora.core.Sprite { size: math.Vec2.new(20.0, 20.0), tex: 0u32, color: 0xffe066ffu32 })
+            let _ = w.set_angular_velocity(hemora.core.Entity.index(e), 1.5)
             spawned.push(e)
+            fx.shake(2.5, 0.18, 24.0)
         }
-        if hemora.sdl.key_down(hemora.sdl.KEY_R) && spawned.len() > 0 {
+        if imap.pressed("remove") && spawned.len() > 0 {
             let last_idx = spawned.len() - 1
             let e = spawned[last_idx]
             spawned.truncate(last_idx)
             let _ = w.despawn(e)
+            fx.shake(9.0, 0.35, 20.0)
         }
         let items = w.draw_items()
         hemora.core.sort_for_batching(mut items)
-        last_vis = hemora.core.visible_count(cam, items.view_of())
+        last_vis = hemora.core.visible_count(view, items.view_of())
         last_batches = hemora.core.batch_count(items.view_of())
-        let _ = r.draw(cam, items.view_of(), textures.view_of())
+        let _ = r.draw(view, items.view_of(), textures.view_of())
         frame += 1
     }
     let elapsed = std.perf.now_ns() - t0

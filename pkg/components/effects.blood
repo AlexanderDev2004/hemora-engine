@@ -1,0 +1,186 @@
+namespace hemora.components
+
+/// Timed visual effects: camera shake, a colored screen flash, and a screen fade.
+@derive(Copy)
+pub enum EffectKind {
+    Shake { amplitude: f32, duration: f32, frequency: f32 },
+    Flash { color: u32, duration: f32 },
+    Fade { from: f32, to: f32, duration: f32 },
+}
+
+@derive(Copy)
+pub struct Effect {
+    pub kind: EffectKind
+    pub time: f32
+    pub duration: f32
+}
+
+/// Pool of active effects. `step` ages and retires them; `shake_offset`, `flash_alpha`,
+/// `flash_color`, and `fade_alpha` expose the combined result for rendering.
+pub struct Effects {
+    items: Vec<Effect>
+    pub time: f32
+}
+
+pub fn Effects.new() -> Effects {
+    Effects { items: [], time: 0.0 }
+}
+
+/// Adds a shake effect that decays linearly over `duration` seconds.
+pub fn Effects.shake(mut fx: Effects, amplitude: f32, duration: f32, frequency: f32) {
+    if duration <= 0.0 { return }
+    fx.items.push(Effect { kind: .Shake { amplitude, duration, frequency }, time: 0.0, duration })
+}
+
+/// Adds a full-screen flash of `color` (0xRRGGBBAA) that fades out over `duration` seconds.
+pub fn Effects.flash(mut fx: Effects, color: u32, duration: f32) {
+    if duration <= 0.0 { return }
+    fx.items.push(Effect { kind: .Flash { color, duration }, time: 0.0, duration })
+}
+
+/// Adds a fade from `from` alpha to `to` alpha over `duration` seconds.
+pub fn Effects.fade(mut fx: Effects, from: f32, to: f32, duration: f32) {
+    if duration <= 0.0 { return }
+    fx.items.push(Effect { kind: .Fade { from, to, duration }, time: 0.0, duration })
+}
+
+pub fn Effects.add(mut fx: Effects, kind: EffectKind) {
+    match kind {
+        .Shake { duration, .. } => {
+            if duration > 0.0 { fx.items.push(Effect { kind, time: 0.0, duration }) }
+        },
+        .Flash { duration, .. } => {
+            if duration > 0.0 { fx.items.push(Effect { kind, time: 0.0, duration }) }
+        },
+        .Fade { duration, .. } => {
+            if duration > 0.0 { fx.items.push(Effect { kind, time: 0.0, duration }) }
+        },
+    }
+}
+
+/// Ages every effect by `dt` and removes finished ones.
+pub fn Effects.step(mut fx: Effects, dt: f32) {
+    if dt <= 0.0 { return }
+    fx.time += dt
+    let i = fx.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = fx.items[i]
+        e.time += dt
+        if e.time >= e.duration {
+            let _ = fx.items.try_remove(i)
+        } else {
+            fx.items[i] = e
+        }
+    }
+}
+
+pub fn Effects.active_count(fx: Effects) -> u64 {
+    fx.items.len()
+}
+
+pub fn Effects.clear(mut fx: Effects) {
+    fx.items.clear()
+}
+
+/// Sum of the current shake offsets, each decaying with its remaining lifetime.
+pub fn Effects.shake_offset(fx: Effects) -> math.Vec2 {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for i in 0..fx.items.len() {
+        let e = fx.items[i]
+        match e.kind {
+            .Shake { amplitude, duration, frequency } => {
+                let env = std.f32.max(0.0, 1.0 - e.time / duration)
+                let phase = e.time * frequency * std.f32.TAU
+                // 1/sqrt(2) per axis keeps the offset magnitude within amplitude * envelope
+                x += std.f32.cos(phase) * amplitude * env * 0.70710678
+                y += std.f32.sin(phase * 1.37) * amplitude * env * 0.70710678
+            },
+            _ => {},
+        }
+    }
+    math.Vec2.new(x, y)
+}
+
+/// Peak current shake amplitude across active shake effects (useful for tests and HUDs).
+pub fn Effects.shake_amplitude(fx: Effects) -> f32 {
+    let a: f32 = 0.0
+    for i in 0..fx.items.len() {
+        let e = fx.items[i]
+        if e.kind is .Shake { amplitude, duration, .. } {
+            let env = std.f32.max(0.0, 1.0 - e.time / duration)
+            a = std.f32.max(a, amplitude * env)
+        }
+    }
+    a
+}
+
+/// Alpha (0..1) of the strongest active flash, 0 when none.
+pub fn Effects.flash_alpha(fx: Effects) -> f32 {
+    let a: f32 = 0.0
+    for i in 0..fx.items.len() {
+        let e = fx.items[i]
+        if e.kind is .Flash { duration, .. } {
+            let env = std.f32.max(0.0, 1.0 - e.time / duration)
+            a = std.f32.max(a, env)
+        }
+    }
+    a
+}
+
+/// Color of the most recently added active flash (0 when none).
+pub fn Effects.flash_color(fx: Effects) -> u32 {
+    let c: u32 = 0u32
+    for i in 0..fx.items.len() {
+        let e = fx.items[i]
+        if e.kind is .Flash { color, .. } {
+            c = color
+        }
+    }
+    c
+}
+
+/// Alpha (0..1) of the most recent active fade, or 0 when none.
+pub fn Effects.fade_alpha(fx: Effects) -> f32 {
+    let a: f32 = 0.0
+    for i in 0..fx.items.len() {
+        let e = fx.items[i]
+        if e.kind is .Fade { from, to, duration } {
+            let t = std.f32.clamp(e.time / duration, 0.0, 1.0)
+            a = from + (to - from) * t
+        }
+    }
+    a
+}
+
+test "effects age, decay, and combine" {
+    let fx = Effects.new()
+    fx.shake(1.0, 1.0, 2.0)
+    fx.flash(0xff0000ffu32, 0.5)
+    fx.fade(1.0, 0.0, 2.0)
+    assert fx.active_count() == 3u64
+    assert fx.shake_amplitude() == 1.0
+    assert fx.flash_alpha() == 1.0 && fx.flash_color() == 0xff0000ffu32
+    assert fx.fade_alpha() == 1.0
+    fx.step(0.25)
+    assert fx.shake_amplitude() == 0.75
+    let off = fx.shake_offset()
+    assert std.f32.hypot(off.x, off.y) <= 0.75 + 0.001
+    assert std.f32.hypot(off.x, off.y) > 0.1
+    assert fx.flash_alpha() == 0.5
+    assert std.f32.abs(fx.fade_alpha() - 0.875) < 0.001
+    fx.step(0.3)  // flash (0.5 s) expires
+    assert fx.active_count() == 2u64 && fx.flash_alpha() == 0.0 && fx.flash_color() == 0u32
+    fx.step(0.5)  // shake (1.0 s) expires
+    assert fx.active_count() == 1u64 && fx.shake_amplitude() == 0.0
+    let zero = fx.shake_offset()
+    assert zero.x == 0.0 && zero.y == 0.0
+    fx.step(1.0)
+    assert fx.active_count() == 0u64 && fx.fade_alpha() == 0.0
+    fx.shake(2.0, 0.0, 1.0)  // zero-duration effects are ignored
+    assert fx.active_count() == 0u64
+    fx.flash(0x00ff00ffu32, 1.0)
+    fx.clear()
+    assert fx.active_count() == 0u64
+}

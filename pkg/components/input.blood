@@ -1,0 +1,286 @@
+namespace hemora.components
+
+pub const INPUT_MAX_KEYS: u64 = 512u64
+
+pub struct NamedAxis {
+    pub name: str
+    pub value: f32
+}
+
+/// Raw input snapshot for one frame: keys, mouse, wheel, and named analog axes
+/// (e.g. gamepad sticks). The SDL layer fills this; it has no FFI dependency.
+pub struct RawInput {
+    pub keys: Vec<bool>
+    pub mouse_buttons: u32
+    pub mouse_x: f32
+    pub mouse_y: f32
+    pub wheel: f32
+    pub axes: Vec<NamedAxis>
+}
+
+pub fn RawInput.new() -> RawInput {
+    RawInput {
+        keys: Vec.filled(INPUT_MAX_KEYS, false),
+        mouse_buttons: 0u32,
+        mouse_x: 0.0,
+        mouse_y: 0.0,
+        wheel: 0.0,
+        axes: [],
+    }
+}
+
+pub fn RawInput.set_key(mut r: RawInput, code: i32, down: bool) {
+    if code < 0 { return }
+    let i = code.to_u64()
+    if i < r.keys.len() { r.keys[i] = down }
+}
+
+pub fn RawInput.set_mouse_button(mut r: RawInput, button: u32, down: bool) {
+    if button >= 32u32 { return }
+    let mask = 1u32 << button
+    if down {
+        r.mouse_buttons = r.mouse_buttons | mask
+    } else {
+        r.mouse_buttons = r.mouse_buttons & (0xFFFFFFFFu32 ^ mask)
+    }
+}
+
+pub fn RawInput.set_mouse(mut r: RawInput, x: f32, y: f32) {
+    r.mouse_x = x
+    r.mouse_y = y
+}
+
+pub fn RawInput.set_wheel(mut r: RawInput, delta: f32) {
+    r.wheel = delta
+}
+
+pub fn RawInput.set_axis(mut r: RawInput, name: str, value: f32) {
+    for i in 0..r.axes.len() {
+        if r.axes[i].name == name {
+            r.axes[i].value = value
+            return
+        }
+    }
+    r.axes.push(NamedAxis { name: name.clone(), value })
+}
+
+pub fn RawInput.key_down(r: RawInput, code: i32) -> bool {
+    if code < 0 { return false }
+    let i = code.to_u64()
+    i < r.keys.len() && r.keys[i]
+}
+
+pub fn RawInput.axis(r: RawInput, name: str) -> f32 {
+    for i in 0..r.axes.len() {
+        if r.axes[i].name == name { return r.axes[i].value }
+    }
+    0.0
+}
+
+/// How an action is driven: a key code, a mouse button (0 = left), an analog axis scaled
+/// to -1..1, or a key that contributes a fixed axis value (e.g. A/D movement).
+pub enum Binding {
+    Key { code: i32 },
+    MouseButton { button: u32 },
+    Axis { name: str, scale: f32 },
+    AxisKey { code: i32, value: f32 },
+}
+
+struct ActionBinding {
+    action: str
+    binding: Binding
+}
+
+/// Named input actions with edge detection (`pressed`/`released`), held state (`down`),
+/// and combined analog values (`axis`). Call `update` once per frame with `RawInput`.
+pub struct InputMap {
+    bindings: Vec<ActionBinding>
+    prev_keys: Vec<bool>
+    cur_keys: Vec<bool>
+    prev_buttons: u32
+    cur_buttons: u32
+    prev_axes: Vec<NamedAxis>
+    cur_axes: Vec<NamedAxis>
+    pub mouse_x: f32
+    pub mouse_y: f32
+    pub wheel: f32
+}
+
+pub fn InputMap.new() -> InputMap {
+    InputMap {
+        bindings: [],
+        prev_keys: Vec.filled(INPUT_MAX_KEYS, false),
+        cur_keys: Vec.filled(INPUT_MAX_KEYS, false),
+        prev_buttons: 0u32,
+        cur_buttons: 0u32,
+        prev_axes: [],
+        cur_axes: [],
+        mouse_x: 0.0,
+        mouse_y: 0.0,
+        wheel: 0.0,
+    }
+}
+
+pub fn InputMap.bind_key(mut m: InputMap, action: str, code: i32) {
+    m.bindings.push(ActionBinding { action: action.clone(), binding: .Key { code } })
+}
+
+pub fn InputMap.bind_mouse(mut m: InputMap, action: str, button: u32) {
+    m.bindings.push(ActionBinding { action: action.clone(), binding: .MouseButton { button } })
+}
+
+/// Binds an analog axis (e.g. `"stick_x"`); `scale` flips or scales its contribution.
+pub fn InputMap.bind_axis(mut m: InputMap, action: str, axis: str, scale: f32) {
+    m.bindings.push(ActionBinding { action: action.clone(), binding: .Axis { name: axis.clone(), scale } })
+}
+
+/// Binds a pair of keys to an axis action: negative key gives -1, positive key gives +1.
+pub fn InputMap.bind_axis_keys(mut m: InputMap, action: str, negative_code: i32, positive_code: i32) {
+    m.bindings.push(ActionBinding { action: action.clone(), binding: .AxisKey { code: negative_code, value: -1.0 } })
+    m.bindings.push(ActionBinding { action: action.clone(), binding: .AxisKey { code: positive_code, value: 1.0 } })
+}
+
+/// Replaces the current snapshot and shifts the previous one for edge detection.
+pub fn InputMap.update(mut m: InputMap, raw: RawInput) {
+    for i in 0..m.cur_keys.len() {
+        m.prev_keys[i] = m.cur_keys[i]
+        m.cur_keys[i] = if i < raw.keys.len() { raw.keys[i] } else { false }
+    }
+    m.prev_buttons = m.cur_buttons
+    m.cur_buttons = raw.mouse_buttons
+    m.prev_axes.clear()
+    for i in 0..m.cur_axes.len() {
+        m.prev_axes.push(NamedAxis { name: m.cur_axes[i].name.clone(), value: m.cur_axes[i].value })
+    }
+    m.cur_axes.clear()
+    for i in 0..raw.axes.len() {
+        m.cur_axes.push(NamedAxis { name: raw.axes[i].name.clone(), value: raw.axes[i].value })
+    }
+    m.mouse_x = raw.mouse_x
+    m.mouse_y = raw.mouse_y
+    m.wheel = raw.wheel
+}
+
+priv fn InputMap.key_held(m: InputMap, cur: bool, code: i32) -> bool {
+    if code < 0 { return false }
+    let i = code.to_u64()
+    if i >= m.cur_keys.len() { return false }
+    if cur { m.cur_keys[i] } else { m.prev_keys[i] }
+}
+
+priv fn InputMap.button_held(m: InputMap, cur: bool, button: u32) -> bool {
+    if button >= 32u32 { return false }
+    let bits = if cur { m.cur_buttons } else { m.prev_buttons }
+    (bits & (1u32 << button)) != 0u32
+}
+
+priv fn InputMap.raw_axis(m: InputMap, cur: bool, name: str) -> f32 {
+    let n = if cur { m.cur_axes.len() } else { m.prev_axes.len() }
+    for i in 0..n {
+        if cur {
+            if m.cur_axes[i].name == name { return m.cur_axes[i].value }
+        } else {
+            if m.prev_axes[i].name == name { return m.prev_axes[i].value }
+        }
+    }
+    0.0
+}
+
+/// Combined analog value of `action` in -1..1 (sum of its axis bindings, clamped).
+pub fn InputMap.axis(m: InputMap, action: str) -> f32 {
+    let v: f32 = 0.0
+    for i in 0..m.bindings.len() {
+        if m.bindings[i].action != action { continue }
+        match m.bindings[i].binding {
+            .Axis { name, scale } => { v += m.raw_axis(true, name) * scale },
+            .AxisKey { code, value } => {
+                if m.key_held(true, code) { v += value }
+            },
+            _ => {},
+        }
+    }
+    std.f32.clamp(v, -1.0, 1.0)
+}
+
+priv fn InputMap.action_down(m: InputMap, cur: bool, action: str) -> bool {
+    for i in 0..m.bindings.len() {
+        if m.bindings[i].action != action { continue }
+        match m.bindings[i].binding {
+            .Key { code } => { if m.key_held(cur, code) { return true } },
+            .MouseButton { button } => { if m.button_held(cur, button) { return true } },
+            .Axis { name, scale } => {
+                if std.f32.abs(m.raw_axis(cur, name) * scale) > 0.5 { return true }
+            },
+            .AxisKey { code, value } => {
+                if std.f32.abs(value) > 0.5 && m.key_held(cur, code) { return true }
+            },
+        }
+    }
+    false
+}
+
+/// Whether any binding for `action` is active this frame.
+pub fn InputMap.down(m: InputMap, action: str) -> bool {
+    m.action_down(true, action)
+}
+
+/// Whether `action` became active on this frame.
+pub fn InputMap.pressed(m: InputMap, action: str) -> bool {
+    m.action_down(true, action) && !m.action_down(false, action)
+}
+
+/// Whether `action` was released on this frame.
+pub fn InputMap.released(m: InputMap, action: str) -> bool {
+    !m.action_down(true, action) && m.action_down(false, action)
+}
+
+test "input map tracks pressed, held, released, axes, and mouse" {
+    let m = InputMap.new()
+    m.bind_key("jump", 44i32)
+    m.bind_axis_keys("move_x", 4i32, 7i32)  // A / D
+    m.bind_mouse("fire", 0u32)
+    m.bind_axis("look_x", "stick_x", 1.0)
+    m.bind_axis("look_y", "stick_y", -1.0)
+
+    // frame 1: press jump, hold D, press fire, stick pushed right/up
+    let raw = RawInput.new()
+    raw.set_key(44i32, true)
+    raw.set_key(7i32, true)
+    raw.set_mouse_button(0u32, true)
+    raw.set_mouse(120.0, 80.0)
+    raw.set_wheel(1.5)
+    raw.set_axis("stick_x", 0.8)
+    raw.set_axis("stick_y", 0.4)
+    m.update(raw)
+    assert m.down("jump") && m.pressed("jump") && !m.released("jump")
+    assert m.down("fire") && m.pressed("fire")
+    assert m.axis("move_x") == 1.0
+    assert std.f32.abs(m.axis("look_x") - 0.8) < 0.001
+    assert std.f32.abs(m.axis("look_y") + 0.4) < 0.001
+    assert m.mouse_x == 120.0 && m.mouse_y == 80.0 && m.wheel == 1.5
+    assert m.down("look_x")  // axis past half deflection counts as down
+
+    // frame 2: jump and fire held, D still held, stick centered
+    let raw2 = RawInput.new()
+    raw2.set_key(44i32, true)
+    raw2.set_key(7i32, true)
+    raw2.set_mouse_button(0u32, true)
+    m.update(raw2)
+    assert m.down("jump") && !m.pressed("jump") && !m.released("jump")
+    assert m.axis("move_x") == 1.0 && !m.down("look_x")
+
+    // frame 3: release everything, press A
+    let raw3 = RawInput.new()
+    raw3.set_key(4i32, true)
+    m.update(raw3)
+    assert m.released("jump") && !m.down("jump")
+    assert m.released("fire") && !m.down("fire")
+    assert m.axis("move_x") == -1.0
+    assert m.down("move_x") && !m.pressed("move_x")  // already held (D -> A) so not a new press
+    // frame 4: release A -> move_x is released
+    let raw4 = RawInput.new()
+    m.update(raw4)
+    assert m.released("move_x") && !m.down("move_x")
+    // unbound actions are inert
+    assert !m.down("nope") && m.axis("nope") == 0.0
+}

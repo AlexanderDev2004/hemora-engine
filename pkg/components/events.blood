@@ -1,0 +1,128 @@
+namespace hemora.components
+
+/// A queued game event. `topic` is a short name such as `"player.hit"`; `code`, `x`, `y`
+/// carry small payloads (damage, position, entity index) without allocating.
+pub struct Event {
+    pub topic: str
+    pub code: i64
+    pub x: f32
+    pub y: f32
+}
+
+struct Subscription {
+    id: u64
+    topic: str
+    inbox: Vec<Event>
+}
+
+/// Publish/subscribe event bus with per-subscriber inboxes. `publish` queues events;
+/// `dispatch` routes the queue to matching subscribers (topic equality or `"*"`), and
+/// each subscriber drains its own inbox with `poll`. Data-oriented, no callbacks.
+pub struct EventBus {
+    subs: Vec<Subscription>
+    queue: Vec<Event>
+    next_id: u64
+}
+
+pub fn EventBus.new() -> EventBus {
+    EventBus { subs: [], queue: [], next_id: 1u64 }
+}
+
+/// Subscribes to `topic` (use `"*"` for every topic) and returns the subscriber id.
+pub fn EventBus.subscribe(mut b: EventBus, topic: str) -> u64 {
+    let id = b.next_id
+    b.next_id += 1u64
+    b.subs.push(Subscription { id, topic: topic.clone(), inbox: [] })
+    id
+}
+
+pub fn EventBus.unsubscribe(mut b: EventBus, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < b.subs.len() {
+        if b.subs[i].id == id {
+            let _ = b.subs.try_remove(i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn EventBus.subscriber_count(b: EventBus) -> u64 {
+    b.subs.len()
+}
+
+pub fn EventBus.pending(b: EventBus) -> u64 {
+    b.queue.len()
+}
+
+pub fn EventBus.publish(mut b: EventBus, topic: str, code: i64, x: f32, y: f32) {
+    b.queue.push(Event { topic: topic.clone(), code, x, y })
+}
+
+pub fn EventBus.publish_event(mut b: EventBus, move e: Event) {
+    b.queue.push(move e)
+}
+
+/// Routes every queued event to matching subscriber inboxes and clears the queue.
+/// Returns the number of deliveries (an event with N matching subscribers counts N times).
+pub fn EventBus.dispatch(mut b: EventBus) -> u64 {
+    let delivered: u64 = 0u64
+    while b.queue.len() > 0u64 {
+        let e = match b.queue.try_remove(0u64) {
+            .Some(v) => v,
+            .None => break,
+        }
+        for si in 0..b.subs.len() {
+            if b.subs[si].topic == "*" || b.subs[si].topic == e.topic {
+                b.subs[si].inbox.push(Event { topic: e.topic.clone(), code: e.code, x: e.x, y: e.y })
+                delivered += 1u64
+            }
+        }
+    }
+    delivered
+}
+
+/// Pops the oldest event delivered to subscriber `id`, or `None`.
+pub fn EventBus.poll(mut b: EventBus, id: u64) -> Option<Event> {
+    for i in 0..b.subs.len() {
+        if b.subs[i].id == id {
+            if b.subs[i].inbox.len() == 0u64 { return .None }
+            return b.subs[i].inbox.try_remove(0u64)
+        }
+    }
+    .None
+}
+
+/// Number of undelivered events waiting in subscriber `id`'s inbox.
+pub fn EventBus.inbox_len(b: EventBus, id: u64) -> u64 {
+    for i in 0..b.subs.len() {
+        if b.subs[i].id == id { return b.subs[i].inbox.len() }
+    }
+    0u64
+}
+
+test "event bus routes by topic, wildcard, and unsubscribes" {
+    let b = EventBus.new()
+    let hits = b.subscribe("player.hit")
+    let all = b.subscribe("*")
+    let other = b.subscribe("player.died")
+    assert hits != all && all != other && b.subscriber_count() == 3u64
+    b.publish("player.hit", 10i64, 1.5, 2.5)
+    b.publish("player.died", 0i64, 0.0, 0.0)
+    assert b.pending() == 2u64
+    // hits gets 1, wildcard gets 2, other gets 1 -> 4 deliveries
+    assert b.dispatch() == 4u64 && b.pending() == 0u64
+    assert b.inbox_len(hits) == 1u64 && b.inbox_len(all) == 2u64
+    let h = b.poll(hits) ?? Event { topic: "", code: -1i64, x: 0.0, y: 0.0 }
+    assert h.topic == "player.hit" && h.code == 10i64 && h.x == 1.5 && h.y == 2.5
+    assert b.poll(hits) is .None
+    let a1 = b.poll(all) ?? Event { topic: "", code: -1i64, x: 0.0, y: 0.0 }
+    let a2 = b.poll(all) ?? Event { topic: "", code: -1i64, x: 0.0, y: 0.0 }
+    assert a1.topic == "player.hit" && a2.topic == "player.died"
+    assert b.unsubscribe(other)
+    assert !b.unsubscribe(other)
+    b.publish("player.died", 1i64, 0.0, 0.0)
+    assert b.dispatch() == 1u64  // only the wildcard subscriber remains
+    assert b.inbox_len(other) == 0u64
+}

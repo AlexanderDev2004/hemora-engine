@@ -1,0 +1,255 @@
+namespace hemora.components
+
+/// Easing curves for tweens, keyframes, and UI motion. All take `t` in 0..1.
+@derive(Copy)
+pub enum Easing {
+    Linear,
+    InQuad,
+    OutQuad,
+    InOutQuad,
+    OutCubic,
+    InOutCubic,
+    Smoothstep,
+}
+
+pub fn ease(kind: Easing, t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0, 1.0)
+    match kind {
+        .Linear => x,
+        .InQuad => x * x,
+        .OutQuad => 1.0 - (1.0 - x) * (1.0 - x),
+        .InOutQuad => if x < 0.5 { 2.0 * x * x } else { 1.0 - 2.0 * (1.0 - x) * (1.0 - x) },
+        .OutCubic => 1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x),
+        .InOutCubic => if x < 0.5 { 4.0 * x * x * x } else { 1.0 - 4.0 * (1.0 - x) * (1.0 - x) * (1.0 - x) },
+        .Smoothstep => x * x * (3.0 - 2.0 * x),
+    }
+}
+
+/// Scalar tween from `from` to `to` over `duration` seconds.
+@derive(Copy)
+pub struct Tween {
+    pub from: f32
+    pub to: f32
+    pub duration: f32
+    pub elapsed: f32
+    pub easing: Easing
+}
+
+pub fn Tween.new(from: f32, to: f32, duration: f32, easing: Easing) -> Tween {
+    Tween { from, to, duration: if duration > 0.0 { duration } else { 0.0 }, elapsed: 0.0, easing }
+}
+
+pub fn Tween.progress(t: Tween) -> f32 {
+    if t.duration <= 0.0 { return 1.0 }
+    ease(t.easing, t.elapsed / t.duration)
+}
+
+pub fn Tween.value(t: Tween) -> f32 {
+    t.from + (t.to - t.from) * t.progress()
+}
+
+pub fn Tween.finished(t: Tween) -> bool {
+    t.elapsed >= t.duration
+}
+
+/// Advances the tween, clamping at the end, and returns the new value.
+pub fn Tween.step(mut t: Tween, dt: f32) -> f32 {
+    if dt > 0.0 && t.elapsed < t.duration {
+        t.elapsed = std.f32.min(t.duration, t.elapsed + dt)
+    }
+    t.value()
+}
+
+pub fn Tween.reset(mut t: Tween) {
+    t.elapsed = 0.0
+}
+
+/// Frame-based sprite animation over a uniform atlas grid (`columns` x `rows`).
+@derive(Copy)
+pub struct SpriteAnimation {
+    pub frames: u64
+    pub columns: u64
+    pub rows: u64
+    pub fps: f32
+    pub looping: bool
+    pub time: f32
+    pub playing: bool
+}
+
+pub fn SpriteAnimation.new(frames: u64, columns: u64, rows: u64, fps: f32, looping: bool) -> SpriteAnimation {
+    SpriteAnimation {
+        frames,
+        columns: if columns > 0u64 { columns } else { 1u64 },
+        rows: if rows > 0u64 { rows } else { 1u64 },
+        fps: if fps > 0.0 { fps } else { 1.0 },
+        looping,
+        time: 0.0,
+        playing: true,
+    }
+}
+
+pub fn SpriteAnimation.total_time(a: SpriteAnimation) -> f32 {
+    if a.frames == 0u64 { return 0.0 }
+    a.frames.to_f32() / a.fps
+}
+
+pub fn SpriteAnimation.step(mut a: SpriteAnimation, dt: f32) {
+    if !a.playing || a.frames == 0u64 || dt <= 0.0 { return }
+    a.time += dt
+    let total = a.total_time()
+    if a.looping {
+        if total > 0.0 {
+            while a.time >= total { a.time -= total }
+        }
+    } else if a.time > total {
+        a.time = total
+    }
+}
+
+/// Current frame index (clamped to the last frame for finished one-shot animations).
+pub fn SpriteAnimation.frame(a: SpriteAnimation) -> u64 {
+    if a.frames == 0u64 { return 0u64 }
+    let f = (a.time * a.fps).to_u64()
+    if f >= a.frames {
+        if a.looping { f % a.frames } else { a.frames - 1u64 }
+    } else {
+        f
+    }
+}
+
+pub fn SpriteAnimation.finished(a: SpriteAnimation) -> bool {
+    !a.looping && a.frames > 0u64 && a.time >= a.total_time()
+}
+
+pub fn SpriteAnimation.reset(mut a: SpriteAnimation) {
+    a.time = 0.0
+}
+
+pub fn SpriteAnimation.play(mut a: SpriteAnimation) {
+    a.playing = true
+}
+
+pub fn SpriteAnimation.pause(mut a: SpriteAnimation) {
+    a.playing = false
+}
+
+/// Atlas UV sub-rect `(u0, v0, u1, v1)` for the current frame, ready for `Item.u0..v1`.
+pub fn SpriteAnimation.uv(a: SpriteAnimation) -> (f32, f32, f32, f32) {
+    let cols = a.columns
+    let rows = a.rows
+    let f = a.frame()
+    let col = f % cols
+    let row = f / cols
+    let u0 = col.to_f32() / cols.to_f32()
+    let v0 = row.to_f32() / rows.to_f32()
+    let u1 = (col + 1u64).to_f32() / cols.to_f32()
+    let v1 = (row + 1u64).to_f32() / rows.to_f32()
+    (u0, v0, u1, v1)
+}
+
+/// Piecewise scalar keyframe track; times must be added in increasing order.
+pub struct KeyframeTrack {
+    pub times: Vec<f32>
+    pub values: Vec<f32>
+    pub easing: Easing
+}
+
+pub fn KeyframeTrack.new(easing: Easing) -> KeyframeTrack {
+    KeyframeTrack { times: [], values: [], easing }
+}
+
+/// Appends a keyframe. Rejects a time that is not greater than the previous one.
+pub fn KeyframeTrack.add(mut k: KeyframeTrack, time: f32, value: f32) -> bool {
+    if k.times.len() > 0u64 && time <= k.times[k.times.len() - 1u64] {
+        return false
+    }
+    k.times.push(time)
+    k.values.push(value)
+    true
+}
+
+pub fn KeyframeTrack.sample(k: KeyframeTrack, t: f32) -> f32 {
+    let n = k.times.len()
+    if n == 0u64 { return 0.0 }
+    if t <= k.times[0] { return k.values[0] }
+    if t >= k.times[n - 1u64] { return k.values[n - 1u64] }
+    let i: u64 = 1u64
+    while i < n && k.times[i] < t {
+        i += 1u64
+    }
+    let t0 = k.times[i - 1u64]
+    let t1 = k.times[i]
+    let span = t1 - t0
+    let local = if span > 0.0 { (t - t0) / span } else { 1.0 }
+    let e = ease(k.easing, local)
+    k.values[i - 1u64] + (k.values[i] - k.values[i - 1u64]) * e
+}
+
+test "easing curves hit their endpoints and stay in range" {
+    let kinds = [Easing.Linear, Easing.InQuad, Easing.OutQuad, Easing.InOutQuad, Easing.OutCubic, Easing.InOutCubic, Easing.Smoothstep]
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        assert ease(k, 0.0) == 0.0
+        assert std.f32.abs(ease(k, 1.0) - 1.0) < 0.0001
+        assert ease(k, 0.5) >= 0.0 && ease(k, 0.5) <= 1.0
+        assert ease(k, -3.0) == 0.0 && ease(k, 9.0) == 1.0
+    }
+    assert ease(.InQuad, 0.5) == 0.25
+    assert ease(.OutQuad, 0.5) == 0.75
+    assert ease(.Smoothstep, 0.5) == 0.5
+}
+
+test "tween interpolates and finishes" {
+    let t = Tween.new(10.0, 20.0, 2.0, .Linear)
+    assert t.value() == 10.0 && !t.finished()
+    assert t.step(1.0) == 15.0
+    assert t.step(5.0) == 20.0 && t.finished()
+    assert t.progress() == 1.0
+    t.reset()
+    assert t.value() == 10.0 && !t.finished()
+    let instant = Tween.new(0.0, 4.0, 0.0, .Linear)
+    assert instant.finished() && instant.value() == 4.0
+    let eased = Tween.new(0.0, 100.0, 1.0, .OutQuad)
+    eased.step(0.5)
+    assert eased.value() == 75.0
+}
+
+test "sprite animation advances frames, loops, and maps atlas UVs" {
+    let a = SpriteAnimation.new(4u64, 2u64, 2u64, 10.0, true)
+    assert a.frame() == 0u64
+    let (u0, v0, u1, v1) = a.uv()
+    assert u0 == 0.0 && v0 == 0.0 && u1 == 0.5 && v1 == 0.5
+    a.step(0.15)
+    assert a.frame() == 1u64
+    let (u0b, v0b, u1b, v1b) = a.uv()
+    assert u0b == 0.5 && v0b == 0.0 && u1b == 1.0 && v1b == 0.5
+    a.step(0.15)
+    assert a.frame() == 3u64  // last frame of the 2x2 grid
+    let (u0c, v0c, u1c, v1c) = a.uv()
+    assert u0c == 0.5 && v0c == 0.5 && u1c == 1.0 && v1c == 1.0
+    a.step(0.1)
+    assert a.frame() == 0u64  // wrapped after 0.4 s
+    assert !a.finished()
+    a.pause()
+    a.step(0.2)
+    assert a.frame() == 0u64
+    a.play()
+    let once = SpriteAnimation.new(3u64, 3u64, 1u64, 10.0, false)
+    once.step(5.0)
+    assert once.finished() && once.frame() == 2u64
+    let empty = SpriteAnimation.new(0u64, 0u64, 0u64, 0.0, true)
+    assert empty.frame() == 0u64 && empty.finished() == false
+}
+
+test "keyframe track samples before, between, and after keys" {
+    let k = KeyframeTrack.new(.Linear)
+    assert k.sample(0.0) == 0.0
+    assert k.add(0.0, 0.0)
+    assert k.add(1.0, 10.0)
+    assert !k.add(0.5, 99.0)  // out of order rejected
+    assert k.add(2.0, 0.0)
+    assert k.sample(-1.0) == 0.0
+    assert k.sample(0.5) == 5.0
+    assert k.sample(1.5) == 5.0
+    assert k.sample(9.0) == 0.0
+}

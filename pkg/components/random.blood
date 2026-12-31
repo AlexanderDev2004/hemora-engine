@@ -1,0 +1,69 @@
+namespace hemora.components
+
+/// Deterministic SplitMix64 generator, so gameplay effects and tests reproduce from a seed.
+@derive(Copy)
+pub struct Random {
+    state: u64
+}
+
+pub fn Random.new(seed: u64) -> Random {
+    Random { state: seed }
+}
+
+/// Advances the generator and returns the next 64-bit value (SplitMix64).
+@overflow(wrap)
+pub fn Random.next_u64(mut r: Random) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Uniform float in `[0, 1)`.
+pub fn Random.unit(mut r: Random) -> f32 {
+    (r.next_u64() >> 40).to_f32() / 16_777_216.0
+}
+
+/// Uniform float in `[lo, hi)` (returns `lo` when `hi <= lo`).
+pub fn Random.range(mut r: Random, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { return lo }
+    lo + (hi - lo) * r.unit()
+}
+
+/// Uniform integer in `[lo, hi)` (returns `lo` when `hi <= lo`).
+pub fn Random.range_i64(mut r: Random, lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    let span = (hi - lo).to_u64()
+    lo + (r.next_u64() % span).to_i64()
+}
+
+/// True with probability `p` (clamped to 0..1).
+pub fn Random.chance(mut r: Random, p: f32) -> bool {
+    if p <= 0.0 { return false }
+    if p >= 1.0 { return true }
+    r.unit() < p
+}
+
+test "random is deterministic per seed and stays in range" {
+    let a = Random.new(42u64)
+    let b = Random.new(42u64)
+    let c = Random.new(43u64)
+    assert a.next_u64() == b.next_u64()
+    assert a.next_u64() == b.next_u64()
+    assert a.next_u64() != c.next_u64()
+    let r = Random.new(7u64)
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        let u = r.unit()
+        assert u >= 0.0 && u < 1.0
+        let x = r.range(-2.0, 5.0)
+        assert x >= -2.0 && x < 5.0
+        let n = r.range_i64(-3i64, 4i64)
+        assert n >= -3i64 && n < 4i64
+        i += 1u64
+    }
+    assert !r.chance(0.0) && r.chance(1.0)
+    assert r.range(5.0, 5.0) == 5.0
+    assert r.range_i64(2i64, 2i64) == 2i64
+}

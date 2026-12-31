@@ -1,0 +1,189 @@
+namespace hemora.components
+
+pub struct LocaleEntry {
+    pub locale: str
+    pub key: str
+    pub text: str
+}
+
+/// String table with a default locale and a current locale. Lookups check the current
+/// locale, then the default locale, then fall back to the key itself.
+pub struct Localization {
+    pub default_locale: str
+    pub current_locale: str
+    entries: Vec<LocaleEntry>
+}
+
+pub fn Localization.new(default_locale: str) -> Localization {
+    Localization {
+        default_locale: default_locale.clone(),
+        current_locale: default_locale.clone(),
+        entries: [],
+    }
+}
+
+/// Adds or replaces `key` in `locale`.
+pub fn Localization.add(mut l: Localization, locale: str, key: str, text: str) -> bool {
+    for i in 0..l.entries.len() {
+        if l.entries[i].locale == locale && l.entries[i].key == key {
+            l.entries[i] = LocaleEntry { locale: locale.clone(), key: key.clone(), text: text.clone() }
+            return true
+        }
+    }
+    l.entries.push(LocaleEntry { locale: locale.clone(), key: key.clone(), text: text.clone() })
+    true
+}
+
+/// Switches the active locale. Returns false when that locale has no strings yet.
+pub fn Localization.set_locale(mut l: Localization, locale: str) -> bool {
+    if !l.has_locale(locale) { return false }
+    l.current_locale = locale.clone()
+    true
+}
+
+pub fn Localization.has_locale(l: Localization, locale: str) -> bool {
+    for i in 0..l.entries.len() {
+        if l.entries[i].locale == locale { return true }
+    }
+    false
+}
+
+pub fn Localization.locale_count(l: Localization) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..l.entries.len() {
+        let loc = l.entries[i].locale
+        let seen = false
+        for j in 0..i {
+            if l.entries[j].locale == loc { seen = true }
+        }
+        if !seen { n += 1u64 }
+    }
+    n
+}
+
+pub fn Localization.key_count(l: Localization) -> u64 {
+    l.entries.len()
+}
+
+/// Distinct locales in insertion order.
+pub fn Localization.locales(l: Localization) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..l.entries.len() {
+        let loc = l.entries[i].locale
+        let seen = false
+        for j in 0..out.len() {
+            if out[j] == loc { seen = true }
+        }
+        if !seen { out.push(loc.clone()) }
+    }
+    out
+}
+
+/// Keys defined for `locale`, in insertion order.
+pub fn Localization.keys(l: Localization, locale: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..l.entries.len() {
+        if l.entries[i].locale == locale { out.push(l.entries[i].key.clone()) }
+    }
+    out
+}
+
+pub fn Localization.has(l: Localization, key: str) -> bool {
+    l.find(key, l.current_locale) is .Some(_) || l.find(key, l.default_locale) is .Some(_)
+}
+
+priv fn Localization.find(l: Localization, key: str, locale: str) -> Option<str> {
+    for i in 0..l.entries.len() {
+        if l.entries[i].locale == locale && l.entries[i].key == key {
+            return .Some(l.entries[i].text.clone())
+        }
+    }
+    .None
+}
+
+/// Text for `key`: current locale, then default locale, then `key` itself.
+pub fn Localization.get(l: Localization, key: str) -> str {
+    match l.find(key, l.current_locale) {
+        .Some(t) => t,
+        .None => match l.find(key, l.default_locale) {
+            .Some(t) => t,
+            .None => key.clone(),
+        },
+    }
+}
+
+/// Text for `key`, or `fallback` when the key is missing everywhere.
+pub fn Localization.get_or(l: Localization, key: str, fallback: str) -> str {
+    match l.find(key, l.current_locale) {
+        .Some(t) => t,
+        .None => match l.find(key, l.default_locale) {
+            .Some(t) => t,
+            .None => fallback.clone(),
+        },
+    }
+}
+
+/// Merges a JSON locale table shaped `{ "en": { "key": "text" }, ... }`.
+/// Returns false (and keeps existing entries) when the JSON is malformed.
+pub fn Localization.merge_json(mut l: Localization, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let it = root
+    let f = it.next_field() catch { std.json.Bad { .. } => return false }
+    let count: u64 = 0u64
+    while f is .Some(field) {
+        let locale = field.key_str() catch { std.json.Bad { .. } => return false }
+        let loc = match root.get_field(locale) catch { std.json.Bad { .. } => .None } {
+            .Some(c) => c,
+            .None => return false,
+        }
+        let lit = loc
+        let kf = lit.next_field() catch { std.json.Bad { .. } => return false }
+        while kf is .Some(kfield) {
+            let key = kfield.key_str() catch { std.json.Bad { .. } => return false }
+            let vc = match loc.get_field(key) catch { std.json.Bad { .. } => .None } {
+                .Some(c) => c,
+                .None => return false,
+            }
+            let value = vc.as_str() catch { std.json.Bad { .. } => return false }
+            let _ = l.add(locale, key, value)
+            count += 1u64
+            kf = lit.next_field() catch { std.json.Bad { .. } => return false }
+        }
+        f = it.next_field() catch { std.json.Bad { .. } => return false }
+    }
+    count > 0u64
+}
+
+test "localization switches locales and falls back to default then key" {
+    let l = Localization.new("en")
+    assert l.add("en", "menu.play", "Play")
+    assert l.add("en", "menu.quit", "Quit")
+    assert l.add("id", "menu.play", "Main")
+    assert l.key_count() == 3u64 && l.locale_count() == 2u64
+    assert l.get("menu.play") == "Play"
+    assert l.get("missing.key") == "missing.key"
+    assert l.get_or("missing.key", "?") == "?"
+    assert l.has("menu.quit") && !l.has("missing.key")
+    assert l.set_locale("id")
+    assert l.current_locale == "id"
+    assert l.get("menu.play") == "Main"
+    assert l.get("menu.quit") == "Quit"  // falls back to default locale
+    assert !l.set_locale("fr")
+    assert l.current_locale == "id"
+    // replacing an existing entry updates it in place
+    assert l.add("id", "menu.play", "Mulai")
+    assert l.get("menu.play") == "Mulai" && l.key_count() == 3u64
+}
+
+test "localization merges a JSON locale table and rejects bad input" {
+    let l = Localization.new("en")
+    let json = "{\"en\":{\"title\":\"Hemora\",\"start\":\"Start\"},\"id\":{\"title\":\"Hemora ID\"}}"
+    assert l.merge_json(json)
+    assert l.locale_count() == 2u64 && l.key_count() == 3u64
+    assert l.get("title") == "Hemora" && l.get("start") == "Start"
+    assert l.set_locale("id") && l.get("title") == "Hemora ID" && l.get("start") == "Start"
+    assert !l.merge_json("not json")
+    assert !l.merge_json("{\"en\":{\"title\":5}}")
+    assert l.key_count() == 3u64  // bad merge did not corrupt existing entries
+}
