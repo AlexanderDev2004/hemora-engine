@@ -1,0 +1,257 @@
+namespace hemora.build
+
+/// Build profile: debug keeps fast iteration defaults, release optimizes and strips.
+@derive(Copy, Eq)
+pub enum Profile {
+    Debug,
+    Release,
+}
+
+pub fn profile_name(p: Profile) -> str {
+    match p {
+        .Debug => "debug",
+        .Release => "release",
+    }
+}
+
+pub fn parse_profile(raw: str) -> Option<Profile> {
+    let s = std.text.ascii_lower_str(raw)
+    if s == "debug" || s == "dev" { return .Some(.Debug) }
+    if s == "release" || s == "rel" { return .Some(.Release) }
+    .None
+}
+
+/// Complete description of one cross-platform build invocation. Paths are resolved by
+/// the CLI before the orchestrator runs; defaults are provided for direct library use.
+pub struct BuildConfig {
+    pub root: str,
+    pub engine_root: str,
+    pub name: str,
+    pub entry: str,
+    pub target_id: str,
+    pub profile: Profile,
+    pub cache_dir: str,
+    pub out_dir: str,
+    pub package: bool,
+    pub force: bool,
+    pub jobs: u64,
+    pub dry_run: bool,
+    pub lto: bool,
+    pub watch: bool,
+    pub watch_runs: u64,
+}
+
+pub const MAX_JOBS: u64 = 32u64
+pub const BUILD_SYSTEM_VERSION: str = "hemora.build/1"
+
+pub fn BuildConfig.new(root: str, name: str, entry: str) -> BuildConfig {
+    let out_dir = hemora.live.join_path(root, "out/build")
+    let cache_dir = hemora.live.join_path(root, ".hemora/build")
+    BuildConfig {
+        root: root.clone(),
+        engine_root: ".",
+        name: name.clone(),
+        entry: entry.clone(),
+        target_id: "",
+        profile: .Debug,
+        cache_dir,
+        out_dir,
+        package: true,
+        force: false,
+        jobs: 4u64,
+        dry_run: false,
+        lto: false,
+        watch: false,
+        watch_runs: 0u64,
+    }
+}
+
+/// Returns a copy of the configuration with a different target id.
+pub fn BuildConfig.with_target(c: BuildConfig, target_id: str) -> BuildConfig {
+    BuildConfig {
+        root: c.root.clone(),
+        engine_root: c.engine_root.clone(),
+        name: c.name.clone(),
+        entry: c.entry.clone(),
+        target_id: target_id.clone(),
+        profile: c.profile,
+        cache_dir: c.cache_dir.clone(),
+        out_dir: c.out_dir.clone(),
+        package: c.package,
+        force: c.force,
+        jobs: c.jobs,
+        dry_run: c.dry_run,
+        lto: c.lto,
+        watch: c.watch,
+        watch_runs: c.watch_runs,
+    }
+}
+
+pub fn BuildConfig.validate(c: BuildConfig) -> Option<str> {
+    if c.root.len() == 0u64 { return .Some("project root is empty") }
+    if c.name.len() == 0u64 { return .Some("project name is empty (set it in hemora.json or pass --name)") }
+    if c.entry.len() == 0u64 { return .Some("no build entry configured (set entry in hemora.json or pass --entry)") }
+    if c.jobs == 0u64 || c.jobs > MAX_JOBS { return .Some("--jobs must be between 1 and ${MAX_JOBS}") }
+    let target = match find_target(c.target_id) {
+        .Some(t) => t,
+        .None => return .Some("unknown target '${c.target_id}' (run `hemora targets` for the list)"),
+    }
+    if !is_buildable(target) {
+        return .Some("target '${target.id}' is ${status_name(target.status)}: ${target.notes}")
+    }
+    .None
+}
+
+pub fn BuildConfig.platform(c: BuildConfig) -> Option<TargetPlatform> {
+    find_target(c.target_id)
+}
+
+pub fn BuildConfig.canonical_target_id(c: BuildConfig) -> str {
+    match find_target(c.target_id) {
+        .Some(t) => t.id.clone(),
+        .None => normalize_target_id(c.target_id),
+    }
+}
+
+/// Per-target, per-profile directory under the build cache (never shared between
+/// incompatible targets or profiles).
+pub fn BuildConfig.target_cache_dir(c: BuildConfig) -> str {
+    "${c.cache_dir}/targets/${c.canonical_target_id()}/${profile_name(c.profile)}"
+}
+
+pub fn BuildConfig.asset_cache_dir(c: BuildConfig) -> str {
+    "${c.target_cache_dir()}/assets"
+}
+
+pub fn BuildConfig.native_cache_file(c: BuildConfig) -> str {
+    "${c.target_cache_dir()}/native-cache.json"
+}
+
+/// Per-target, per-profile output directory.
+pub fn BuildConfig.target_dir(c: BuildConfig) -> str {
+    "${c.out_dir}/${c.canonical_target_id()}/${profile_name(c.profile)}"
+}
+
+pub fn BuildConfig.binary_path(c: BuildConfig) -> str {
+    let suffix = match find_target(c.target_id) {
+        .Some(t) => t.executable_suffix.clone(),
+        .None => "",
+    }
+    "${c.target_dir()}/${c.name}${suffix}"
+}
+
+/// Archive or staging path for the package step. Empty when the target has no package format.
+pub fn BuildConfig.package_path(c: BuildConfig) -> str {
+    let t = match find_target(c.target_id) {
+        .Some(t) => t,
+        .None => return "",
+    }
+    let base = "${c.target_dir()}/${c.name}-${t.id}-${profile_name(c.profile)}"
+    match t.package_format {
+        .Tar => "${base}.tar",
+        .Zip => "${base}.zip",
+        .WebBundle => "${base}.zip",
+        .AndroidStaging => "${base}.apk.d",
+        .None => "",
+    }
+}
+
+/// Compiler arguments for `blood build`, excluding the entry and `-o` path.
+pub fn compiler_flags(c: BuildConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    match c.profile {
+        .Debug => out.push("--dev"),
+        .Release => {
+            out.push("--release")
+            out.push("--opt")
+            out.push("3")
+            if c.lto {
+                out.push("--lto")
+                out.push("full")
+            }
+        },
+    }
+    let t = match find_target(c.target_id) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    if t.id == "web-browser" {
+        out.push("--target")
+        out.push(t.triple.clone())
+        out.push("--emit")
+        out.push("cdylib")
+    } else if t.triple.len() > 0u64 {
+        out.push("--target")
+        out.push(t.triple.clone())
+    }
+    out
+}
+
+/// Full `blood` argument vector for the native compile step.
+pub fn BuildConfig.compile_args(c: BuildConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("build")
+    out.push(c.entry.clone())
+    let flags = compiler_flags(c)
+    for i in 0..flags.len() { out.push(flags[i].clone()) }
+    out.push("-o")
+    out.push(c.binary_path())
+    out
+}
+
+/// Content-addressed key for a native build. Includes the build-system version, target,
+/// profile, flags, compiler version, toolchain fingerprint, and the source-tree hash.
+pub fn build_key(c: BuildConfig, source_hash: str, compiler_version: str, toolchain_key: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${BUILD_SYSTEM_VERSION}\n")
+    b.push_str("target:${c.canonical_target_id()}\n")
+    b.push_str("profile:${profile_name(c.profile)}\n")
+    b.push_str("entry:${c.entry}\n")
+    b.push_str("name:${c.name}\n")
+    b.push_str("lto:${if c.lto { "full" } else { "off" }}\n")
+    b.push_str("compiler:${compiler_version}\n")
+    b.push_str("toolchain:${toolchain_key}\n")
+    b.push_str("source:${source_hash}\n")
+    hemora.live.content_hash(b.view_of())
+}
+
+/// Fingerprint of a toolchain report (ok state + details of required checks), so a
+/// compiler or linker upgrade invalidates cached native artifacts.
+pub fn toolchain_fingerprint(report: ToolchainReport) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..report.checks.len() {
+        let c = report.checks[i]
+        if c.required {
+            b.push_str("${c.name}:${if c.ok { "ok" } else { "missing" }}:${c.detail}\n")
+        }
+    }
+    hemora.live.content_hash(b.view_of())
+}
+
+test "build config computes target/profile paths, flags, and distinct cache keys" {
+    let c = BuildConfig.new("games/demo", "demo", "demo.main").with_target("linux-x64")
+    assert c.validate() is .None
+    assert c.target_cache_dir() == "games/demo/.hemora/build/targets/linux-x64/debug"
+    assert c.asset_cache_dir() == "games/demo/.hemora/build/targets/linux-x64/debug/assets"
+    assert c.binary_path() == "games/demo/out/build/linux-x64/debug/demo"
+    let flags = compiler_flags(c)
+    assert flags.len() == 3u64 && flags[0] == "--dev" && flags[1] == "--target" && flags[2] == "x86_64-unknown-linux-gnu"
+    let k1 = build_key(c, "src1", "blood 0.0.28", "tc1")
+    let k2 = build_key(c, "src2", "blood 0.0.28", "tc1")
+    assert k1 != k2
+    let c2 = c
+    c2.profile = .Release
+    assert profile_name(c2.profile) == "release"
+    assert c2.target_cache_dir() == "games/demo/.hemora/build/targets/linux-x64/release"
+    assert build_key(c2, "src1", "blood 0.0.28", "tc1") != k1
+    let win = BuildConfig.new("games/demo", "demo", "demo.main").with_target("windows-x64")
+    assert win.binary_path().ends_with("demo.exe")
+    assert win.package_path().ends_with(".zip")
+    let web = BuildConfig.new("games/demo", "demo", "demo.main").with_target("web-browser")
+    let wf = compiler_flags(web)
+    assert wf.contains("cdylib") && wf.contains("wasm32-unknown-unknown")
+    let bad = BuildConfig.new("games/demo", "demo", "demo.main").with_target("ps5")
+    assert bad.validate() is .Some(_)
+    let bad2 = BuildConfig.new("games/demo", "demo", "demo.main").with_target("nope")
+    assert bad2.validate() is .Some(_)
+}

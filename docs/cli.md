@@ -57,25 +57,129 @@ Scaffolds a game project inside the engine checkout and registers it in the root
 - `assets/patrol.json` — starter Node Code graph
 - `shaders/` — copied engine WGSL entry shaders (`sprite.wgsl`, `mesh.wgsl`,
   `common.wgsl`) when present
+- `.gitignore` — ignores Hemora build output and caches (`/out/`, `.hemora/`,
+  `.blood/`) plus local tooling/OS files (`.amp/`, `.DS_Store`, `Thumbs.db`, swap
+  files)
+
+It also initializes a Git repository in the new project (`git init -q`), so 2D and 3D
+projects start ready for version control. Git initialization is best-effort: if `git`
+is unavailable or fails, the project still scaffolds with `.gitignore` and the output
+reports `git_initialized: false`.
 
 Options: `--name NAME` (sanitized to a Blood identifier), `--template 2d|3d`.
-Exit `1` if the directory already contains a project or is non-empty.
+JSON/TSV output includes `git_initialized` and `gitignore` fields. Exit `1` if the
+directory already contains a project or is non-empty.
+
+### `targets`
+
+```sh
+./out/hemora_cli targets [--json|--tsv]
+```
+
+Lists the cross-platform target registry: id, display name, OS, architecture, ABI,
+target triple, toolchain requirement, support status, verified flag, buildable flag,
+package format, graphics backends, description, requirement, and notes. Blocked
+targets (consoles, Meta Quest, PC VR/OpenXR) are listed with honest statuses and are
+rejected by `build`/`toolchain check`.
+
+### `toolchain`
+
+```sh
+./out/hemora_cli toolchain check [--target ID] [--json|--tsv]
+```
+
+Validates the host compiler (`blood`, `clang`, `ld.lld`) and target-specific
+requirements: `wasm-ld`/`clang --print-targets` for web targets, ARM64 sysroot,
+Windows SDK/MSVC libraries, Apple SDK, Android NDK, and blocked XR/console
+integration. Defaults to the host target (`HEMORA_HOST_TARGET` overrides). Reports
+`checks: [{name, ok, detail, hint, required}]` and `missing`; exit `1` when a
+required check fails. Never silently uses an incompatible toolchain.
 
 ### `build`
 
 ```sh
+# Asset-only incremental build (legacy behavior, preserved)
 ./out/hemora_cli build [root] [--cache-dir DIR] [--force] [--json]
+
+# Cross-platform target build
+./out/hemora_cli build [root] --target linux-x64 [--release|--debug|--profile P]
+                       [--out DIR] [--cache-dir DIR] [--jobs N] [--force] [--lto]
+                       [--no-package] [--dry-run] [--watch [--watch-runs N]]
+                       [--entry ENTRY] [--name NAME] [--json|--tsv]
 ```
 
-Runs the live incremental compiler over the project's graph JSON (`assets/patrol.json`,
-`assets/graph.json`, or `examples/demo/assets/patrol.json`), WGSL entry shaders in
-`shaders/`, and PNG/OBJ assets in `assets/`, `examples/demo/assets/`, and
-`examples/editor/assets/`. The persistent cache defaults to the manifest's `cache_dir`
-or `<root>/.hemora/cache`.
-
+Without target-related flags, `build` keeps the original live incremental compiler
+over graph JSON (`assets/patrol.json`, `assets/graph.json`, or
+`examples/demo/assets/patrol.json`), WGSL entry shaders in `shaders/`, and PNG/OBJ
+assets in `assets/`, `examples/demo/assets/`, and `examples/editor/assets/`. The
+persistent cache defaults to the manifest's `cache_dir` or `<root>/.hemora/cache`.
 JSON fields: `root`, `cache_dir`, `force`, `targets`, `compiled`, `skipped`, `failed`,
-`cache_hits`, `errors: [{target, error}]`, `keys`. TSV: `field/value` rows plus
-`error.<target>` rows. Exit `1` if any target failed.
+`cache_hits`, `errors: [{target, error}]`, `keys`.
+
+With `--target` (or `--release`/`--debug`/`--jobs`/`--out`/etc.), `build` runs the
+cross-platform orchestrator: validate → toolchain → assets → native compile →
+package. Defaults: target = host, profile = `debug`, output =
+`<root>/out/build/<target>/<profile>/`, cache = manifest `cache_dir` or
+`<root>/.hemora/build`. Flags:
+
+- `--release` / `--debug` / `--profile debug|release`: debug passes `--dev`; release
+  passes `--release --opt 3` (add `--lto` for `--lto full`).
+- `--jobs N` (1..32, default 4): parallel asset shards.
+- `--force`: ignore cached native/asset artifacts.
+- `--no-package`: skip packaging; `--package` restores the default.
+- `--dry-run`: validate/plan commands and package paths without writing outputs.
+- `--watch` / `--watch-runs N`: poll input fingerprints (sources, assets, recorded
+  shader includes, config) and rebuild on change; `--watch-runs` stops after N builds.
+- `--entry` / `--name`: override `hemora.json`/`package.blood` metadata.
+
+Target build JSON adds `target`, `profile`, `entry`, `name`, `root`, `cache_dir`,
+`binary`, `package`, `package_dir`, `package_bytes`, `cache_key`, `source_hash`,
+`source_files`, `native_cache_hit`, `targets` (asset count), `compiled`/`skipped`/
+`failed`/`cache_hits` (asset counts), `asset_*` aliases, `duration_ms`,
+`planned_command`, `planned_package`, `phases: [{name, ok, duration_ms, detail,
+command}]`, `errors`, `warnings`, `dry_run`, and `cancelled`. Exit `1` if any phase
+fails.
+
+Packages: Linux/macOS deterministic `.tar` (`bin/<name>`, `assets/`, `shaders/`,
+`hemora-build.json`); Windows deterministic stored `.zip`; `web-wasm`/`web-browser`
+web bundle directory plus `.zip` (WASM module, generated Node WASI `run.mjs` or
+browser `loader.js`, `index.html`, manifest); Android staging directory (APK
+assembly/signing not implemented). See [docs/build-system.md](build-system.md).
+
+### `deploy`
+
+```sh
+./out/hemora_cli deploy [root] --target linux-x64 [--release|--debug] [--out DIR]
+                        [--cache-dir DIR] [--dry-run] [--json|--tsv]
+```
+
+Builds the target with packaging enabled and copies the package (and web directory
+when present) to `<out>/deploy/<target>/<profile>/`. `--dry-run` reports the planned
+build/deploy paths without running. Android deploy requires a signed APK; because APK
+assembly/signing is not implemented, it fails with an explicit message rather than
+installing staged files.
+
+### `clean`
+
+```sh
+./out/hemora_cli clean [root] [--target ID] [--cache-dir DIR] [--out DIR]
+                       [--all] [--dry-run] [--json]
+```
+
+Removes the target's cache (`<cache>/targets/<target>`) and output
+(`<out>/<target>`), or the whole cache and output directories with `--all`. Reports
+the paths it removed (or would remove with `--dry-run`).
+
+### `cache`
+
+```sh
+./out/hemora_cli cache stats [--cache-dir DIR] [--json|--tsv]
+./out/hemora_cli cache clear [--cache-dir DIR] [--json|--tsv]
+```
+
+`cache stats` scans the cache for native/asset entry counts, files, bytes, target
+list, aggregate builds, native hits/misses, asset compiled/skipped/failed, hit rate,
+and last/total durations. `cache clear` removes the cache directory.
 
 ### `run`
 
@@ -105,11 +209,28 @@ fails.
 
 `install` builds the requested engine binary with `blood build` in the engine checkout.
 `editor` launches `out/hemora_editor` (or `HEMORA_EDITOR`), building it first if missing
-or when `--build` is passed. `open [project]` does the same and, when the project has a
-`hemora.json` with a `graph`, passes `--graph <project>/<graph>` to the editor so the
-project's graph is opened instead of the default `examples/demo/assets/patrol.json`.
-Editor flags can be passed after `--`; `--dry-run` reports the resolved command without
-executing it, and `--json`/`--tsv` capture output with exit details.
+or when `--build` is passed. `open [project]` does the same and, for a project outside
+the engine checkout, passes `--project <project>` so the editor can build that project
+from its build UI; when the project has a `hemora.json` with a `graph`, it also passes
+`--graph <project>/<graph>` so the project's graph is opened instead of the default
+`examples/demo/assets/patrol.json`.
+
+The editor toolbar exposes a **Build** button, a target picker listing all 16 registry
+targets (blocked targets are visible but disabled), a **Debug/Release** profile toggle,
+a compact status, and a **Toolchain** button that opens a diagnostics panel with each
+required/optional toolchain check, details, and wrapped setup hints (with Refresh,
+Close, and automatic refresh when the selected target changes). A floating card in the
+Viewport shows the six build phases and live progress; while a build runs, the Build
+button becomes **Cancel** and the card footer shows a **Cancel** button that requests
+cooperative cancellation (an in-flight `blood` child process finishes before the build
+reports cancelled). Editor launch flags include
+`--project DIR`, `--build-target ID`, `--build` (start a build immediately; headless
+builds run synchronously), `--show-toolchain` (open the diagnostics panel at startup),
+`--graph PATH`, `--cache-dir DIR`, `--play`, `--play2d`, `--no-live`, `--frames N`,
+`--headless`, `--selftest`, and `--pack-graph IN OUT`. Editor flags can be passed after
+`--`; `--dry-run` reports the resolved command (including forwarded
+`--project`/`--graph`) without executing it, and `--json`/`--tsv` capture output with
+exit details.
 
 ### `completions`
 
@@ -162,6 +283,13 @@ manifest layout.
 
 ```sh
 ./out/hemora_cli build --json
+./out/hemora_cli targets --json
+./out/hemora_cli toolchain check --target linux-x64 --json
+./out/hemora_cli build games/mygame --target linux-x64 --release --json
+./out/hemora_cli build games/mygame --target web-wasm --json
+./out/hemora_cli deploy games/mygame --target linux-x64 --json
+./out/hemora_cli cache stats --json
+./out/hemora_cli clean games/mygame --target linux-x64 --json
 ./out/hemora_cli deps --changed shaders/common.wgsl --json
 ./out/hemora_cli shader shaders/sprite.wgsl --json
 ./out/hemora_cli graph validate examples/demo/assets/patrol.json --json
@@ -237,8 +365,10 @@ blood test hemora.cli
 The CLI tests cover argument/format parsing, JSON/TSV escaping, module metadata and
 `package.blood` rendering, project manifest/workspace registration round-trips, and shell
 completion scripts. The integration test builds `out/hemora_cli`, then exercises
+`targets`, `toolchain check` (host + blocked + missing-SDK), Linux/Web target builds,
+parallel asset caching, cache stats, watch `--watch-runs`, `clean`, and `deploy`, plus
 `version`, `modules list`, `completions` (including PowerShell), `shader`,
 `graph validate/pack`, incremental `build` + `deps`, `doctor`, `new`, `modules add`,
 `run` (JSON/text capture and a failing child), `editor` (built and launched with
-`--selftest` in JSON and text modes), and `open` (project graph launch plus
+`--selftest` in JSON and text modes), and `open` (project graph/project launch plus
 `--dry-run`) with structured output and exit-code assertions.

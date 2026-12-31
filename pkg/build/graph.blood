@@ -1,0 +1,505 @@
+namespace hemora.build
+
+/// One package discovered from workspace.blood + package.blood.
+pub struct PackageInfo {
+    pub name: str,
+    pub folder: str,
+    pub entry: str,
+    pub deps: Vec<str>,
+}
+
+/// Workspace package dependency graph.
+pub struct PackageGraph {
+    pub packages: Vec<PackageInfo>,
+}
+
+/// A content-hashed set of source files.
+pub struct SourceTree {
+    pub files: Vec<str>,
+    pub hash: str,
+    pub bytes: u64,
+}
+
+/// One node in the build dependency graph.
+pub struct BuildNode {
+    pub id: str,
+    pub kind: str,
+    pub inputs: Vec<str>,
+    pub deps: Vec<str>,
+}
+
+/// Dependency graph of assets, native compilation, and packaging for one build.
+pub struct BuildGraph {
+    pub nodes: Vec<BuildNode>,
+}
+
+pub struct TopoResult {
+    pub ok: bool,
+    pub order: Vec<str>,
+    pub error: str,
+}
+
+pub fn str_less(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb { return ca < cb }
+    }
+    a.len() < b.len()
+}
+
+pub fn sort_strings(mut items: Vec<str>) {
+    // Deterministic insertion sort; file counts are small enough and this avoids
+    // relying on any ordering from the filesystem.
+    let i: u64 = 1u64
+    while i < items.len() {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && str_less(key, items[j - 1u64]) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+fn clone_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+fn contains_str(items: Vec<str>, value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value { return true }
+    }
+    false
+}
+
+fn quoted_after(text: str, key: str) -> str {
+    let at = text.find(key) ?? return ""
+    let q1 = text.find_from("\"", at + key.len()) ?? return ""
+    let q2 = text.find_from("\"", q1 + 1u64) ?? return ""
+    if q2 <= q1 + 1u64 { return "" }
+    text[q1 + 1u64..q2].clone()
+}
+
+fn quoted_strings(text: str, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < end {
+        let q1 = text.find_from("\"", i) ?? return out
+        if q1 >= end { return out }
+        let q2 = text.find_from("\"", q1 + 1u64) ?? return out
+        if q2 >= end { return out }
+        if q2 > q1 + 1u64 { out.push(text[q1 + 1u64..q2].clone()) }
+        i = q2 + 1u64
+    }
+    out
+}
+
+/// Parses the `name:` field of a package.blood manifest.
+pub fn parse_package_name(text: str) -> str {
+    quoted_after(text, "name:")
+}
+
+pub fn parse_package_entry(text: str) -> str {
+    quoted_after(text, "entry:")
+}
+
+/// Parses every `Dep { name: "..." }` in a package.blood manifest.
+pub fn parse_package_deps(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        let found = text.find_from("Dep", i) ?? break
+        // Require a word boundary after Dep so identifiers like "Dependency" don't match.
+        let after = found + 3u64
+        if after < text.len() {
+            let c = text.byte(after)
+            let boundary = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 123u8
+            if !boundary {
+                i = after
+                continue
+            }
+        }
+        let brace = text.find_from("{", after) ?? break
+        let close = text.find_from("}", brace + 1u64) ?? break
+        let name = quoted_after(text[brace..close].clone(), "name:")
+        if name.len() > 0u64 && !contains_str(out, name) {
+            out.push(name)
+        }
+        i = close + 1u64
+    }
+    out
+}
+
+/// Parses the `members: [ ... ]` list from workspace.blood.
+pub fn parse_workspace_members(text: str) -> Vec<str> {
+    let members_at = text.find("members:") ?? return []
+    let open = text.find_from("[", members_at) ?? return []
+    let close = text.find_from("]", open + 1u64) ?? return []
+    quoted_strings(text, open + 1u64, close)
+}
+
+/// Loads all workspace member packages and their dependency lists.
+pub fn load_package_graph(engine_root: str) -> PackageGraph needs { std.sys.Fs } {
+    let out: Vec<PackageInfo> = []
+    let ws_path = hemora.live.join_path(engine_root, "workspace.blood")
+    let ws_text = std.sys.Fs.read_text(ws_path) catch {
+        std.sys.IoError { .. } => return PackageGraph { packages: out },
+        std.Malformed { .. } => return PackageGraph { packages: out },
+    }
+    let members = parse_workspace_members(ws_text)
+    for i in 0..members.len() {
+        let folder = hemora.live.join_path(engine_root, members[i])
+        let pkg_path = hemora.live.join_path(folder, "package.blood")
+        let text = std.sys.Fs.read_text(pkg_path) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let name = parse_package_name(text)
+        if name.len() == 0u64 { continue }
+        out.push(PackageInfo {
+            name,
+            folder,
+            entry: parse_package_entry(text),
+            deps: parse_package_deps(text),
+        })
+    }
+    PackageGraph { packages: out }
+}
+
+pub fn PackageGraph.find_name(g: PackageGraph, name: str) -> Option<PackageInfo> {
+    for i in 0..g.packages.len() {
+        if g.packages[i].name == name { return .Some(g.packages[i].clone()) }
+    }
+    .None
+}
+
+pub fn PackageGraph.find_entry(g: PackageGraph, entry: str) -> Option<PackageInfo> {
+    if entry.len() == 0u64 { return .None }
+    for i in 0..g.packages.len() {
+        if g.packages[i].entry == entry { return .Some(g.packages[i].clone()) }
+    }
+    .None
+}
+
+/// Transitive workspace package closure of `root_name` (includes `root_name`).
+pub fn transitive_closure(g: PackageGraph, root_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if root_name.len() == 0u64 { return out }
+    out.push(root_name.clone())
+    let i: u64 = 0u64
+    while i < out.len() {
+        let name = out[i].clone()
+        match g.find_name(name) {
+            .Some(p) => {
+                for d in 0..p.deps.len() {
+                    let dep = p.deps[d]
+                    if !contains_str(out, dep) && g.find_name(dep) is .Some(_) {
+                        out.push(dep.clone())
+                    }
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    sort_strings(mut out)
+    out
+}
+
+/// Finds the package being built: `<root>/package.blood` first, else the workspace
+/// package whose entry matches `entry`.
+pub fn root_package(g: PackageGraph, root: str, entry: str) -> Option<PackageInfo> needs { std.sys.Fs } {
+    let local = hemora.live.join_path(root, "package.blood")
+    let text = std.sys.Fs.read_text(local) catch {
+        std.sys.IoError { .. } => { return g.find_entry(entry) },
+        std.Malformed { .. } => { return g.find_entry(entry) },
+    }
+    if text.len() > 0u64 {
+        let name = parse_package_name(text)
+        if name.len() > 0u64 {
+            return .Some(PackageInfo {
+                name,
+                folder: root.clone(),
+                entry: parse_package_entry(text),
+                deps: parse_package_deps(text),
+            })
+        }
+    }
+    g.find_entry(entry)
+}
+
+fn skip_dir(name: str) -> bool {
+    name == ".git" || name == "out" || name == ".blood" || name == ".hemora" || name == "target" || name == "node_modules" || name == "assets" || name == "shaders"
+}
+
+fn source_ext(name: str) -> bool {
+    hemora.live.ends_with_str(name, ".blood") || hemora.live.ends_with_str(name, ".c") || hemora.live.ends_with_str(name, ".h") || hemora.live.ends_with_str(name, ".cc") || hemora.live.ends_with_str(name, ".cpp")
+}
+
+fn collect_source_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let path = hemora.live.join_path(dir, e.name)
+        if e.kind is .Dir {
+            if !skip_dir(e.name) {
+                collect_source_files(path, mut out)
+            }
+        } else if e.kind is .File && source_ext(e.name) {
+            if !contains_str(out, path) { out.push(path) }
+        }
+    }
+}
+
+/// Discovers the Blood/C source files that can affect the native binary of a project:
+/// the project's own package plus its transitive workspace dependencies, and the root
+/// workspace/package lock files.
+pub fn source_files_for(g: PackageGraph, engine_root: str, root: str, entry: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    match root_package(g, root, entry) {
+        .Some(p) => {
+            let closure = transitive_closure(g, p.name)
+            let added_any = false
+            for i in 0..closure.len() {
+                match g.find_name(closure[i]) {
+                    .Some(dep) => {
+                        collect_source_files(dep.folder, mut out)
+                        added_any = true
+                    },
+                    .None => {},
+                }
+            }
+            if !added_any {
+                collect_source_files(p.folder, mut out)
+            }
+            if p.folder != root && !contains_str(out, p.folder) {
+                collect_source_files(p.folder, mut out)
+            }
+        },
+        .None => {
+            collect_source_files(root, mut out)
+        },
+    }
+    let ws = hemora.live.join_path(engine_root, "workspace.blood")
+    if std.sys.Fs.exists(ws) catch { std.sys.IoError { .. } => false } {
+        out.push(ws)
+    }
+    let lock = hemora.live.join_path(engine_root, "package.lock")
+    if std.sys.Fs.exists(lock) catch { std.sys.IoError { .. } => false } {
+        out.push(lock)
+    }
+    // Deduplicate and sort for a stable tree hash.
+    let unique: Vec<str> = []
+    for i in 0..out.len() {
+        if !contains_str(unique, out[i]) { unique.push(out[i].clone()) }
+    }
+    sort_strings(mut unique)
+    unique
+}
+
+/// Content-hashes a source file list (sorted paths + per-file BLAKE3 hashes).
+pub fn hash_source_tree(files: Vec<str>) -> SourceTree needs { std.sys.Fs } {
+    let sorted = clone_vec(files)
+    sort_strings(mut sorted)
+    let b = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    for i in 0..sorted.len() {
+        let path = sorted[i]
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => {
+                b.push_str("missing:${path}\n")
+                continue
+            },
+        }
+        total += bytes.len()
+        let h = hemora.live.content_hash(bytes.view_of())
+        b.push_str("${path}:${h}\n")
+    }
+    let hash = hemora.live.content_hash(b.view_of())
+    SourceTree { files: sorted, hash, bytes: total }
+}
+
+/// Builds the dependency graph for a project: asset nodes, one native compile node, and
+/// one package node that depends on the binary and every asset.
+pub fn build_project_graph(config: BuildConfig, assets: Vec<hemora.live.BuildTarget>, source_files: Vec<str>) -> BuildGraph {
+    let nodes: Vec<BuildNode> = []
+    let asset_ids: Vec<str> = []
+    for i in 0..assets.len() {
+        let a = assets[i]
+        let id = "asset:${a.kind}:${a.path}"
+        let inputs: Vec<str> = []
+        inputs.push(a.path.clone())
+        nodes.push(BuildNode { id: id.clone(), kind: "asset", inputs, deps: [] })
+        asset_ids.push(id)
+    }
+    let native_id = "native:${config.entry}"
+    nodes.push(BuildNode {
+        id: native_id.clone(),
+        kind: "compile",
+        inputs: clone_vec(source_files),
+        deps: [],
+    })
+    let package_id = "package:${config.name}"
+    let package_deps: Vec<str> = []
+    package_deps.push(native_id)
+    for i in 0..asset_ids.len() { package_deps.push(asset_ids[i].clone()) }
+    nodes.push(BuildNode {
+        id: package_id,
+        kind: "package",
+        inputs: [],
+        deps: package_deps,
+    })
+    BuildGraph { nodes }
+}
+
+pub fn BuildGraph.topo_order(g: BuildGraph) -> TopoResult {
+    let n = g.nodes.len()
+    let ids: Vec<str> = []
+    for i in 0..n { ids.push(g.nodes[i].id.clone()) }
+    let indeg: Vec<u64> = Vec.filled(n, 0u64)
+    let processed: Vec<bool> = Vec.filled(n, false)
+    // Build an id -> index map using linear lookup (graphs are small and deterministic).
+    let i: u64 = 0u64
+    while i < n {
+        let deps = g.nodes[i].deps
+        for d in 0..deps.len() {
+            for k in 0..n {
+                if ids[k] == deps[d] { indeg[i] += 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    let order: Vec<str> = []
+    let done: u64 = 0u64
+    while done < n {
+        // Pick the lexicographically smallest ready node.
+        let pick: i64 = -1i64
+        for k in 0..n {
+            if processed[k] || indeg[k] != 0u64 { continue }
+            if pick < 0i64 || str_less(ids[k], ids[pick.to_u64()]) {
+                pick = k.to_i64()
+            }
+        }
+        if pick < 0i64 {
+            return TopoResult { ok: false, order, error: "dependency cycle detected in build graph" }
+        }
+        let p = pick.to_u64()
+        processed[p] = true
+        order.push(ids[p].clone())
+        done += 1u64
+        // Remove p from dependents' in-degrees.
+        for k in 0..n {
+            let deps = g.nodes[k].deps
+            for d in 0..deps.len() {
+                if deps[d] == ids[p] { indeg[k] -= 1u64 }
+            }
+        }
+    }
+    TopoResult { ok: true, order, error: "" }
+}
+
+/// Nodes whose inputs include `changed`, plus every node that transitively depends on one.
+pub fn BuildGraph.affected(g: BuildGraph, changed: str) -> Vec<str> {
+    let n = g.nodes.len()
+    let hit: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let inputs = g.nodes[i].inputs
+        for k in 0..inputs.len() {
+            if inputs[k] == changed { hit[i] = true }
+        }
+    }
+    let changed_any = true
+    while changed_any {
+        changed_any = false
+        for i in 0..n {
+            if hit[i] { continue }
+            let deps = g.nodes[i].deps
+            for d in 0..deps.len() {
+                for k in 0..n {
+                    if g.nodes[k].id == deps[d] && hit[k] {
+                        hit[i] = true
+                        changed_any = true
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..n {
+        if hit[i] { out.push(g.nodes[i].id.clone()) }
+    }
+    sort_strings(mut out)
+    out
+}
+
+/// Content hash of every input file in the graph plus the build configuration fields
+/// that affect outputs. Used by watch mode to detect any relevant change.
+pub fn BuildGraph.fingerprint(g: BuildGraph, config: BuildConfig) -> str needs { std.sys.Fs } {
+    let inputs: Vec<str> = []
+    for i in 0..g.nodes.len() {
+        let node_inputs = g.nodes[i].inputs
+        for k in 0..node_inputs.len() {
+            if !contains_str(inputs, node_inputs[k]) { inputs.push(node_inputs[k].clone()) }
+        }
+    }
+    sort_strings(mut inputs)
+    let b = std.bytes.Bytes.new()
+    b.push_str("${BUILD_SYSTEM_VERSION}\n${config.canonical_target_id()}\n${profile_name(config.profile)}\n${config.entry}\n${config.name}\n${if config.lto { "lto" } else { "no-lto" }}\n")
+    for i in 0..inputs.len() {
+        let path = inputs[i]
+        let h = hemora.live.hash_file(path) ?? "missing"
+        b.push_str("${path}:${h}\n")
+    }
+    hemora.live.content_hash(b.view_of())
+}
+
+test "package graph parses deps, computes closure, and hashes source trees" {
+    provide { std.sys.Host } {
+        let pkg_text = "Package {\n    name: \"my_game\"\n    entry: \"my_game.main\"\n    caps: [.Stdio]\n    deps: [\n        Dep { name: \"math\", source: .Blood },\n        Dep { name: \"hemora.core\" },\n        Dep { name: \"hemora.script\" },\n    ]\n}\n"
+        assert parse_package_name(pkg_text) == "my_game"
+        assert parse_package_entry(pkg_text) == "my_game.main"
+        let deps = parse_package_deps(pkg_text)
+        assert deps.len() == 3u64 && deps[0] == "math" && deps[1] == "hemora.core" && deps[2] == "hemora.script"
+        let members = parse_workspace_members("Workspace {\n    members: [\"pkg/core\", \"pkg/build\", \"examples/demo\"]\n}\n")
+        assert members.len() == 3u64 && members[1] == "pkg/build"
+        let g = load_package_graph(".")
+        assert g.find_name("hemora.core") is .Some(_)
+        assert g.find_name("hemora.demo") is .Some(_)
+        let closure = transitive_closure(g, "hemora.demo")
+        assert closure.contains("hemora.core") && closure.contains("hemora.gpu") && closure.contains("hemora.live")
+        assert !closure.contains("hemora.editor")
+        // Source discovery excludes unrelated packages such as hemora.editor for the CLI.
+        let cli_files = source_files_for(g, ".", "pkg/cli", "hemora.cli.main")
+        let has_cli = false
+        let has_editor = false
+        for i in 0..cli_files.len() {
+            if cli_files[i].contains("pkg/cli/main.blood") { has_cli = true }
+            if cli_files[i].contains("pkg/editor/") { has_editor = true }
+        }
+        assert has_cli && !has_editor
+        let t1 = hash_source_tree(cli_files)
+        assert t1.hash.len() == 64u64 && t1.files.len() > 0u64
+        // Graph ordering and affected closure.
+        let cfg = BuildConfig.new("pkg/cli", "cli", "hemora.cli.main").with_target("linux-x64")
+        let assets: Vec<hemora.live.BuildTarget> = []
+        let graph = build_project_graph(cfg, assets, t1.files)
+        let topo = graph.topo_order()
+        assert topo.ok && topo.order.len() == 2u64 && topo.order[0] == "native:hemora.cli.main" && topo.order[1] == "package:cli"
+        let aff = graph.affected("pkg/cli/main.blood")
+        assert aff.len() == 2u64 && aff[0] == "native:hemora.cli.main"
+        // Cycle detection.
+        let cyc = BuildGraph { nodes: [
+            BuildNode { id: "a", kind: "x", inputs: [], deps: ["b"] },
+            BuildNode { id: "b", kind: "x", inputs: [], deps: ["a"] },
+        ] }
+        assert !cyc.topo_order().ok
+    }
+}

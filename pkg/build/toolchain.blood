@@ -1,0 +1,297 @@
+namespace hemora.build
+
+/// One toolchain requirement check. `required` false means informational (the build can
+/// proceed without it); `hint` is actionable setup guidance when `ok` is false.
+pub struct ToolchainCheck {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+    pub hint: str,
+    pub required: bool,
+}
+
+/// Result of validating the toolchain for one target. Never silently accepts an
+/// incompatible toolchain: `ok` is false when any required check fails.
+pub struct ToolchainReport {
+    pub target: str,
+    pub ok: bool,
+    pub checks: Vec<ToolchainCheck>,
+    pub missing: Vec<str>,
+}
+
+priv struct Probe {
+    pub ran: bool,
+    pub ok: bool,
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv fn exit_code(e: std.sys.Exit) -> i32 {
+    match e {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => 1i32,
+    }
+}
+
+priv fn run_probe(program: str, args: Vec<str>) -> Probe needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            return Probe { ran: true, ok: false, code: 1i32, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+        },
+        std.sys.IoError { .. } => {
+            return Probe { ran: false, ok: false, code: 127i32, stdout: "", stderr: "" }
+        },
+    }
+    Probe { ran: true, ok: true, code: 0i32, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+priv fn first_line(text: str) -> str {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.len() > 0u64 { return l.clone() }
+    }
+    ""
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 { return false }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn check(name: str, ok: bool, detail: str, hint: str, required: bool) -> ToolchainCheck {
+    ToolchainCheck { name: name.clone(), ok, detail: detail.clone(), hint: hint.clone(), required }
+}
+
+/// Shared checks required for every build: the Blood compiler, Clang, and LLD.
+fn base_checks() -> Vec<ToolchainCheck> needs { std.sys.Env, std.sys.Process } {
+    let out: Vec<ToolchainCheck> = []
+    let blood = run_probe("blood", ["--version"])
+    if blood.ok {
+        let ver = first_line(blood.stdout)
+        out.push(check("blood", true, ver, "", true))
+    } else {
+        out.push(check("blood", false, "blood not found on PATH", "Install Blood 0.0.28+ from https://blood-lang.org or set PATH to include the blood binary.", true))
+    }
+    let cc_override = env_or("BLOOD_CC", "")
+    let clang = run_probe("clang", ["--version"])
+    if clang.ok {
+        out.push(check("clang", true, first_line(clang.stdout), "", true))
+    } else if cc_override.len() > 0u64 {
+        out.push(check("clang", true, "BLOOD_CC=${cc_override}", "", true))
+    } else {
+        out.push(check("clang", false, "clang not found on PATH", "Install Clang 19+ (Debian/Ubuntu: apt-get install clang lld) or set BLOOD_CC=/path/to/clang.", true))
+    }
+    let lld = run_probe("ld.lld", ["--version"])
+    if lld.ok {
+        out.push(check("lld", true, first_line(lld.stdout), "", true))
+    } else {
+        out.push(check("lld", false, "ld.lld not found on PATH", "Install LLD (Debian/Ubuntu: apt-get install lld).", true))
+    }
+    out
+}
+
+priv fn wasm_checks() -> Vec<ToolchainCheck> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let out: Vec<ToolchainCheck> = []
+    let wasm_ld_env = env_or("BLOOD_WASM_LD", "")
+    let wasm_ld = if wasm_ld_env.len() > 0u64 {
+        let p = run_probe(wasm_ld_env, ["--version"])
+        if p.ok {
+            check("wasm-ld", true, first_line(p.stdout), "", true)
+        } else if dir_exists(wasm_ld_env) {
+            check("wasm-ld", true, wasm_ld_env, "", true)
+        } else {
+            check("wasm-ld", false, "BLOOD_WASM_LD=${wasm_ld_env} is not runnable", "Point BLOOD_WASM_LD at wasm-ld from LLVM/Clang 19+ or install lld.", true)
+        }
+    } else {
+        let p = run_probe("wasm-ld", ["--version"])
+        if p.ok {
+            check("wasm-ld", true, first_line(p.stdout), "", true)
+        } else {
+            check("wasm-ld", false, "wasm-ld not found on PATH", "Install lld (provides wasm-ld) and/or set BLOOD_WASM_LD=/path/to/wasm-ld.", true)
+        }
+    }
+    out.push(wasm_ld)
+    let targets = run_probe("clang", ["--print-targets"])
+    if targets.ok && targets.stdout.contains("wasm32") {
+        out.push(check("clang-wasm32", true, "clang reports the wasm32 backend", "", true))
+    } else {
+        out.push(check("clang-wasm32", false, "clang does not report a wasm32 backend", "Install an LLVM/Clang build with the WebAssembly backend (Clang 19+ packages include it) or set BLOOD_CC to one.", true))
+    }
+    out
+}
+
+/// Validates the toolchain and SDK required to build `target`.
+pub fn detect_toolchain(target: TargetPlatform) -> ToolchainReport needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let checks: Vec<ToolchainCheck> = []
+    if !is_buildable(target) {
+        checks.push(check("target-status", false, "${status_name(target.status)}: ${target.notes}", "${target.requirement}", true))
+        let missing: Vec<str> = []
+        missing.push("target-status: ${target.notes}")
+        return ToolchainReport { target: target.id.clone(), ok: false, checks, missing }
+    }
+    checks = base_checks()
+    if target.id == "linux-x64" {
+        let host = run_probe("uname", ["-m"])
+        if host.ok {
+            let m = host.stdout.trim()
+            let ok = m == "x86_64" || m == "amd64"
+            checks.push(check("host-arch", ok, m, "linux-x64 must be built on an x86_64 host (use a Linux x86_64 machine or container).", true))
+        }
+    } else if target.id == "linux-arm64" {
+        let sysroot = env_or("HEMORA_SYSROOT_ARM64", "")
+        let cc = env_or("BLOOD_CC", "")
+        let cross_gcc = run_probe("aarch64-linux-gnu-gcc", ["--version"])
+        let has_sysroot = dir_exists(sysroot) || dir_exists("/usr/aarch64-linux-gnu") || dir_exists("/usr/aarch64-linux-gnu/lib")
+        if cc.len() > 0u64 && dir_exists(cc) {
+            checks.push(check("arm64-sysroot", true, "BLOOD_CC wrapper ${cc}", "", true))
+        } else if cross_gcc.ok && has_sysroot {
+            checks.push(check("arm64-sysroot", true, "aarch64-linux-gnu-gcc + sysroot", "", true))
+        } else {
+            checks.push(check("arm64-sysroot", false, "no aarch64 glibc sysroot found", "Install gcc-aarch64-linux-gnu + arm64 libc (Debian/Ubuntu: dpkg --add-architecture arm64 && apt-get install gcc-aarch64-linux-gnu libc6-dev:arm64) or create a clang wrapper with --sysroot and set BLOOD_CC.", true))
+        }
+    } else if target.id == "windows-x64" || target.id == "windows-arm64" {
+        let sdk = env_or("HEMORA_WINDOWS_SDK", "")
+        let cc = env_or("BLOOD_CC", "")
+        let xwin = env_or("XWIN_CACHE_DIR", "")
+        let home = env_or("HOME", "")
+        let xwin_default = if home.len() > 0u64 { "${home}/.cache/xwin" } else { "" }
+        let has_xwin = dir_exists(xwin) || dir_exists(xwin_default)
+        if sdk.len() > 0u64 && dir_exists(sdk) {
+            checks.push(check("windows-sdk", true, "HEMORA_WINDOWS_SDK=${sdk}", "", true))
+        } else if cc.len() > 0u64 && dir_exists(cc) {
+            checks.push(check("windows-sdk", true, "BLOOD_CC wrapper ${cc}", "", true))
+        } else if has_xwin {
+            checks.push(check("windows-sdk", true, "xwin cache found", "", true))
+        } else {
+            checks.push(check("windows-sdk", false, "MSVC CRT / Windows SDK libraries not found", "Build on Windows with Visual Studio Build Tools, or on Linux/macOS download the SDK with xwin and point BLOOD_CC at a clang wrapper with -imsvc/-L to the xwin CRT/SDK, or set HEMORA_WINDOWS_SDK to an SDK directory.", true))
+        }
+    } else if target.id == "macos-arm64" || target.id == "macos-x64" {
+        let sdk = env_or("HEMORA_MACOS_SDK", "")
+        let xcrun = run_probe("xcrun", ["--sdk", "macosx", "--show-sdk-path"])
+        if sdk.len() > 0u64 && dir_exists(sdk) {
+            checks.push(check("apple-sdk", true, "HEMORA_MACOS_SDK=${sdk}", "", true))
+        } else if xcrun.ok && xcrun.stdout.trim().len() > 0u64 {
+            checks.push(check("apple-sdk", true, xcrun.stdout.trim(), "", true))
+        } else {
+            checks.push(check("apple-sdk", false, "macOS SDK not available on this host", "Build macOS targets on a Mac with Xcode command line tools (xcode-select --install); Apple SDKs cannot be redistributed.", true))
+        }
+    } else if target.id == "android-arm64" || target.id == "android-x64" {
+        let ndk_home = env_or("ANDROID_NDK_HOME", "")
+        let ndk = if ndk_home.len() > 0u64 { ndk_home.clone() } else { env_or("ANDROID_NDK", "") }
+        let android_home = env_or("ANDROID_HOME", "")
+        let mut_found = false
+        let mut_detail = "ANDROID_NDK_HOME/ANDROID_NDK/ANDROID_HOME not set"
+        if ndk.len() > 0u64 {
+            let sysroot = "${ndk}/sysroot/usr/include"
+            if dir_exists(ndk) && dir_exists(sysroot) {
+                mut_found = true
+                mut_detail = "NDK at ${ndk}"
+            } else {
+                mut_detail = "NDK path ${ndk} is missing sysroot/usr/include"
+            }
+        } else if android_home.len() > 0u64 && dir_exists(android_home) {
+            // Standard SDK layout: $ANDROID_HOME/ndk/<version>/...
+            let entries = std.sys.Fs.list("${android_home}/ndk") catch {
+                std.sys.IoError { .. } => [],
+            }
+            for i in 0..entries.len() {
+                let e = entries[i]
+                if e.kind is .Dir {
+                    let candidate = "${android_home}/ndk/${e.name}"
+                    if dir_exists("${candidate}/sysroot/usr/include") {
+                        mut_found = true
+                        mut_detail = "NDK at ${candidate}"
+                        break
+                    }
+                }
+            }
+            if !mut_found { mut_detail = "no NDK under ${android_home}/ndk" }
+        }
+        if mut_found {
+            checks.push(check("android-ndk", true, mut_detail, "", true))
+        } else {
+            checks.push(check("android-ndk", false, mut_detail, "Install Android NDK r25+ (API 28+) via Android Studio SDK Manager or https://developer.android.com/ndk/downloads and set ANDROID_NDK_HOME to the NDK directory.", true))
+        }
+    } else if target.id == "web-wasm" || target.id == "web-browser" {
+        let w = wasm_checks()
+        for i in 0..w.len() { checks.push(w[i].clone()) }
+        if target.id == "web-browser" {
+            let browser_note = check("web-browser-exports", true, "requires at least one @export entry point (checked during compile)", "", false)
+            checks.push(browser_note)
+        }
+    } else if target.id == "pcvr-openxr" || target.id == "meta-quest" {
+        checks.push(check("openxr-integration", false, "OpenXR runtime/device integration is not implemented in Hemora", "An OpenXR loader + session/swapchain layer must be added to the engine before this target can build.", true))
+    } else if target.os is .Console {
+        checks.push(check("console-sdk", false, "console SDK integration is not implemented", "Authorized platform SDK access and a platform backend are required; see docs/build-system.md.", true))
+    }
+    let missing: Vec<str> = []
+    let mut_ok = true
+    for i in 0..checks.len() {
+        let c = checks[i]
+        if c.required && !c.ok {
+            mut_ok = false
+            missing.push("${c.name}: ${c.detail}")
+        }
+    }
+    ToolchainReport { target: target.id.clone(), ok: mut_ok, checks, missing }
+}
+
+/// Checks useful for `hemora doctor`: host compiler basics plus optional SDK detection.
+pub fn host_checks() -> Vec<ToolchainCheck> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let out = base_checks()
+    let w = wasm_checks()
+    for i in 0..w.len() { out.push(w[i].clone()) }
+    let ndk = env_or("ANDROID_NDK_HOME", "")
+    out.push(check("android-ndk", ndk.len() > 0u64 && dir_exists(ndk), if ndk.len() > 0u64 { ndk.clone() } else { "ANDROID_NDK_HOME not set" }, "Optional: install the Android NDK for android-arm64/android-x64.", false))
+    let sdk = env_or("HEMORA_WINDOWS_SDK", "")
+    out.push(check("windows-sdk", sdk.len() > 0u64 && dir_exists(sdk), if sdk.len() > 0u64 { sdk.clone() } else { "HEMORA_WINDOWS_SDK not set" }, "Optional: Windows SDK/MSVC libraries for windows-x64/windows-arm64 cross builds.", false))
+    out
+}
+
+/// Concatenated actionable hints for all missing required checks.
+pub fn missing_guidance(report: ToolchainReport) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..report.checks.len() {
+        let c = report.checks[i]
+        if c.required && !c.ok {
+            b.push_str("- ${c.name}: ${c.detail}")
+            if c.hint.len() > 0u64 { b.push_str(" (${c.hint})") }
+            b.push_byte(10u8)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(b)
+}
+
+test "toolchain detection reports the host toolchain and blocks gated targets" {
+    provide { std.sys.Host } {
+        let linux = find_target("linux-x64") ?? all_targets()[0].clone()
+        let r = detect_toolchain(linux)
+        assert r.target == "linux-x64"
+        assert r.ok
+        let blood_ok = for i in 0..r.checks.len() {
+            if r.checks[i].name == "blood" && r.checks[i].ok { break true }
+        } else {
+            false
+        }
+        assert blood_ok
+        let ps5 = find_target("ps5") ?? linux
+        let p = detect_toolchain(ps5)
+        assert !p.ok && p.missing.len() > 0u64
+        assert missing_guidance(p).contains("target-status")
+        let quest = find_target("meta-quest") ?? linux
+        assert !detect_toolchain(quest).ok
+    }
+}

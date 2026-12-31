@@ -1,0 +1,381 @@
+namespace hemora.build
+
+pub const BUILD_CACHE_SCHEMA: u32 = 1u32
+pub const BUILD_CACHE_VERSION: str = "hemora.build.cache/1"
+
+/// One cached native compilation. `key` is the full content-addressed build key
+/// (target + profile + flags + compiler + toolchain + source tree hash).
+@derive(std.Json)
+pub struct NativeCacheEntry {
+    pub key: str,
+    pub entry: str,
+    pub target: str,
+    pub profile: str,
+    pub source_hash: str,
+    pub output_hash: str,
+    pub artifact_path: str,
+    pub artifact_len: u64,
+    pub compiler_version: str,
+    pub toolchain_key: str,
+    pub input_count: u64,
+    pub flags: str,
+}
+
+/// Persistent native build cache, separated per target/profile by its file location.
+@derive(std.Json)
+pub struct NativeBuildCache {
+    pub schema: u32,
+    pub version: str,
+    pub entries: Vec<NativeCacheEntry>,
+}
+
+pub fn NativeBuildCache.new() -> NativeBuildCache {
+    NativeBuildCache { schema: BUILD_CACHE_SCHEMA, version: BUILD_CACHE_VERSION.clone(), entries: [] }
+}
+
+fn clone_native_entry(e: NativeCacheEntry) -> NativeCacheEntry {
+    NativeCacheEntry {
+        key: e.key.clone(),
+        entry: e.entry.clone(),
+        target: e.target.clone(),
+        profile: e.profile.clone(),
+        source_hash: e.source_hash.clone(),
+        output_hash: e.output_hash.clone(),
+        artifact_path: e.artifact_path.clone(),
+        artifact_len: e.artifact_len,
+        compiler_version: e.compiler_version.clone(),
+        toolchain_key: e.toolchain_key.clone(),
+        input_count: e.input_count,
+        flags: e.flags.clone(),
+    }
+}
+
+pub fn NativeBuildCache.load(path: str) -> NativeBuildCache needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return NativeBuildCache.new(),
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return NativeBuildCache.new(),
+    }
+    let cache = std.json.decode<NativeBuildCache>(text) catch {
+        std.json.Bad { .. } => return NativeBuildCache.new(),
+    }
+    if cache.schema != BUILD_CACHE_SCHEMA || cache.version != BUILD_CACHE_VERSION {
+        return NativeBuildCache.new()
+    }
+    cache
+}
+
+pub fn NativeBuildCache.save(c: NativeBuildCache, path: str) -> bool needs { std.sys.Fs } {
+    hemora.live.ensure_parent_dir(path)
+    let text = std.json.encode(c)
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let bytes = std.bytes.Bytes.into_vec(b)
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn NativeBuildCache.lookup(c: NativeBuildCache, key: str) -> Option<NativeCacheEntry> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key { return .Some(clone_native_entry(c.entries[i])) }
+    }
+    .None
+}
+
+/// Stores an entry, replacing the previous artifact for the same (entry, target, profile)
+/// so the cache holds one current native binary per build scope.
+pub fn NativeBuildCache.put(mut c: NativeBuildCache, entry: NativeCacheEntry) {
+    let kept: Vec<NativeCacheEntry> = []
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if e.key == entry.key { continue }
+        if e.entry == entry.entry && e.target == entry.target && e.profile == entry.profile { continue }
+        kept.push(clone_native_entry(e))
+    }
+    kept.push(clone_native_entry(entry))
+    c.entries = kept
+}
+
+/// True when the entry's artifact still exists and matches the recorded output hash.
+pub fn native_entry_valid(entry: NativeCacheEntry, key: str, toolchain_key: str) -> bool needs { std.sys.Fs } {
+    if entry.key != key { return false }
+    if entry.compiler_version.len() == 0u64 { return false }
+    if entry.toolchain_key != toolchain_key { return false }
+    let bytes = std.sys.Fs.read(entry.artifact_path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    hemora.live.content_hash(bytes.view_of()) == entry.output_hash
+}
+
+// ---- Persistent aggregate build statistics ----
+
+@derive(std.Json)
+pub struct BuildStats {
+    pub schema: u32,
+    pub builds: u64,
+    pub native_cache_hits: u64,
+    pub native_cache_misses: u64,
+    pub asset_compiled: u64,
+    pub asset_skipped: u64,
+    pub asset_failed: u64,
+    pub last_duration_ms: u64,
+    pub total_duration_ms: u64,
+}
+
+pub fn BuildStats.new() -> BuildStats {
+    BuildStats {
+        schema: BUILD_CACHE_SCHEMA,
+        builds: 0u64,
+        native_cache_hits: 0u64,
+        native_cache_misses: 0u64,
+        asset_compiled: 0u64,
+        asset_skipped: 0u64,
+        asset_failed: 0u64,
+        last_duration_ms: 0u64,
+        total_duration_ms: 0u64,
+    }
+}
+
+pub fn stats_path(cache_dir: str) -> str {
+    "${cache_dir}/stats.json"
+}
+
+pub fn BuildStats.load(path: str) -> BuildStats needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return BuildStats.new(),
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return BuildStats.new(),
+    }
+    let s = std.json.decode<BuildStats>(text) catch {
+        std.json.Bad { .. } => return BuildStats.new(),
+    }
+    if s.schema != BUILD_CACHE_SCHEMA { return BuildStats.new() }
+    s
+}
+
+pub fn BuildStats.save(s: BuildStats, path: str) -> bool needs { std.sys.Fs } {
+    hemora.live.ensure_parent_dir(path)
+    let text = std.json.encode(s)
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let bytes = std.bytes.Bytes.into_vec(b)
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Records one build in the aggregate stats file.
+pub fn record_build(
+    cache_dir: str,
+    native_hit: bool,
+    asset_compiled: u64,
+    asset_skipped: u64,
+    asset_failed: u64,
+    duration_ms: u64,
+) needs { std.sys.Fs } {
+    let path = stats_path(cache_dir)
+    let s = BuildStats.load(path)
+    s.builds += 1u64
+    if native_hit { s.native_cache_hits += 1u64 } else { s.native_cache_misses += 1u64 }
+    s.asset_compiled += asset_compiled
+    s.asset_skipped += asset_skipped
+    s.asset_failed += asset_failed
+    s.last_duration_ms = duration_ms
+    s.total_duration_ms += duration_ms
+    let _ = BuildStats.save(s, path)
+}
+
+// ---- Cache inspection and cleanup ----
+
+pub struct CacheStatsReport {
+    pub cache_dir: str,
+    pub exists: bool,
+    pub native_entries: u64,
+    pub asset_entries: u64,
+    pub files: u64,
+    pub total_bytes: u64,
+    pub targets: Vec<str>,
+    pub builds: u64,
+    pub native_cache_hits: u64,
+    pub native_cache_misses: u64,
+    pub asset_compiled: u64,
+    pub asset_skipped: u64,
+    pub asset_failed: u64,
+    pub last_duration_ms: u64,
+    pub total_duration_ms: u64,
+    pub hit_rate: f32,
+}
+
+struct ScanAcc {
+    pub files: u64,
+    pub total_bytes: u64,
+    pub native_entries: u64,
+    pub asset_entries: u64,
+    pub targets: Vec<str>,
+}
+
+fn add_target(mut acc: ScanAcc, target: str) {
+    if target.len() == 0u64 { return }
+    for i in 0..acc.targets.len() {
+        if acc.targets[i] == target { return }
+    }
+    acc.targets.push(target.clone())
+}
+
+fn target_from_cache_path(path: str) -> str {
+    let marker = "/targets/"
+    let at = path.find(marker) ?? return ""
+    let start = at + marker.len()
+    let rest = path[start..]
+    let slash = rest.find("/") ?? return ""
+    if slash == 0u64 { return "" }
+    rest[0..slash].clone()
+}
+
+fn scan_cache_dir(dir: str, mut acc: ScanAcc) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let path = hemora.live.join_path(dir, e.name)
+        if e.kind is .Dir {
+            scan_cache_dir(path, mut acc)
+        } else if e.kind is .File {
+            let st = std.sys.Fs.stat(path) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            acc.files += 1u64
+            acc.total_bytes += st.len
+            if e.name == "native-cache.json" {
+                let nc = NativeBuildCache.load(path)
+                acc.native_entries += nc.entries.len()
+                for k in 0..nc.entries.len() {
+                    add_target(mut acc, nc.entries[k].target.clone())
+                }
+            } else if e.name == "build-cache.json" {
+                let ac = hemora.live.BuildCache.load(path)
+                acc.asset_entries += ac.entries.len()
+                add_target(mut acc, target_from_cache_path(path))
+            }
+        }
+    }
+}
+
+/// Inspects a cache directory: entries, files, bytes, targets, and cumulative hit/miss stats.
+pub fn cache_stats(cache_dir: str) -> CacheStatsReport needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(cache_dir) catch { std.sys.IoError { .. } => false }
+    let acc = ScanAcc { files: 0u64, total_bytes: 0u64, native_entries: 0u64, asset_entries: 0u64, targets: [] }
+    if exists {
+        scan_cache_dir(cache_dir, mut acc)
+    }
+    sort_strings(mut acc.targets)
+    let stats = BuildStats.load(stats_path(cache_dir))
+    let hits = stats.native_cache_hits + stats.asset_skipped
+    let misses = stats.native_cache_misses + stats.asset_compiled
+    let denom = hits + misses
+    let hit_rate: f32 = if denom > 0u64 { hits.to_f32() / denom.to_f32() } else { 0.0 }
+    CacheStatsReport {
+        cache_dir: cache_dir.clone(),
+        exists,
+        native_entries: acc.native_entries,
+        asset_entries: acc.asset_entries,
+        files: acc.files,
+        total_bytes: acc.total_bytes,
+        targets: acc.targets,
+        builds: stats.builds,
+        native_cache_hits: stats.native_cache_hits,
+        native_cache_misses: stats.native_cache_misses,
+        asset_compiled: stats.asset_compiled,
+        asset_skipped: stats.asset_skipped,
+        asset_failed: stats.asset_failed,
+        last_duration_ms: stats.last_duration_ms,
+        total_duration_ms: stats.total_duration_ms,
+        hit_rate,
+    }
+}
+
+/// Removes the cache directory for one target across all profiles. Returns the path.
+pub fn clean_target_cache(cache_dir: str, target_id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${cache_dir}/targets/${normalize_target_id(target_id)}"
+    hemora.live.remove_tree_if_exists(path)?
+    path
+}
+
+/// Removes the whole build cache directory.
+pub fn clean_all_cache(cache_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    hemora.live.remove_tree_if_exists(cache_dir)?
+    cache_dir.clone()
+}
+
+test "native cache persists entries, validates artifacts, and replaces stale scope" {
+    provide { std.sys.Host } {
+        let dir = "out/build_cache_test"
+        hemora.live.remove_tree_if_exists(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        let artifact = "${dir}/artifact.bin"
+        std.sys.write_text(artifact, "binary-1")?
+        let path = "${dir}/native-cache.json"
+        let cache = NativeBuildCache.new()
+        let e1 = NativeCacheEntry {
+            key: "k1",
+            entry: "demo.main",
+            target: "linux-x64",
+            profile: "debug",
+            source_hash: "s1",
+            output_hash: hemora.live.hash_file(artifact) ?? "",
+            artifact_path: artifact.clone(),
+            artifact_len: 8u64,
+            compiler_version: "blood 0.0.28",
+            toolchain_key: "tc1",
+            input_count: 3u64,
+            flags: "--dev",
+        }
+        cache.put(e1)
+        assert cache.save(path)
+        let loaded = NativeBuildCache.load(path)
+        assert loaded.entries.len() == 1u64
+        let got = loaded.lookup("k1") ?? e1
+        assert native_entry_valid(got, "k1", "tc1")
+        assert !native_entry_valid(got, "k2", "tc1")
+        assert !native_entry_valid(got, "k1", "tc2")
+        // Replacing the same scope with a new key drops the old artifact entry.
+        let e2 = clone_native_entry(got)
+        e2.key = "k2"
+        loaded.put(e2)
+        assert loaded.entries.len() == 1u64 && loaded.lookup("k1") is .None
+        // A different target keeps its own entry.
+        let e3 = clone_native_entry(got)
+        e3.key = "k3"
+        e3.target = "web-wasm"
+        loaded.put(e3)
+        assert loaded.entries.len() == 2u64
+        assert loaded.save(path)
+        // Stats aggregate hits and misses.
+        record_build(dir, true, 1u64, 2u64, 0u64, 50u64)
+        record_build(dir, false, 0u64, 0u64, 0u64, 20u64)
+        let stats = cache_stats(dir)
+        assert stats.native_entries == 2u64 && stats.builds == 2u64
+        assert stats.native_cache_hits == 1u64 && stats.native_cache_misses == 1u64
+        assert stats.asset_compiled == 1u64 && stats.asset_skipped == 2u64
+        assert stats.targets.contains("linux-x64") && stats.targets.contains("web-wasm")
+        assert stats.hit_rate > 0.5 && stats.hit_rate < 0.8
+        assert stats.total_bytes > 0u64
+        std.sys.Fs.make_dir_all("${dir}/targets/web-wasm/debug")?
+        std.sys.write_text("${dir}/targets/web-wasm/debug/stale.bin", "stale")?
+        let removed = clean_target_cache(dir, "web-wasm")?
+        assert removed.ends_with("web-wasm")
+        assert !(std.sys.Fs.exists("${dir}/targets/web-wasm") catch { std.sys.IoError { .. } => false })
+        assert cache_stats(dir).native_entries == 2u64
+        hemora.live.remove_tree_if_exists(dir)?
+    }
+}

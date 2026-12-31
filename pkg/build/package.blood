@@ -1,0 +1,11 @@
+Package {
+    name: "hemora.build"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Stdio, .Process, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "math", source: .Blood },
+        Dep { name: "hemora.core" },
+        Dep { name: "hemora.script" },
+        Dep { name: "hemora.live", caps: [.Fs, .Scheduler] },
+    ]
+}

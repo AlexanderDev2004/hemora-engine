@@ -1,0 +1,124 @@
+namespace hemora.editor
+
+/// One toolchain requirement row shown in the diagnostics panel. The app populates
+/// this from `hemora.build.detect_toolchain`; the pure editor renders and interacts
+/// with it without calling build tools itself.
+pub struct ToolchainCheckView {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+    pub hint: str,
+    pub required: bool,
+}
+
+/// Editor-side state for the toolchain diagnostics panel.
+pub struct ToolchainUi {
+    pub open: bool,
+    pub target_id: str,
+    pub target_name: str,
+    pub target_status: str,
+    pub buildable: bool,
+    pub pending: bool,
+    pub has_report: bool,
+    pub ok: bool,
+    pub checks: Vec<ToolchainCheckView>,
+    pub missing: Vec<str>,
+    pub status_text: str,
+    /// Set when the panel needs fresh probes; the app clears it after starting a check.
+    pub refresh_requested: bool,
+}
+
+pub fn ToolchainUi.new() -> ToolchainUi {
+    ToolchainUi {
+        open: false,
+        target_id: "",
+        target_name: "",
+        target_status: "",
+        buildable: false,
+        pending: false,
+        has_report: false,
+        ok: false,
+        checks: [],
+        missing: [],
+        status_text: "",
+        refresh_requested: false,
+    }
+}
+
+/// Opens the panel for `target` and requests a fresh check.
+pub fn ToolchainUi.open_for(mut b: ToolchainUi, target_id: str, target_name: str, target_status: str, buildable: bool) {
+    b.open = true
+    b.request_refresh(target_id, target_name, target_status, buildable)
+}
+
+/// Requests a check for `target`. A target change clears the old report so stale
+/// checks are never shown under the new target's header; refreshing the same target
+/// keeps the previous report visible while the new probes run.
+pub fn ToolchainUi.request_refresh(mut b: ToolchainUi, target_id: str, target_name: str, target_status: str, buildable: bool) {
+    let changed = b.target_id != target_id
+    b.target_id = target_id.clone()
+    b.target_name = target_name.clone()
+    b.target_status = target_status.clone()
+    b.buildable = buildable
+    if changed {
+        b.checks = []
+        b.missing = []
+        b.has_report = false
+        b.ok = false
+    }
+    b.pending = true
+    b.refresh_requested = true
+    b.status_text = if changed || !b.has_report {
+        "Checking ${target_id}..."
+    } else {
+        "Refreshing ${target_id}..."
+    }
+}
+
+/// Applies a completed report when it matches the target currently shown. Returns
+/// false for stale reports (for example after the target was changed mid-check).
+pub fn ToolchainUi.apply_report(mut b: ToolchainUi, target_id: str, ok: bool, checks: Vec<ToolchainCheckView>, missing: Vec<str>) -> bool {
+    if target_id != b.target_id { return false }
+    b.checks = checks.clone()
+    b.missing = missing.clone()
+    b.has_report = true
+    b.ok = ok
+    b.pending = false
+    b.refresh_requested = false
+    b.status_text = if ok { "All required checks passed" } else { "${missing.len()} required check(s) missing" }
+    true
+}
+
+pub fn ToolchainUi.close(mut b: ToolchainUi) {
+    b.open = false
+    b.pending = false
+    b.refresh_requested = false
+}
+
+test "toolchain ui: open, refresh, apply, stale target, and close" {
+    let t = ToolchainUi.new()
+    assert !t.open && !t.has_report && t.checks.len() == 0u64
+    t.open_for("linux-x64", "Linux x86_64", "implemented-verified", true)
+    assert t.open && t.pending && t.refresh_requested && t.target_id == "linux-x64"
+    let checks: Vec<ToolchainCheckView> = []
+    checks.push(ToolchainCheckView { name: "blood", ok: true, detail: "blood 0.0.28", hint: "", required: true })
+    checks.push(ToolchainCheckView { name: "android-ndk", ok: false, detail: "not set", hint: "install the NDK", required: false })
+    let none: Vec<str> = []
+    assert !t.apply_report("windows-x64", true, checks, none)
+    assert t.pending && !t.has_report && t.checks.len() == 0u64
+    assert t.apply_report("linux-x64", true, checks, none)
+    assert !t.pending && !t.refresh_requested && t.has_report && t.ok
+    assert t.checks.len() == 2u64 && t.status_text.contains("passed")
+    // Refreshing the same target keeps the report visible until the result arrives.
+    t.request_refresh("linux-x64", "Linux x86_64", "implemented-verified", true)
+    assert t.pending && t.refresh_requested && t.has_report && t.checks.len() == 2u64
+    // Changing target clears the stale report immediately.
+    t.request_refresh("windows-x64", "Windows x86_64", "implemented-unverified", true)
+    assert t.pending && t.refresh_requested && !t.has_report && t.checks.len() == 0u64 && t.target_id == "windows-x64"
+    let missing: Vec<str> = []
+    missing.push("windows-sdk: MSVC CRT / Windows SDK libraries not found")
+    assert t.apply_report("windows-x64", false, [], missing)
+    assert !t.ok && t.missing.len() == 1u64 && t.status_text.contains("missing")
+    t.close()
+    assert !t.open && !t.pending && !t.refresh_requested && t.has_report
+}

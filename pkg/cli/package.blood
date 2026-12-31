@@ -2,11 +2,12 @@ Package {
     name: "hemora.cli"
     version: "0.1.0"
     entry: "hemora.cli.main"
-    caps: [.Env, .Fs, .Stdio, .Process, .Scheduler]
+    caps: [.Env, .Fs, .Stdio, .Process, .Scheduler, .Clock]
     deps: [
         Dep { name: "math", source: .Blood },
         Dep { name: "hemora.core" },
         Dep { name: "hemora.script" },
         Dep { name: "hemora.live", caps: [.Fs, .Scheduler] },
+        Dep { name: "hemora.build", caps: [.Env, .Fs, .Stdio, .Process, .Scheduler, .Clock] },
     ]
 }

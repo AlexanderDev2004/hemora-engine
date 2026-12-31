@@ -2,7 +2,14 @@ namespace hemora.cli
 
 const CLI_VERSION: str = "0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } {
+        return main_run()
+    }
+    1u8
+}
+
+fn main_run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let args = std.os.args()
     let parsed = parse_args(args)
     if parsed.error.len() > 0u64 {
@@ -27,7 +34,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
     result
 }
 
-priv fn run_command(cmd: str, parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError, std.sys.IoError } {
+priv fn run_command(cmd: str, parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { CliError, std.sys.IoError } {
     let sub_args: Vec<str> = []
     for i in 1..parsed.args.len() {
         sub_args.push(parsed.args[i].clone())
@@ -41,7 +48,12 @@ priv fn run_command(cmd: str, parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, s
         error: parsed.error.clone(),
     }
     if cmd == "new" { return cmd_new(sub)? }
+    if cmd == "targets" { return cmd_targets(sub)? }
+    if cmd == "toolchain" { return cmd_toolchain(sub)? }
     if cmd == "build" { return cmd_build(sub)? }
+    if cmd == "deploy" { return cmd_deploy(sub)? }
+    if cmd == "clean" { return cmd_clean(sub)? }
+    if cmd == "cache" { return cmd_cache(sub)? }
     if cmd == "deps" { return cmd_deps(sub)? }
     if cmd == "shader" { return cmd_shader(sub)? }
     if cmd == "state" { return cmd_state(sub)? }
@@ -101,7 +113,12 @@ pub fn cmd_help(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio } fails { std.sy
 pub fn command_names() -> Vec<str> {
     let out: Vec<str> = []
     out.push("new")
+    out.push("targets")
+    out.push("toolchain")
     out.push("build")
+    out.push("deploy")
+    out.push("clean")
+    out.push("cache")
     out.push("deps")
     out.push("shader")
     out.push("state")

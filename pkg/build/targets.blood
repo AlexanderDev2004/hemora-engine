@@ -1,0 +1,303 @@
+namespace hemora.build
+
+/// CPU architecture of a build target.
+@derive(Copy, Eq)
+pub enum Architecture {
+    X86_64,
+    Arm64,
+}
+
+/// Operating system family of a build target.
+@derive(Copy, Eq)
+pub enum OperatingSystem {
+    Linux,
+    Windows,
+    MacOs,
+    Android,
+    Web,
+    Console,
+}
+
+/// Distribution format produced by packaging for a target.
+@derive(Copy, Eq)
+pub enum PackageFormat {
+    Tar,
+    Zip,
+    WebBundle,
+    AndroidStaging,
+    None,
+}
+
+/// Honest implementation status for a target. A target identifier in the registry does
+/// not imply that Hemora can build it: `BlockedBySdk` and `ResearchRequired` entries fail
+/// during target validation and toolchain checks with an actionable reason.
+@derive(Copy, Eq)
+pub enum SupportStatus {
+    ImplementedVerified,
+    ImplementedUnverified,
+    PartiallyImplemented,
+    BlockedBySdk,
+    ResearchRequired,
+    NotImplemented,
+}
+
+/// One build target in the platform registry. Everything the orchestrator, toolchain
+/// manager, packager, and CLI need to know about a platform lives here.
+pub struct TargetPlatform {
+    pub id: str,
+    pub name: str,
+    pub os: OperatingSystem,
+    pub arch: Architecture,
+    pub abi: str,
+    pub triple: str,
+    pub executable_suffix: str,
+    pub package_format: PackageFormat,
+    pub graphics: Vec<str>,
+    pub status: SupportStatus,
+    pub verified: bool,
+    pub toolchain: str,
+    pub description: str,
+    pub requirement: str,
+    pub notes: str,
+}
+
+pub fn arch_name(a: Architecture) -> str {
+    match a {
+        .X86_64 => "x86_64",
+        .Arm64 => "aarch64",
+    }
+}
+
+pub fn os_name(o: OperatingSystem) -> str {
+    match o {
+        .Linux => "linux",
+        .Windows => "windows",
+        .MacOs => "macos",
+        .Android => "android",
+        .Web => "web",
+        .Console => "console",
+    }
+}
+
+pub fn package_format_name(f: PackageFormat) -> str {
+    match f {
+        .Tar => "tar",
+        .Zip => "zip",
+        .WebBundle => "web-bundle",
+        .AndroidStaging => "android-staging",
+        .None => "none",
+    }
+}
+
+pub fn status_name(s: SupportStatus) -> str {
+    match s {
+        .ImplementedVerified => "implemented-verified",
+        .ImplementedUnverified => "implemented-unverified",
+        .PartiallyImplemented => "partially-implemented",
+        .BlockedBySdk => "blocked-by-sdk",
+        .ResearchRequired => "research-required",
+        .NotImplemented => "not-implemented",
+    }
+}
+
+/// True when the target has a real build path in this repository (possibly requiring an
+/// external SDK/toolchain). Blocked/research targets are rejected before compilation.
+pub fn is_buildable(t: TargetPlatform) -> bool {
+    match t.status {
+        .ImplementedVerified => true,
+        .ImplementedUnverified => true,
+        .PartiallyImplemented => true,
+        .BlockedBySdk => false,
+        .ResearchRequired => false,
+        .NotImplemented => false,
+    }
+}
+
+priv struct TargetSpec {
+    pub id: str,
+    pub name: str,
+    pub abi: str,
+    pub triple: str,
+    pub suffix: str,
+    pub toolchain: str,
+    pub description: str,
+    pub requirement: str,
+    pub notes: str,
+}
+
+priv fn target(
+    spec: TargetSpec,
+    os: OperatingSystem,
+    arch: Architecture,
+    format: PackageFormat,
+    graphics: Vec<str>,
+    status: SupportStatus,
+    verified: bool,
+) -> TargetPlatform {
+    TargetPlatform {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        os,
+        arch,
+        abi: spec.abi.clone(),
+        triple: spec.triple.clone(),
+        executable_suffix: spec.suffix.clone(),
+        package_format: format,
+        graphics: graphics.clone(),
+        status,
+        verified,
+        toolchain: spec.toolchain.clone(),
+        description: spec.description.clone(),
+        requirement: spec.requirement.clone(),
+        notes: spec.notes.clone(),
+    }
+}
+
+priv fn graphics_list(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        out.push(names[i].clone())
+    }
+    out
+}
+
+/// The complete target registry. Ordered desktop, mobile, web, XR, console.
+pub fn all_targets() -> Vec<TargetPlatform> {
+    let out: Vec<TargetPlatform> = []
+    out.push(target(TargetSpec {
+            id: "linux-x64", name: "Linux x86_64", abi: "gnu", triple: "x86_64-unknown-linux-gnu", suffix: "",
+            toolchain: "host-clang", description: "Native Linux x86_64 executable", requirement: "Blood + Clang + LLD on the host", notes: "Verified in this repository's Linux x86_64 environment.",
+        }, .Linux, .X86_64, .Tar, graphics_list(["Vulkan", "OpenGL ES (wgpu)"]), .ImplementedVerified, true))
+    out.push(target(TargetSpec {
+            id: "linux-arm64", name: "Linux ARM64", abi: "gnu", triple: "aarch64-unknown-linux-gnu", suffix: "",
+            toolchain: "arm64-linux-sysroot", description: "Cross-compiled Linux ARM64 executable", requirement: "aarch64 glibc sysroot and Clang/LLD target support (or BLOOD_CC wrapper)", notes: "Build path is wired; requires a target sysroot not installed in this environment.",
+        }, .Linux, .Arm64, .Tar, graphics_list(["Vulkan", "OpenGL ES (wgpu)"]), .ImplementedUnverified, false))
+    out.push(target(TargetSpec {
+            id: "windows-x64", name: "Windows x86_64", abi: "msvc", triple: "x86_64-pc-windows-msvc", suffix: ".exe",
+            toolchain: "windows-sdk", description: "Cross-compiled Windows x86_64 executable", requirement: "MSVC CRT and Windows SDK import libraries (VS Build Tools or xwin)", notes: "Blood emits PE/COFF through lld-link; linking needs the Microsoft CRT/SDK libs.",
+        }, .Windows, .X86_64, .Zip, graphics_list(["Direct3D 12", "Vulkan"]), .ImplementedUnverified, false))
+    out.push(target(TargetSpec {
+            id: "windows-arm64", name: "Windows ARM64", abi: "msvc", triple: "aarch64-pc-windows-msvc", suffix: ".exe",
+            toolchain: "windows-sdk", description: "Cross-compiled Windows ARM64 executable", requirement: "ARM64 MSVC CRT and Windows SDK import libraries", notes: "Same toolchain requirement as windows-x64 plus ARM64 MSVC libraries.",
+        }, .Windows, .Arm64, .Zip, graphics_list(["Direct3D 12", "Vulkan"]), .ImplementedUnverified, false))
+    out.push(target(TargetSpec {
+            id: "macos-arm64", name: "macOS Apple Silicon", abi: "darwin", triple: "aarch64-apple-darwin", suffix: "",
+            toolchain: "apple-sdk", description: "macOS Apple Silicon executable", requirement: "macOS host with Xcode command line tools / Apple SDK", notes: "Apple SDKs are not redistributable; build on a Mac host. .app bundle packaging is not implemented (tar archive).",
+        }, .MacOs, .Arm64, .Tar, graphics_list(["Metal", "Vulkan (MoltenVK)"]), .ImplementedUnverified, false))
+    out.push(target(TargetSpec {
+            id: "macos-x64", name: "macOS Intel", abi: "darwin", triple: "x86_64-apple-darwin", suffix: "",
+            toolchain: "apple-sdk", description: "macOS Intel executable", requirement: "macOS host with Xcode command line tools / Apple SDK", notes: "Supported by Blood's x86_64 Apple target; requires a Mac host with the SDK.",
+        }, .MacOs, .X86_64, .Tar, graphics_list(["Metal", "Vulkan (MoltenVK)"]), .ImplementedUnverified, false))
+    out.push(target(TargetSpec {
+            id: "android-arm64", name: "Android ARM64", abi: "android28", triple: "aarch64-unknown-linux-android28", suffix: "",
+            toolchain: "android-ndk", description: "Android arm64-v8a native binary and staging package", requirement: "Android NDK r25+ (API 28+) via ANDROID_NDK_HOME or ANDROID_HOME", notes: "Blood can cross-compile with the NDK; APK manifest/signing via Android SDK tools and a JNI/Activity host are not implemented yet.",
+        }, .Android, .Arm64, .AndroidStaging, graphics_list(["Vulkan", "OpenGL ES"]), .PartiallyImplemented, false))
+    out.push(target(TargetSpec {
+            id: "android-x64", name: "Android x86_64", abi: "android28", triple: "x86_64-unknown-linux-android28", suffix: "",
+            toolchain: "android-ndk", description: "Android x86_64 emulator binary and staging package", requirement: "Android NDK r25+ (API 28+) via ANDROID_NDK_HOME or ANDROID_HOME", notes: "Useful for emulator testing; same APK limitations as android-arm64.",
+        }, .Android, .X86_64, .AndroidStaging, graphics_list(["Vulkan", "OpenGL ES"]), .PartiallyImplemented, false))
+    out.push(target(TargetSpec {
+            id: "web-wasm", name: "Web WASI", abi: "wasip1", triple: "wasm32-wasip1", suffix: ".wasm",
+            toolchain: "wasm-llvm", description: "WebAssembly WASI module with a Node.js WASI runner and web bundle", requirement: "Clang with wasm32 backend and wasm-ld (BLOOD_WASM_LD or PATH)", notes: "Verified end-to-end with Node.js WASI in this environment. hemora.gpu/hemora.sdl have no browser backend yet, so rendering apps cannot target the web.",
+        }, .Web, .X86_64, .WebBundle, graphics_list(["WebGPU (not wired)", "WebGL 2 (not implemented)"]), .ImplementedVerified, true))
+    out.push(target(TargetSpec {
+            id: "web-browser", name: "Web Browser (exported module)", abi: "none", triple: "wasm32-unknown-unknown", suffix: ".wasm",
+            toolchain: "wasm-llvm", description: "Browser WebAssembly cdylib built from @export functions with a generated JS loader", requirement: "Clang with wasm32 backend, wasm-ld, and at least one @export entry point in the project", notes: "Verified build + JS loader instantiation with Node.js WebAssembly. Browser rendering still requires a WebGPU/WebGL backend in hemora.gpu.",
+        }, .Web, .X86_64, .WebBundle, graphics_list(["WebGPU (not wired)", "WebGL 2 (not implemented)"]), .ImplementedVerified, true))
+    out.push(target(TargetSpec {
+            id: "pcvr-openxr", name: "PC VR (OpenXR)", abi: "openxr", triple: "x86_64-unknown-linux-gnu", suffix: "",
+            toolchain: "openxr-sdk", description: "OpenXR desktop VR application", requirement: "OpenXR loader/runtime plus an engine XR integration (not implemented)", notes: "Target exists for planning only; Hemora has no OpenXR device/session layer yet.",
+        }, .Linux, .X86_64, .Tar, graphics_list(["OpenXR", "Vulkan"]), .ResearchRequired, false))
+    out.push(target(TargetSpec {
+            id: "meta-quest", name: "Meta Quest (OpenXR)", abi: "android28", triple: "aarch64-unknown-linux-android28", suffix: "",
+            toolchain: "openxr-sdk", description: "Meta Quest standalone VR application", requirement: "Android NDK, Khronos OpenXR Android loader, Quest device, and engine XR integration", notes: "Requires SDK/device access and OpenXR integration that is not implemented; not claimed as supported.",
+        }, .Android, .Arm64, .AndroidStaging, graphics_list(["OpenXR", "Vulkan"]), .BlockedBySdk, false))
+    out.push(target(TargetSpec {
+            id: "ps4", name: "PlayStation 4", abi: "ps4", triple: "", suffix: "",
+            toolchain: "console-sdk", description: "PlayStation 4 console build", requirement: "Authorized PlayStation SDK, toolchain, and NDA documentation", notes: "Console SDKs are proprietary and gated. No SDK access is assumed or bypassed.",
+        }, .Console, .X86_64, .None, graphics_list(["PlayStation API"]), .BlockedBySdk, false))
+    out.push(target(TargetSpec {
+            id: "ps5", name: "PlayStation 5", abi: "ps5", triple: "", suffix: "",
+            toolchain: "console-sdk", description: "PlayStation 5 console build", requirement: "Authorized PlayStation SDK, toolchain, and NDA documentation", notes: "Console SDKs are proprietary and gated. No SDK access is assumed or bypassed.",
+        }, .Console, .X86_64, .None, graphics_list(["PlayStation API"]), .BlockedBySdk, false))
+    out.push(target(TargetSpec {
+            id: "xbox", name: "Xbox", abi: "gdk", triple: "", suffix: "",
+            toolchain: "console-sdk", description: "Xbox (GDK) console build", requirement: "ID@Xbox / Partner Center registration and Xbox GDK", notes: "Console SDKs are proprietary and gated. No SDK access is assumed or bypassed.",
+        }, .Console, .X86_64, .None, graphics_list(["Direct3D 12"]), .BlockedBySdk, false))
+    out.push(target(TargetSpec {
+            id: "nintendo", name: "Nintendo Switch", abi: "switch", triple: "", suffix: "",
+            toolchain: "console-sdk", description: "Nintendo Switch console build", requirement: "Nintendo developer registration and authorized SDK", notes: "Console SDKs are proprietary and gated. No SDK access is assumed or bypassed.",
+        }, .Console, .Arm64, .None, graphics_list(["NVN / OpenGL"]), .BlockedBySdk, false))
+    out
+}
+
+/// Normalizes a target alias (case-insensitive) to a canonical registry id. Returns an
+/// empty string when the alias is unknown.
+pub fn normalize_target_id(raw: str) -> str {
+    let id = std.text.ascii_lower_str(raw).replace("_", "-")
+    if id == "linux" || id == "linux-x64" || id == "linux-x86-64" || id == "x86-64-linux" || id == "x86-64-unknown-linux-gnu" { return "linux-x64" }
+    if id == "linux-arm64" || id == "linux-aarch64" || id == "aarch64-linux" || id == "aarch64-unknown-linux-gnu" { return "linux-arm64" }
+    if id == "windows" || id == "windows-x64" || id == "win-x64" || id == "x86-64-pc-windows-msvc" { return "windows-x64" }
+    if id == "windows-arm64" || id == "win-arm64" || id == "aarch64-pc-windows-msvc" { return "windows-arm64" }
+    if id == "macos" || id == "macos-arm64" || id == "macos-apple-silicon" || id == "darwin-arm64" || id == "aarch64-apple-darwin" { return "macos-arm64" }
+    if id == "macos-x64" || id == "macos-intel" || id == "darwin-x64" || id == "x86-64-apple-darwin" { return "macos-x64" }
+    if id == "android" || id == "android-arm64" || id == "aarch64-unknown-linux-android28" { return "android-arm64" }
+    if id == "android-x64" || id == "android-x86-64" || id == "x86-64-unknown-linux-android28" { return "android-x64" }
+    if id == "web" || id == "web-wasm" || id == "wasm" || id == "wasm32-wasip1" || id == "wasm32-wasi" { return "web-wasm" }
+    if id == "web-browser" || id == "wasm-browser" || id == "wasm32-unknown-unknown" { return "web-browser" }
+    if id == "meta-quest" || id == "metaquest" || id == "quest" { return "meta-quest" }
+    if id == "openxr" || id == "pcvr" || id == "pcvr-openxr" || id == "vr" { return "pcvr-openxr" }
+    if id == "ps4" || id == "playstation4" { return "ps4" }
+    if id == "ps5" || id == "playstation5" { return "ps5" }
+    if id == "xbox" || id == "xbox-series" { return "xbox" }
+    if id == "nintendo" || id == "switch" || id == "nintendo-switch" { return "nintendo" }
+    ""
+}
+
+/// Looks up a target by id or alias.
+pub fn find_target(raw: str) -> Option<TargetPlatform> {
+    let id = normalize_target_id(raw)
+    if id.len() == 0u64 { return .None }
+    let all = all_targets()
+    for i in 0..all.len() {
+        if all[i].id == id { return .Some(all[i].clone()) }
+    }
+    .None
+}
+
+pub fn target_ids() -> Vec<str> {
+    let all = all_targets()
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(all[i].id.clone()) }
+    out
+}
+
+/// Human-readable list of graphics backends for a target.
+pub fn graphics_text(t: TargetPlatform) -> str {
+    std.text.join(t.graphics, ", ")
+}
+
+test "target registry has stable ids, triples, aliases, and honest gating" {
+    let all = all_targets()
+    assert all.len() == 16u64
+    let linux = find_target("linux-x64") ?? all[0].clone()
+    assert linux.triple == "x86_64-unknown-linux-gnu" && linux.verified
+    assert (find_target("linux") ?? all[0].clone()).id == "linux-x64"
+    assert (find_target("WIN-X64") ?? all[0].clone()).id == "windows-x64"
+    assert (find_target("wasm32-wasip1") ?? all[0].clone()).id == "web-wasm"
+    assert find_target("nope") is .None
+    assert (find_target("linux-arm64") ?? all[0].clone()).triple == "aarch64-unknown-linux-gnu"
+    assert (find_target("windows-arm64") ?? all[0].clone()).triple == "aarch64-pc-windows-msvc"
+    assert (find_target("macos-arm64") ?? all[0].clone()).triple == "aarch64-apple-darwin"
+    assert (find_target("android-arm64") ?? all[0].clone()).triple == "aarch64-unknown-linux-android28"
+    assert is_buildable(find_target("linux-x64") ?? all[0].clone())
+    assert is_buildable(find_target("web-wasm") ?? all[0].clone())
+    // console and XR targets exist for planning but are never claimed as buildable
+    assert !is_buildable(find_target("ps5") ?? all[0].clone())
+    assert !is_buildable(find_target("xbox") ?? all[0].clone())
+    assert !is_buildable(find_target("nintendo") ?? all[0].clone())
+    assert !is_buildable(find_target("meta-quest") ?? all[0].clone())
+    assert status_name((find_target("ps5") ?? all[0].clone()).status) == "blocked-by-sdk"
+    assert package_format_name((find_target("windows-x64") ?? all[0].clone()).package_format) == "zip"
+    assert graphics_text(find_target("linux-x64") ?? all[0].clone()).contains("Vulkan")
+}

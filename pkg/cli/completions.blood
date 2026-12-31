@@ -15,7 +15,7 @@ pub fn completion_script(shell: str) -> Option<str> {
 _hemora_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="new build deps shader state graph check test run editor open install modules doctor mcp completions info version help"
+  local cmds="new targets toolchain build deploy clean cache deps shader state graph check test run editor open install modules doctor mcp completions info version help"
   local global_opts="--format --json --tsv --quiet --help"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds} ${global_opts}" -- "${cur}") )
@@ -39,6 +39,12 @@ _hemora_complete() {
     install)
       COMPREPLY=( $(compgen -W "editor demo all" -- "${cur}") )
       ;;
+    toolchain)
+      COMPREPLY=( $(compgen -W "check" -- "${cur}") )
+      ;;
+    cache)
+      COMPREPLY=( $(compgen -W "stats clear" -- "${cur}") )
+      ;;
     completions)
       COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${cur}") )
       ;;
@@ -47,7 +53,7 @@ _hemora_complete() {
         COMPREPLY=( $(compgen -W "${global_opts}" -- "${cur}") )
       elif [[ "${prev}" == "--format" ]]; then
         COMPREPLY=( $(compgen -W "text json tsv" -- "${cur}") )
-      elif [[ "${prev}" == "--project" || "${prev}" == "--cache-dir" || "${prev}" == "--graph" || "${prev}" == "--name" || "${prev}" == "--template" ]]; then
+      elif [[ "${prev}" == "--project" || "${prev}" == "--cache-dir" || "${prev}" == "--graph" || "${prev}" == "--name" || "${prev}" == "--template" || "${prev}" == "--target" || "${prev}" == "--out" || "${prev}" == "--jobs" || "${prev}" == "--entry" || "${prev}" == "--watch-runs" || "${prev}" == "--profile" ]]; then
         COMPREPLY=( $(compgen -d -- "${cur}") )
       else
         COMPREPLY=( $(compgen -f -- "${cur}") )
@@ -65,7 +71,12 @@ _hemora() {
   local -a commands
   commands=(
     'new:Scaffold a game project'
-    'build:Incremental build of graphs, shaders, textures, and meshes'
+    'targets:List build targets and capabilities'
+    'toolchain:Validate compiler and SDK toolchains'
+    'build:Incremental asset build or cross-platform target build'
+    'deploy:Build and stage a package for deployment'
+    'clean:Remove build cache and target outputs'
+    'cache:Inspect or clear the build cache'
     'deps:Report affected targets and dependencies'
     'shader:Preprocess and validate a WGSL shader'
     'state:Inspect a persistent runtime snapshot'
@@ -90,11 +101,13 @@ _hemora() {
   fi
   case ${words[2]} in
     graph) compadd validate pack ;;
+    toolchain) compadd check ;;
+    cache) compadd stats clear ;;
     modules) compadd list add remove core script components gpu sdl live hotplay native editor mcp ;;
     install) compadd editor demo all ;;
     completions) compadd bash zsh fish powershell ;;
     new|build|open|editor|modules|install)
-      compadd -- --name --template --project --cache-dir --force --build --dry-run --format --json --tsv --quiet --help
+      compadd -- --name --template --project --cache-dir --force --build --dry-run --target --release --debug --profile --out --jobs --no-package --package --lto --watch --watch-runs --entry --format --json --tsv --quiet --help
       _files
       ;;
     *)
@@ -111,6 +124,11 @@ _hemora "$@"
         return .Some(r#"# fish completion for hemora
 complete -c hemora -f
 complete -c hemora -n '__fish_use_subcommand' -a new -d 'Scaffold a game project'
+complete -c hemora -n '__fish_use_subcommand' -a targets -d 'List build targets and capabilities'
+complete -c hemora -n '__fish_use_subcommand' -a toolchain -d 'Validate compiler and SDK toolchains'
+complete -c hemora -n '__fish_use_subcommand' -a deploy -d 'Build and stage a package for deployment'
+complete -c hemora -n '__fish_use_subcommand' -a clean -d 'Remove build cache and target outputs'
+complete -c hemora -n '__fish_use_subcommand' -a cache -d 'Inspect or clear the build cache'
 complete -c hemora -n '__fish_use_subcommand' -a build -d 'Incremental build of graphs, shaders, textures, and meshes'
 complete -c hemora -n '__fish_use_subcommand' -a deps -d 'Report affected targets and dependencies'
 complete -c hemora -n '__fish_use_subcommand' -a shader -d 'Preprocess and validate a WGSL shader'
@@ -130,6 +148,8 @@ complete -c hemora -n '__fish_use_subcommand' -a info -d 'Engine and CLI overvie
 complete -c hemora -n '__fish_use_subcommand' -a version -d 'Print CLI version'
 complete -c hemora -n '__fish_use_subcommand' -a help -d 'Show help'
 complete -c hemora -n '__fish_seen_subcommand_from graph' -a 'validate pack'
+complete -c hemora -n '__fish_seen_subcommand_from toolchain' -a 'check'
+complete -c hemora -n '__fish_seen_subcommand_from cache' -a 'stats clear'
 complete -c hemora -n '__fish_seen_subcommand_from modules' -a 'list add remove core script components gpu sdl live hotplay native editor mcp'
 complete -c hemora -n '__fish_seen_subcommand_from install' -a 'editor demo all'
 complete -c hemora -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
@@ -146,6 +166,16 @@ complete -c hemora -l template -r -a '2d 3d' -d 'Project template'
 complete -c hemora -l build -d 'Build before launching'
 complete -c hemora -l dry-run -d 'Report the command without running it'
 complete -c hemora -l force -d 'Rebuild every target'
+complete -c hemora -l target -r -d 'Build target id'
+complete -c hemora -l release -d 'Release profile'
+complete -c hemora -l debug -d 'Debug profile'
+complete -c hemora -l out -r -d 'Output directory'
+complete -c hemora -l jobs -r -d 'Parallel jobs'
+complete -c hemora -l no-package -d 'Skip packaging'
+complete -c hemora -l lto -d 'Enable full LTO in release builds'
+complete -c hemora -l watch -d 'Watch inputs and rebuild on change'
+complete -c hemora -l watch-runs -r -d 'Stop watch after N builds'
+complete -c hemora -l entry -r -d 'Build entry override'
 complete -c hemora -l filter -s k -r -d 'Test name filter'
 complete -c hemora -l show-output -d 'Show test output'
 "#)
@@ -154,7 +184,7 @@ complete -c hemora -l show-output -d 'Show test output'
         return .Some(r#"# PowerShell completion for hemora
 Register-ArgumentCompleter -Native -CommandName hemora -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @('new','build','deps','shader','state','graph','check','test','run','editor','open','install','modules','doctor','mcp','completions','info','version','help')
+    $commands = @('new','targets','toolchain','build','deploy','clean','cache','deps','shader','state','graph','check','test','run','editor','open','install','modules','doctor','mcp','completions','info','version','help')
     $globalOptions = @('--format','--json','--tsv','--quiet','--help')
     $tokens = @()
     foreach ($el in $commandAst.CommandElements) { $tokens += $el.Extent.Text.Trim("'", '"') }
@@ -168,6 +198,8 @@ Register-ArgumentCompleter -Native -CommandName hemora -ScriptBlock {
     } else {
         switch ($sub) {
             'graph' { $candidates = @('validate','pack') }
+            'toolchain' { $candidates = @('check') }
+            'cache' { $candidates = @('stats','clear') }
             'modules' { $candidates = @('list','add','remove','core','script','components','gpu','sdl','live','hotplay','native','editor','mcp') }
             'install' { $candidates = @('editor','demo','all') }
             'completions' { $candidates = @('bash','zsh','fish','powershell') }

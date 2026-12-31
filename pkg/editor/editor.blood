@@ -50,6 +50,10 @@ pub struct Editor {
     pub console_resizing: bool
     /// True while the divider between Hierarchy and Tools is being dragged.
     pub hierarchy_resizing: bool
+    /// Build target picker and phase progress UI state.
+    pub build_ui: BuildUi
+    /// Toolchain diagnostics panel state.
+    pub toolchain_ui: ToolchainUi
     play_step: hemora.core.FixedStep
 }
 
@@ -93,6 +97,8 @@ pub fn Editor.new(
         console_search_focused: false,
         console_resizing: false,
         hierarchy_resizing: false,
+        build_ui: BuildUi.new(),
+        toolchain_ui: ToolchainUi.new(),
         play_step: hemora.core.FixedStep.new(1.0 / 60.0, 8),
     }
 }
@@ -337,19 +343,180 @@ pub fn Editor.save_button(e: Editor) -> hemora.core.Rect {
 }
 
 pub fn Editor.undo_button(e: Editor) -> hemora.core.Rect {
-    hemora.core.Rect.new(376.0, 7.0, 56.0, 20.0)
+    hemora.core.Rect.new(296.0, 7.0, 56.0, 20.0)
 }
 
 pub fn Editor.redo_button(e: Editor) -> hemora.core.Rect {
-    hemora.core.Rect.new(438.0, 7.0, 56.0, 20.0)
+    hemora.core.Rect.new(358.0, 7.0, 56.0, 20.0)
 }
 
 pub fn Editor.play_button(e: Editor) -> hemora.core.Rect {
-    hemora.core.Rect.new(506.0, 7.0, 72.0, 20.0)
+    hemora.core.Rect.new(426.0, 7.0, 72.0, 20.0)
 }
 
 pub fn Editor.play_view_button(e: Editor) -> hemora.core.Rect {
-    hemora.core.Rect.new(588.0, 7.0, 88.0, 20.0)
+    hemora.core.Rect.new(508.0, 7.0, 88.0, 20.0)
+}
+
+pub fn Editor.build_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(606.0, 7.0, 52.0, 20.0)
+}
+
+pub fn Editor.build_target_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(664.0, 7.0, 132.0, 20.0)
+}
+
+pub fn Editor.build_profile_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(802.0, 7.0, 62.0, 20.0)
+}
+
+pub fn Editor.build_status_rect(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(870.0, 7.0, 56.0, 20.0)
+}
+
+pub fn Editor.toolchain_button(e: Editor) -> hemora.core.Rect {
+    hemora.core.Rect.new(932.0, 7.0, 80.0, 20.0)
+}
+
+/// Dropdown panel under the target picker button.
+pub fn Editor.build_picker_rect(e: Editor) -> hemora.core.Rect {
+    let tbtn = e.build_target_button()
+    let h = 24.0 + e.build_ui.targets.len().to_f32() * 18.0 + 4.0
+    hemora.core.Rect.new(tbtn.x, 36.0, 300.0, h)
+}
+
+pub fn Editor.build_target_row_rect(e: Editor, i: u64) -> hemora.core.Rect {
+    let pr = e.build_picker_rect()
+    hemora.core.Rect.new(pr.x + 2.0, 58.0 + i.to_f32() * 18.0, pr.w - 4.0, 18.0)
+}
+
+/// Floating build progress card in the lower-right of the Viewport.
+pub fn Editor.build_progress_rect(e: Editor) -> hemora.core.Rect {
+    let vc = content_rect(e.layout.viewport)
+    let w = std.f32.min(340.0, std.f32.max(220.0, vc.w - 20.0))
+    let h = 168.0
+    hemora.core.Rect.new(vc.x + vc.w - w - 10.0, vc.y + vc.h - h - 10.0, w, h)
+}
+
+/// Cancel button in the progress card footer while a build is running.
+pub fn Editor.build_cancel_button(e: Editor) -> hemora.core.Rect {
+    let pr = e.build_progress_rect()
+    hemora.core.Rect.new(pr.x + pr.w - 70.0, pr.y + pr.h - 22.0, 60.0, 18.0)
+}
+
+pub fn Editor.build_button_enabled(e: Editor) -> bool {
+    !e.build_ui.running && e.build_ui.selected_target_buildable()
+}
+
+/// Requests cancellation of the running build; returns true only for the first click.
+pub fn Editor.cancel_build(mut e: Editor) -> bool {
+    if !e.build_ui.cancel_build() { return false }
+    e.status = e.build_ui.status_text.clone()
+    e.log_info("Cancelling ${e.build_ui.selected_target_id()} build...")
+    true
+}
+
+/// Floating toolchain diagnostics panel centered in the Viewport.
+pub fn Editor.toolchain_panel_rect(e: Editor) -> hemora.core.Rect {
+    let vc = content_rect(e.layout.viewport)
+    let w = std.f32.min(620.0, std.f32.max(320.0, vc.w - 20.0))
+    let h = std.f32.min(340.0, std.f32.max(220.0, vc.h - 20.0))
+    hemora.core.Rect.new(vc.x + (vc.w - w) * 0.5, vc.y + (vc.h - h) * 0.5, w, h)
+}
+
+pub fn Editor.toolchain_refresh_button(e: Editor) -> hemora.core.Rect {
+    let pr = e.toolchain_panel_rect()
+    hemora.core.Rect.new(pr.x + pr.w - 104.0, pr.y + 6.0, 68.0, 18.0)
+}
+
+pub fn Editor.toolchain_close_button(e: Editor) -> hemora.core.Rect {
+    let pr = e.toolchain_panel_rect()
+    hemora.core.Rect.new(pr.x + pr.w - 30.0, pr.y + 6.0, 22.0, 18.0)
+}
+
+priv fn Editor.refresh_toolchain_if_open(mut e: Editor) {
+    if !e.toolchain_ui.open { return }
+    let id = e.build_ui.selected_target_id()
+    let name = e.build_ui.selected_target_name()
+    let status = e.build_ui.selected_target_status()
+    let buildable = e.build_ui.selected_target_buildable()
+    e.toolchain_ui.request_refresh(id, name, status, buildable)
+}
+
+/// Opens the toolchain diagnostics panel for the selected build target and requests a check.
+pub fn Editor.open_toolchain_panel(mut e: Editor) {
+    e.toolchain_ui.open = true
+    e.refresh_toolchain_if_open()
+    e.status = "Toolchain diagnostics: ${e.toolchain_ui.target_id}"
+}
+
+pub fn Editor.toggle_toolchain_panel(mut e: Editor) {
+    if e.toolchain_ui.open {
+        e.toolchain_ui.close()
+        e.status = "Toolchain diagnostics closed"
+    } else {
+        e.open_toolchain_panel()
+    }
+}
+
+/// Re-runs the toolchain check for the selected target (opening the panel if needed).
+pub fn Editor.refresh_toolchain_panel(mut e: Editor) {
+    e.toolchain_ui.open = true
+    e.refresh_toolchain_if_open()
+    e.status = "Checking toolchain for ${e.toolchain_ui.target_id}..."
+}
+
+/// Applies a completed toolchain report to the panel and logs its summary to the Console.
+pub fn Editor.set_toolchain_report(mut e: Editor, target_id: str, ok: bool, checks: Vec<ToolchainCheckView>, missing: Vec<str>) {
+    let was_open = e.toolchain_ui.open
+    if e.toolchain_ui.apply_report(target_id, ok, checks, missing) && was_open {
+        let n = e.toolchain_ui.checks.len()
+        if ok {
+            e.log_info("Toolchain ${target_id} ok (${n} checks)")
+        } else {
+            e.log_warn("Toolchain ${target_id} incomplete (${e.toolchain_ui.missing.len()} missing)")
+        }
+    }
+}
+
+/// Replaces the target picker options (the app passes the live `hemora.build` registry).
+pub fn Editor.set_build_targets(mut e: Editor, targets: Vec<BuildTargetOption>) {
+    e.build_ui.set_targets(targets)
+}
+
+/// Selects a build target by registry id (e.g. "web-wasm"); returns false if unknown.
+pub fn Editor.select_build_target(mut e: Editor, id: str) -> bool {
+    let ok = e.build_ui.select_id(id)
+    if ok {
+        e.status = e.build_ui.status_text.clone()
+        e.refresh_toolchain_if_open()
+    }
+    ok
+}
+
+/// Applies live phase progress from the background build worker.
+pub fn Editor.sync_build_progress(mut e: Editor, current_index: u64, current_name: str, completed: u64, detail: str) {
+    e.build_ui.sync_progress(current_index, current_name, completed, detail)
+}
+
+/// Applies a completed build result and logs it to the editor console.
+pub fn Editor.finish_build(mut e: Editor, outcome: BuildOutcome) {
+    let target = e.build_ui.selected_target_id()
+    let profile = e.build_ui.profile_name()
+    let ok = outcome.ok
+    let cancelled = outcome.cancelled
+    let duration_ms = outcome.duration_ms
+    let native_cache_hit = outcome.native_cache_hit
+    e.build_ui.finish_build(outcome)
+    if cancelled {
+        e.log_info("Build ${target} (${profile}) cancelled")
+    } else if ok {
+        let cache = if native_cache_hit { " (native cache hit)" } else { "" }
+        let pkg = if outcome.package_path.len() > 0u64 { " -> ${outcome.package_path}" } else { "" }
+        e.log_info("Build ${target} (${profile}) ok in ${duration_ms} ms${cache}${pkg}")
+    } else {
+        e.log_error("Build ${target} (${profile}) failed: ${outcome.error}")
+    }
 }
 
 pub fn Editor.hierarchy_row(e: Editor, i: u64) -> hemora.core.Rect {
@@ -468,6 +635,38 @@ pub fn Editor.mouse_down_at(mut e: Editor, x: f32, y: f32, now_ms: f64) {
         }
         let _ = e.commit_edit()
     }
+    // Target picker dropdown is an overlay: consume clicks while it is open.
+    if e.build_ui.picker_open {
+        for i in 0..e.build_ui.targets.len() {
+            if hemora.core.Rect.contains(e.build_target_row_rect(i), x, y) {
+                e.build_ui.select_index(i)
+                e.status = "Build target: ${e.build_ui.selected_target_id()}"
+                e.refresh_toolchain_if_open()
+                return
+            }
+        }
+        e.build_ui.picker_open = false
+        if hemora.core.Rect.contains(e.build_target_button(), x, y) {
+            return
+        }
+        return
+    }
+    // Toolchain diagnostics panel is an overlay: consume clicks inside it.
+    if e.toolchain_ui.open && hemora.core.Rect.contains(e.toolchain_panel_rect(), x, y) {
+        if hemora.core.Rect.contains(e.toolchain_close_button(), x, y) {
+            e.toggle_toolchain_panel()
+            return
+        }
+        if hemora.core.Rect.contains(e.toolchain_refresh_button(), x, y) {
+            e.refresh_toolchain_panel()
+            return
+        }
+        return
+    }
+    if e.build_ui.running && hemora.core.Rect.contains(e.build_cancel_button(), x, y) {
+        let _ = e.cancel_build()
+        return
+    }
     if hemora.core.Rect.contains(e.hierarchy_resize_handle(), x, y) {
         e.console_search_focused = false
         e.text_dragging = false
@@ -515,6 +714,34 @@ pub fn Editor.mouse_down_at(mut e: Editor, x: f32, y: f32, now_ms: f64) {
     }
     if hemora.core.Rect.contains(e.play_view_button(), x, y) {
         e.toggle_play_view()
+        return
+    }
+    if hemora.core.Rect.contains(e.build_target_button(), x, y) {
+        e.build_ui.picker_open = !e.build_ui.picker_open
+        e.status = "Choose build target (${e.build_ui.targets.len()} targets)"
+        return
+    }
+    if hemora.core.Rect.contains(e.build_profile_button(), x, y) {
+        e.build_ui.toggle_profile()
+        e.status = e.build_ui.status_text.clone()
+        return
+    }
+    if hemora.core.Rect.contains(e.toolchain_button(), x, y) {
+        e.toggle_toolchain_panel()
+        return
+    }
+    if hemora.core.Rect.contains(e.build_button(), x, y) {
+        if e.build_ui.running {
+            let _ = e.cancel_build()
+            return
+        }
+        if !e.build_ui.selected_target_buildable() {
+            e.log_warn("Build target ${e.build_ui.selected_target_id()} is not buildable (${e.build_ui.selected_target_status()})")
+            return
+        }
+        let _ = e.build_ui.start_build()
+        e.status = e.build_ui.status_text.clone()
+        e.log_info("Building ${e.build_ui.selected_target_id()} (${e.build_ui.profile_name()})...")
         return
     }
     if hemora.core.Rect.contains(e.console_clear_button(), x, y) {
@@ -941,7 +1168,27 @@ pub fn Editor.mark_save_failed(mut e: Editor, reason: str) {
 pub fn Editor.build_items(e: Editor) -> Vec<hemora.core.Item> {
     let c = Canvas.new(e.layout.height)
     e.draw_into(mut c)
-    Canvas.build(move c)
+    let out = Canvas.build(move c)
+    if e.build_ui.running || e.build_ui.has_result || e.build_ui.picker_open || e.toolchain_ui.open {
+        let oc = Canvas.new(e.layout.height)
+        e.draw_overlays(mut oc)
+        let overlays = Canvas.build(move oc)
+        for i in 0..overlays.len() { out.push(overlays[i]) }
+    }
+    out
+}
+
+priv fn Editor.draw_overlays(e: Editor, mut c: Canvas) {
+    let font = Font.default()
+    if e.build_ui.running || e.build_ui.has_result {
+        draw_build_progress(mut c, font, e)
+    }
+    if e.toolchain_ui.open {
+        draw_toolchain_panel(mut c, font, e)
+    }
+    if e.build_ui.picker_open {
+        draw_build_picker(mut c, font, e)
+    }
 }
 
 priv fn draw_panel(mut c: Canvas, font: Font, r: hemora.core.Rect, title: str, right: str, fill_content: bool) {
@@ -964,6 +1211,189 @@ priv fn draw_button(mut c: Canvas, font: Font, r: hemora.core.Rect, label: str, 
     c.text(font, r.x + (r.w - tw) * 0.5, r.y + 2.0, label, if hot { COL_TEXT } else { COL_TEXT_DIM }, 1.0)
 }
 
+priv fn build_status_color(status: str) -> u32 {
+    if status == "implemented-verified" { COL_GOOD }
+    else if status == "blocked-by-sdk" { COL_ERROR }
+    else if status == "research-required" { COL_TEXT_DIM }
+    else { COL_WARN }
+}
+
+priv fn build_package_label(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 && path.byte(i - 1u64) != 47u8 { i -= 1u64 }
+    let name = path[i..].clone()
+    if name.len() == 0u64 { path.clone() } else { name }
+}
+
+priv fn draw_build_progress(mut c: Canvas, font: Font, e: Editor) {
+    let b = e.build_ui
+    let pr = e.build_progress_rect()
+    c.rect(pr.x, pr.y, pr.w, pr.h, 0x151b24f2)
+    c.frame(pr, if b.running { COL_ACCENT } else if b.cancelled { COL_WARN } else if b.ok { COL_GOOD } else { COL_ERROR }, 1.0)
+    let title = "BUILD  ${b.selected_target_id()}  (${b.profile_name()})"
+    c.text_max(font, pr.x + 10.0, pr.y + 5.0, title, COL_ACCENT, 1.0, pr.w - 70.0)
+    let count = "${b.completed}/${b.phase_count()}"
+    let cw = font.text_width(count, 1.0)
+    c.text(font, pr.x + pr.w - cw - 10.0, pr.y + 5.0, count, COL_TEXT_DIM, 1.0)
+    // progress bar
+    let bar = hemora.core.Rect.new(pr.x + 10.0, pr.y + 24.0, pr.w - 20.0, 6.0)
+    c.rect(bar.x, bar.y, bar.w, bar.h, COL_PANEL_HEADER)
+    let frac = std.f32.clamp(b.progress_fraction(), 0.0, 1.0)
+    if frac > 0.0 {
+        let fill = if b.running { COL_ACCENT } else if b.cancelled { COL_WARN } else if b.ok { COL_GOOD } else { COL_ERROR }
+        c.rect(bar.x, bar.y, bar.w * frac, bar.h, fill)
+    }
+    // phase rows
+    for i in 0..b.phases.len() {
+        let ph = b.phases[i]
+        let ry = pr.y + 38.0 + i.to_f32() * 16.0
+        let (tag, col) = match ph.status {
+            .Pending => ("[  ]", COL_TEXT_DIM),
+            .Running => ("[..]", COL_ACCENT),
+            .Ok => ("[ok]", COL_GOOD),
+            .Failed => ("[!!]", COL_ERROR),
+        }
+        c.text(font, pr.x + 10.0, ry, tag, col, 1.0)
+        c.text_max(font, pr.x + 48.0, ry, ph.name, if ph.status is .Pending { COL_TEXT_DIM } else { COL_TEXT }, 1.0, 80.0)
+        let info = if ph.duration_ms > 0u64 {
+            "${ph.duration_ms}ms"
+        } else if ph.detail.len() > 0u64 {
+            ph.detail.clone()
+        } else {
+            ""
+        }
+        if info.len() > 0u64 {
+            let iw = font.text_width(info, 1.0)
+            let max_w = pr.w - 142.0
+            if iw <= max_w {
+                c.text(font, pr.x + pr.w - iw - 10.0, ry, info, COL_TEXT_DIM, 1.0)
+            } else {
+                c.text_max(font, pr.x + 132.0, ry, info, COL_TEXT_DIM, 1.0, max_w)
+            }
+        }
+    }
+    // footer: live detail, package path, error, or cancelled; Cancel button while running
+    let footer = if b.running {
+        if b.cancel_requested {
+            "cancelling..."
+        } else if b.current_detail.len() > 0u64 {
+            b.current_detail.clone()
+        } else {
+            "working..."
+        }
+    } else if b.cancelled {
+        if b.error_text.len() > 0u64 { b.error_text.clone() } else { "build cancelled" }
+    } else if b.ok {
+        if b.package_path.len() > 0u64 { "package: ${build_package_label(b.package_path)}" } else { "build ok in ${b.duration_ms} ms" }
+    } else {
+        if b.error_text.len() > 0u64 { b.error_text.clone() } else { "build failed" }
+    }
+    let fcol = if b.running { if b.cancel_requested { COL_WARN } else { COL_TEXT_DIM } } else if b.cancelled { COL_WARN } else if b.ok { COL_GOOD } else { COL_ERROR }
+    let footer_w = if b.running { pr.w - 90.0 } else { pr.w - 20.0 }
+    c.text_max(font, pr.x + 10.0, pr.y + pr.h - 22.0, footer, fcol, 1.0, footer_w)
+    if b.running {
+        let cbtn = e.build_cancel_button()
+        c.rect(cbtn.x, cbtn.y, cbtn.w, cbtn.h, if b.cancel_requested { COL_BUTTON } else { 0x7f1d1dff })
+        c.frame(cbtn, COL_WARN, 1.0)
+        let clabel = if b.cancel_requested { "..." } else { "Cancel" }
+        let clw = font.text_width(clabel, 1.0)
+        c.text(font, cbtn.x + (cbtn.w - clw) * 0.5, cbtn.y + 1.0, clabel, if b.cancel_requested { COL_TEXT_DIM } else { COL_TEXT }, 1.0)
+    }
+}
+
+priv fn draw_toolchain_panel(mut c: Canvas, font: Font, e: Editor) {
+    let t = e.toolchain_ui
+    let pr = e.toolchain_panel_rect()
+    let border = if t.pending { COL_ACCENT } else if t.has_report { if t.ok { COL_GOOD } else { COL_ERROR } } else { COL_BORDER }
+    c.rect(pr.x, pr.y, pr.w, pr.h, COL_PANEL)
+    c.frame(pr, border, 1.0)
+    c.text(font, pr.x + 10.0, pr.y + 6.0, "TOOLCHAIN DIAGNOSTICS", COL_ACCENT, 1.0)
+    let rb = e.toolchain_refresh_button()
+    let cb = e.toolchain_close_button()
+    let summary = if t.pending {
+        "checking..."
+    } else if t.has_report {
+        if t.ok { "ready" } else { "incomplete" }
+    } else {
+        "no report"
+    }
+    let sw = font.text_width(summary, 1.0)
+    let scol = if t.pending { COL_ACCENT } else if t.has_report { if t.ok { COL_GOOD } else { COL_ERROR } } else { COL_TEXT_DIM }
+    c.text(font, rb.x - sw - 10.0, pr.y + 6.0, summary, scol, 1.0)
+    draw_button(mut c, font, rb, "Refresh", t.pending)
+    c.rect(cb.x, cb.y, cb.w, cb.h, COL_BUTTON)
+    c.frame(cb, COL_BORDER, 1.0)
+    c.text(font, cb.x + 7.0, cb.y + 1.0, "x", COL_TEXT, 1.0)
+    let target_label = if t.target_id.len() > 0u64 {
+        "target: ${t.target_name} (${t.target_id}) - ${t.target_status}"
+    } else {
+        "no target selected"
+    }
+    c.text_max(font, pr.x + 10.0, pr.y + 30.0, target_label, COL_TEXT, 1.0, pr.w - 20.0)
+    c.rect(pr.x + 10.0, pr.y + 48.0, pr.w - 20.0, 1.0, COL_BORDER)
+    let list_top = pr.y + 56.0
+    let list_bottom = pr.y + pr.h - 24.0
+    if t.checks.len() == 0u64 {
+        let msg = if t.pending {
+            "Running toolchain probes..."
+        } else if t.has_report {
+            "No toolchain checks reported."
+        } else {
+            "Press Refresh to check the selected target's toolchain."
+        }
+        c.text_max(font, pr.x + 10.0, list_top + 8.0, msg, if t.pending { COL_ACCENT } else { COL_TEXT_DIM }, 1.0, pr.w - 20.0)
+    } else {
+        let y = list_top
+        for i in 0..t.checks.len() {
+            if y + 28.0 > list_bottom { break }
+            let chk = t.checks[i]
+            let tag = if chk.ok { "[ok]" } else if chk.required { "[!!]" } else { "[--]" }
+            let col = if chk.ok { COL_GOOD } else if chk.required { COL_ERROR } else { COL_TEXT_DIM }
+            c.text(font, pr.x + 10.0, y, tag, col, 1.0)
+            let name = if chk.required { chk.name.clone() } else { "${chk.name} (optional)" }
+            c.text_max(font, pr.x + 48.0, y, name, if chk.ok { COL_TEXT } else if chk.required { COL_ERROR } else { COL_TEXT_DIM }, 1.0, pr.w - 60.0)
+            c.text_max(font, pr.x + 48.0, y + 14.0, chk.detail, COL_TEXT_DIM, 1.0, pr.w - 60.0)
+            y += 30.0
+            if !chk.ok && chk.hint.len() > 0u64 {
+                let hh = c.text_wrap(font, pr.x + 48.0, y, chk.hint, COL_WARN, 1.0, pr.w - 60.0, 13.0)
+                y += hh + 4.0
+            }
+            y += 2.0
+        }
+    }
+    let footer = if t.pending {
+        if t.has_report { "Refreshing toolchain checks..." } else { "Checking toolchain..." }
+    } else if t.has_report {
+        if t.ok { "All required checks passed" } else { "${t.missing.len()} required check(s) missing - see hints above" }
+    } else {
+        t.status_text.clone()
+    }
+    let fcol = if t.pending { COL_ACCENT } else if t.has_report { if t.ok { COL_GOOD } else { COL_ERROR } } else { COL_TEXT_DIM }
+    c.text_max(font, pr.x + 10.0, pr.y + pr.h - 20.0, footer, fcol, 1.0, pr.w - 20.0)
+}
+
+priv fn draw_build_picker(mut c: Canvas, font: Font, e: Editor) {
+    let b = e.build_ui
+    let pr = e.build_picker_rect()
+    c.rect(pr.x, pr.y, pr.w, pr.h, COL_PANEL)
+    c.frame(pr, COL_ACCENT, 1.0)
+    c.text(font, pr.x + 8.0, pr.y + 4.0, "SELECT BUILD TARGET", COL_ACCENT, 1.0)
+    let sel = b.selected_target_index()
+    for i in 0..b.targets.len() {
+        let t = b.targets[i]
+        let row = e.build_target_row_rect(i)
+        if i == sel {
+            c.rect(row.x, row.y, row.w, row.h, COL_SELECT)
+        } else if hemora.core.Rect.contains(row, e.mouse_x, e.mouse_y) {
+            c.rect(row.x, row.y, row.w, row.h, COL_BUTTON)
+        }
+        let scol = build_status_color(t.status)
+        let sw = font.text_width(t.status, 1.0)
+        c.text_max(font, row.x + 4.0, row.y + 1.0, t.id, if t.buildable { COL_TEXT } else { COL_TEXT_DIM }, 1.0, row.w - sw - 12.0)
+        c.text(font, row.x + row.w - sw - 4.0, row.y + 1.0, t.status, scol, 1.0)
+    }
+}
+
 priv fn Editor.draw_into(e: Editor, mut c: Canvas) {
     let font = Font.default()
     let l = e.layout
@@ -975,7 +1405,7 @@ priv fn Editor.draw_into(e: Editor, mut c: Canvas) {
     c.rect(tb.x, tb.y, tb.w, tb.h, COL_PANEL_HEADER)
     c.rect(tb.x, tb.y + tb.h - 1.0, tb.w, 1.0, COL_BORDER)
     c.text(font, 12.0, 9.0, "HEMORA EDITOR", COL_ACCENT, 1.0)
-    c.text(font, 136.0, 9.0, "2D + 3D  |  CODE + NODE CODE", COL_TEXT_DIM, 1.0)
+    c.text(font, 136.0, 9.0, "2D + 3D | NODE CODE", COL_TEXT_DIM, 1.0)
     draw_button(mut c, font, e.undo_button(), "Undo", e.graph.can_undo())
     draw_button(mut c, font, e.redo_button(), "Redo", e.graph.can_redo())
     let pb = e.play_button()
@@ -992,6 +1422,49 @@ priv fn Editor.draw_into(e: Editor, mut c: Canvas) {
     }
     let view_label = if e.play_view_3d { "View: 3D" } else { "View: 2D" }
     draw_button(mut c, font, e.play_view_button(), view_label, e.playing)
+    // Build controls: Build/Cancel button, target picker, profile toggle, compact status.
+    let bb = e.build_button()
+    let ben = e.build_button_enabled()
+    let running = e.build_ui.running
+    let cancelling = e.build_ui.cancel_requested
+    let blabel = if running { if cancelling { "..." } else { "Cancel" } } else { "Build" }
+    let bfill = if running { if cancelling { COL_BUTTON } else { 0x7f1d1dff } } else if ben { COL_ACCENT_DIM } else { COL_BUTTON }
+    let bframe = if running { COL_WARN } else if ben { COL_ACCENT } else { COL_BORDER }
+    let btext = if running { if cancelling { COL_TEXT_DIM } else { COL_TEXT } } else if ben { COL_TEXT } else { COL_TEXT_DIM }
+    c.rect(bb.x, bb.y, bb.w, bb.h, bfill)
+    c.frame(bb, bframe, 1.0)
+    let blw = font.text_width(blabel, 1.0)
+    c.text(font, bb.x + (bb.w - blw) * 0.5, bb.y + 2.0, blabel, btext, 1.0)
+    let tbtn = e.build_target_button()
+    c.rect(tbtn.x, tbtn.y, tbtn.w, tbtn.h, if e.build_ui.picker_open { COL_NODE_SEL } else { COL_BUTTON })
+    c.frame(tbtn, if e.build_ui.picker_open { COL_ACCENT } else { COL_BORDER }, 1.0)
+    let tid = e.build_ui.selected_target_id()
+    let tlabel = if tid.len() > 0u64 { "${tid} v" } else { "no target" }
+    c.text_max(font, tbtn.x + 5.0, tbtn.y + 2.0, tlabel, COL_TEXT, 1.0, tbtn.w - 10.0)
+    draw_button(mut c, font, e.build_profile_button(), if e.build_ui.profile_release { "Release" } else { "Debug" }, e.build_ui.profile_release)
+    let bsr = e.build_status_rect()
+    let bst = if e.build_ui.running {
+        if e.build_ui.cancel_requested { "cancel" } else { "${e.build_ui.completed}/${e.build_ui.phase_count()}" }
+    } else if e.build_ui.has_result {
+        if e.build_ui.cancelled { "cancel" } else if e.build_ui.ok { "ok" } else { "failed" }
+    } else {
+        "idle"
+    }
+    let bcol = if e.build_ui.running {
+        if e.build_ui.cancel_requested { COL_WARN } else { COL_ACCENT }
+    } else if e.build_ui.has_result {
+        if e.build_ui.cancelled { COL_WARN } else if e.build_ui.ok { COL_GOOD } else { COL_ERROR }
+    } else {
+        COL_TEXT_DIM
+    }
+    c.text_max(font, bsr.x, bsr.y + 2.0, bst, bcol, 1.0, bsr.w)
+    let tcbtn = e.toolchain_button()
+    let tchot = e.toolchain_ui.open
+    c.rect(tcbtn.x, tcbtn.y, tcbtn.w, tcbtn.h, if tchot { COL_NODE_SEL } else { COL_BUTTON })
+    c.frame(tcbtn, if tchot { COL_ACCENT } else { COL_BORDER }, 1.0)
+    let tclabel = "Toolchain"
+    let tclw = font.text_width(tclabel, 1.0)
+    c.text(font, tcbtn.x + (tcbtn.w - tclw) * 0.5, tcbtn.y + 2.0, tclabel, COL_TEXT, 1.0)
     let sb = e.save_button()
     let hot = e.graph.dirty
     c.rect(sb.x, sb.y, sb.w, sb.h, if hot { COL_ACCENT } else { COL_BUTTON })
@@ -1277,6 +1750,8 @@ priv fn Editor.draw_into(e: Editor, mut c: Canvas) {
         c.rect(canvas.x + in_r.x, canvas.y + in_r.y, in_r.w, in_r.h, COL_TEXT_DIM)
         c.rect(canvas.x + out_r.x, canvas.y + out_r.y, out_r.w, out_r.h, if sel { COL_ACCENT } else { COL_PORT })
     }
+
+    // Build overlays are drawn on a separate canvas layer in `build_items`.
 
     // ---- Status bar ----
     let sr = l.status
@@ -1985,4 +2460,198 @@ test "editor panels: hierarchy/tools divider resizes both panels independently" 
     assert e.layout.hierarchy.h == HIERARCHY_MIN_H
     e.set_hierarchy_height(9999.0)
     assert e.layout.hierarchy.h == body_h - TOOLS_MIN_H && e.layout.tools.h == TOOLS_MIN_H
+}
+
+test "editor build ui: target picker, profile, build request, and phase progress" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    let e = Editor.new(1280.0, 720.0, move graph, "out/build_ui.json", "build_ui.json", move objects)
+    // Default target registry is available and the toolbar controls do not overlap.
+    assert e.build_ui.targets.len() == 16u64
+    assert e.build_ui.selected_target_id() == "linux-x64"
+    let bb = e.build_button()
+    let tb = e.build_target_button()
+    let pb = e.build_profile_button()
+    let st = e.build_status_rect()
+    let tc = e.toolchain_button()
+    assert bb.x + bb.w <= tb.x && tb.x + tb.w <= pb.x && pb.x + pb.w <= st.x
+    assert st.x + st.w <= tc.x && tc.x + tc.w <= e.save_button().x - 8.0
+    assert e.build_button_enabled()
+
+    // Open the target picker and choose web-wasm from the dropdown rows.
+    e.mouse_down(tb.x + 4.0, tb.y + 4.0)
+    assert e.build_ui.picker_open
+    let row_web = e.build_target_row_rect(8u64)
+    e.mouse_down(row_web.x + 4.0, row_web.y + 4.0)
+    assert !e.build_ui.picker_open && e.build_ui.selected_target_id() == "web-wasm"
+    assert e.status.contains("web-wasm")
+
+    // Clicking outside the open picker closes it without triggering underlying controls.
+    e.mouse_down(tb.x + 4.0, tb.y + 4.0)
+    assert e.build_ui.picker_open
+    e.mouse_down(300.0, 300.0)
+    assert !e.build_ui.picker_open && !e.build_ui.running && !e.build_ui.build_requested
+
+    // Toggle the profile button and start a build.
+    e.mouse_down(pb.x + 4.0, pb.y + 4.0)
+    assert e.build_ui.profile_release && e.build_ui.profile_name() == "release"
+    e.mouse_down(bb.x + 4.0, bb.y + 4.0)
+    assert e.build_ui.running && e.build_ui.build_requested && e.console.count() >= 1u64
+    assert e.build_ui.phases[0].status is .Running
+    e.build_ui.build_requested = false
+
+    // While running, the Build button becomes Cancel and requests cancellation once.
+    let cancels_before = e.console.count()
+    e.mouse_down(bb.x + 4.0, bb.y + 4.0)
+    assert e.build_ui.cancel_requested && e.status.contains("Cancelling")
+    assert e.console.count() == cancels_before + 1u64
+    e.mouse_down(bb.x + 4.0, bb.y + 4.0)
+    assert e.console.count() == cancels_before + 1u64
+
+    // Live progress updates the phase rows and compact toolbar status.
+    e.sync_build_progress(2u64, "assets", 2u64, "3 compiled, 0 skipped")
+    assert e.build_ui.phases[0].status is .Ok && e.build_ui.phases[1].status is .Ok
+    assert e.build_ui.phases[2].status is .Running && e.build_ui.phases[3].status is .Pending
+    assert e.build_ui.completed == 2u64 && e.build_ui.current_name == "assets"
+    // The progress card is drawn inside the viewport while running.
+    let pr = e.build_progress_rect()
+    let vc = content_rect(e.layout.viewport)
+    assert pr.x >= vc.x && pr.y >= vc.y && pr.x + pr.w <= vc.x + vc.w && pr.y + pr.h <= vc.y + vc.h
+    let cbtn = e.build_cancel_button()
+    assert hemora.core.Rect.contains(pr, cbtn.x, cbtn.y)
+    let running_items = Editor.build_items(e).len()
+    assert running_items > 0u64
+
+    // Finish with a failure; the phase list keeps all six phases and logs the error.
+    let phases: Vec<BuildPhaseView> = []
+    phases.push(BuildPhaseView { name: "validate", status: .Ok, duration_ms: 1u64, detail: "ok" })
+    phases.push(BuildPhaseView { name: "toolchain", status: .Ok, duration_ms: 2u64, detail: "ok" })
+    phases.push(BuildPhaseView { name: "assets", status: .Failed, duration_ms: 3u64, detail: "bad shader" })
+    e.finish_build(BuildOutcome {
+        ok: false,
+        cancelled: false,
+        phases,
+        error: "assets: bad shader",
+        package_path: "",
+        duration_ms: 12u64,
+        native_cache_hit: false,
+    })
+    assert !e.build_ui.running && e.build_ui.has_result && !e.build_ui.ok && !e.build_ui.cancelled && !e.build_ui.cancel_requested
+    assert e.build_ui.phases.len() == 6u64 && e.build_ui.phases[2].status is .Failed
+    assert e.console.error_count() >= 1u64 && e.status.contains("failed")
+
+    // A blocked target cannot start a build; clicking Build logs a warning instead.
+    assert e.select_build_target("ps5")
+    assert !e.build_button_enabled()
+    let warns_before = e.console.warning_count()
+    e.mouse_down(bb.x + 4.0, bb.y + 4.0)
+    assert !e.build_ui.build_requested && !e.build_ui.running
+    assert e.console.warning_count() == warns_before + 1u64
+
+    // A successful result updates the status and stores package/cache info.
+    assert e.select_build_target("linux-x64")
+    let ok_phases: Vec<BuildPhaseView> = []
+    for i in 0..6u64 {
+        ok_phases.push(BuildPhaseView { name: build_phase_names()[i].clone(), status: .Ok, duration_ms: i + 1u64, detail: "ok" })
+    }
+    e.finish_build(BuildOutcome {
+        ok: true,
+        cancelled: false,
+        phases: ok_phases,
+        error: "",
+        package_path: "out/game-linux-x64-debug.tar",
+        duration_ms: 180u64,
+        native_cache_hit: true,
+    })
+    assert e.build_ui.ok && e.build_ui.native_cache_hit && e.build_ui.package_path.ends_with(".tar")
+    assert e.status.contains("180") && e.build_ui.progress_fraction() == 1.0
+
+    // Start another build, cancel from the progress card, and apply a cancelled result.
+    assert e.build_ui.start_build()
+    e.build_ui.build_requested = false
+    e.mouse_down(cbtn.x + 4.0, cbtn.y + 4.0)
+    assert e.build_ui.cancel_requested
+    let infos_before = e.console.count()
+    e.finish_build(BuildOutcome {
+        ok: false,
+        cancelled: true,
+        phases: [],
+        error: "build cancelled",
+        package_path: "",
+        duration_ms: 5u64,
+        native_cache_hit: false,
+    })
+    assert !e.build_ui.running && e.build_ui.has_result && e.build_ui.cancelled && !e.build_ui.ok
+    assert e.build_ui.status_text == "Build cancelled" && e.status.contains("cancelled")
+    assert e.console.count() == infos_before + 1u64
+}
+
+test "editor toolchain diagnostics: toggle, refresh, target switch, and report" {
+    let graph = hemora.script.Builder.new()
+        .op(.Move { entity: 97u64, dx: 1.5, dy: 0.0 })
+        .build()
+    let objects: Vec<SceneObject> = []
+    let e = Editor.new(1280.0, 720.0, move graph, "out/toolchain_ui.json", "toolchain_ui.json", move objects)
+    let tc = e.toolchain_button()
+    let st = e.build_status_rect()
+    assert st.x + st.w <= tc.x && tc.x + tc.w <= e.save_button().x - 8.0
+    assert !e.toolchain_ui.open && !e.toolchain_ui.refresh_requested
+    let items_before = Editor.build_items(e).len()
+
+    // Toolbar button opens the panel and requests a check for the selected target.
+    e.mouse_down(tc.x + 4.0, tc.y + 4.0)
+    assert e.toolchain_ui.open && e.toolchain_ui.pending && e.toolchain_ui.refresh_requested
+    assert e.toolchain_ui.target_id == "linux-x64"
+    let pr = e.toolchain_panel_rect()
+    let vc = content_rect(e.layout.viewport)
+    assert pr.x >= vc.x && pr.y >= vc.y && pr.x + pr.w <= vc.x + vc.w && pr.y + pr.h <= vc.y + vc.h
+    let rb = e.toolchain_refresh_button()
+    let cb = e.toolchain_close_button()
+    assert hemora.core.Rect.contains(pr, rb.x, rb.y) && hemora.core.Rect.contains(pr, cb.x, cb.y)
+    assert Editor.build_items(e).len() > items_before
+
+    // Applying a failed report fills the panel and logs a warning.
+    e.toolchain_ui.refresh_requested = false
+    let checks: Vec<ToolchainCheckView> = []
+    checks.push(ToolchainCheckView { name: "blood", ok: true, detail: "blood 0.0.28", hint: "", required: true })
+    checks.push(ToolchainCheckView { name: "clang", ok: false, detail: "clang not found on PATH", hint: "Install Clang 19+ (Debian/Ubuntu: apt-get install clang lld) or set BLOOD_CC=/path/to/clang.", required: true })
+    let missing: Vec<str> = []
+    missing.push("clang: clang not found on PATH")
+    let warns = e.console.warning_count()
+    e.set_toolchain_report("linux-x64", false, checks, missing)
+    assert !e.toolchain_ui.pending && e.toolchain_ui.has_report && !e.toolchain_ui.ok
+    assert e.toolchain_ui.checks.len() == 2u64 && e.toolchain_ui.missing.len() == 1u64
+    assert e.console.warning_count() == warns + 1u64
+    assert Editor.build_items(e).len() > items_before
+
+    // A stale report for another target is ignored.
+    let none: Vec<str> = []
+    e.set_toolchain_report("web-wasm", true, checks, none)
+    assert e.toolchain_ui.target_id == "linux-x64" && !e.toolchain_ui.ok
+
+    // Selecting another target while open clears the old checks and requests a fresh check.
+    assert e.select_build_target("web-wasm")
+    assert e.toolchain_ui.target_id == "web-wasm" && e.toolchain_ui.pending && e.toolchain_ui.refresh_requested
+    assert e.toolchain_ui.checks.len() == 0u64 && !e.toolchain_ui.has_report
+    e.toolchain_ui.refresh_requested = false
+
+    // Clicking inside the panel is consumed; Refresh requests a new check.
+    e.mouse_down(pr.x + 10.0, pr.y + 80.0)
+    assert e.toolchain_ui.open
+    e.mouse_down(rb.x + 4.0, rb.y + 4.0)
+    assert e.toolchain_ui.refresh_requested && e.status.contains("web-wasm")
+
+    // Applying a passing report marks the panel ready.
+    let web_checks: Vec<ToolchainCheckView> = []
+    web_checks.push(ToolchainCheckView { name: "wasm-ld", ok: true, detail: "Debian LLD 19.1.7", hint: "", required: true })
+    e.set_toolchain_report("web-wasm", true, web_checks, none)
+    assert e.toolchain_ui.ok && e.toolchain_ui.has_report && !e.toolchain_ui.pending
+
+    // Close button closes the panel; toolbar button reopens it.
+    e.mouse_down(cb.x + 4.0, cb.y + 4.0)
+    assert !e.toolchain_ui.open
+    e.mouse_down(tc.x + 4.0, tc.y + 4.0)
+    assert e.toolchain_ui.open && e.toolchain_ui.refresh_requested
 }

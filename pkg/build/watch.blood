@@ -1,0 +1,68 @@
+namespace hemora.build
+
+/// Sleeps for `ms` milliseconds using the task scheduler.
+pub fn sleep_ms(ms: u64) -> bool needs { std.tasks.Tasks } {
+    if ms == 0u64 { return true }
+    std.tasks.sleep(std.time.millis(ms.to_i64())) catch { std.tasks.Cancelled => return false }
+    true
+}
+
+/// Polls the project's input fingerprint until it differs from `previous`, returning the
+/// new fingerprint. Returns an empty string when cancelled.
+pub fn wait_for_change(config: BuildConfig, previous: str, poll_ms: u64, control: BuildControl) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    while true {
+        if control.cancelled { return "" }
+        if !sleep_ms(poll_ms) { return "" }
+        if control.cancelled { return "" }
+        let fp = watch_fingerprint(config)
+        if fp != previous { return fp }
+    }
+    ""
+}
+
+/// Runs a build, then rebuilds whenever any source or asset input changes. Stops after
+/// `max_runs` total builds when `max_runs > 0`, otherwise runs until cancelled. The
+/// callback receives each build result.
+pub fn watch_loop(
+    config: BuildConfig,
+    control: BuildControl,
+    max_runs: u64,
+    poll_ms: u64,
+    on_build: |BuildResult| -> (),
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let mut_runs: u64 = 0u64
+    let fp = watch_fingerprint(config)
+    let mut_fp = fp
+    while true {
+        let result = run_build(config, control)
+        on_build(result)
+        mut_runs += 1u64
+        if control.cancelled { return mut_runs }
+        if max_runs > 0u64 && mut_runs >= max_runs { return mut_runs }
+        let next = wait_for_change(config, mut_fp, poll_ms, control)
+        if next.len() == 0u64 { return mut_runs }
+        mut_fp = next
+    }
+    mut_runs
+}
+
+test "watch fingerprint changes when a source file changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let base = "out/build_watch_test"
+        hemora.live.remove_tree_if_exists(base)?
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.write_text("${base}/package.blood", "Package {\n    name: \"watchfix\"\n    version: \"0.1.0\"\n    entry: \"watchfix.main\"\n    caps: [std.sys.Stdio]\n}\n")?
+        std.sys.write_text("${base}/main.blood", "namespace watchfix\npub fn main() -> u8 { 0u8 }\n")?
+        let cfg = BuildConfig.new(base, "watchfix", "watchfix.main").with_target("linux-x64")
+        let f1 = watch_fingerprint(cfg)
+        assert f1.len() == 64u64
+        std.sys.write_text("${base}/main.blood", "namespace watchfix\npub fn main() -> u8 { 1u8 }\n")?
+        let f2 = watch_fingerprint(cfg)
+        assert f1 != f2
+        // A different profile is part of the fingerprint.
+        let rel = cfg.clone()
+        rel.profile = .Release
+        assert watch_fingerprint(rel) != f2
+        hemora.live.remove_tree_if_exists(base)?
+    }
+}

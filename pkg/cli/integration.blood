@@ -54,13 +54,85 @@ test "cli integration: build, structured output, exit codes, scaffolding, and co
         let dr = run_capture(bin_abs, ["doctor", "--json"].to_vec(), repo)
         assert dr.ok && dr.stdout.contains("\"engine_root\"")
 
+        // Cross-platform build system: registry, toolchain checks, native/web builds,
+        // incremental cache reuse, clean, deploy, and cache stats.
+        let tg = run_capture(bin_abs, ["targets", "--json"].to_vec(), repo)
+        assert tg.ok && tg.stdout.contains("\"command\":\"targets\"") && tg.stdout.contains("\"web-wasm\"") && tg.stdout.contains("\"blocked-by-sdk\"")
+        let tgt = run_capture(bin_abs, ["targets", "--tsv"].to_vec(), repo)
+        assert tgt.ok && tgt.stdout.contains("id\tname\tos\tarch\ttriple\tstatus") && tgt.stdout.contains("linux-x64")
+        let tcl = run_capture(bin_abs, ["toolchain", "check", "--target", "linux-x64", "--json"].to_vec(), repo)
+        assert tcl.ok && tcl.stdout.contains("\"ok\":true")
+        let tcp = run_capture(bin_abs, ["toolchain", "check", "--target", "ps5", "--json"].to_vec(), repo)
+        assert tcp.code == 1 && tcp.stdout.contains("\"ok\":false") && tcp.stdout.contains("target-status")
+        let tcw = run_capture(bin_abs, ["toolchain", "check", "--target", "windows-x64", "--json"].to_vec(), repo)
+        assert tcw.code == 1 && tcw.stdout.contains("windows-sdk")
+
+        let tproj = join_path(work, "targetproj")
+        std.sys.Fs.make_dir_all(join_path(tproj, "assets"))?
+        std.sys.Fs.make_dir_all(join_path(tproj, "shaders"))?
+        std.sys.write_text(join_path(tproj, "package.blood"), "Package {\n    name: \"targetproj\"\n    version: \"0.1.0\"\n    entry: \"targetproj.main\"\n    caps: [.Stdio]\n}\n")?
+        std.sys.write_text(join_path(tproj, "main.blood"), "namespace targetproj\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(\"targetproj ok\\n\")?\n}\n")?
+        std.sys.write_text(join_path(tproj, "assets/patrol.json"), "{\"entry\":0,\"nodes\":[{\"op\":{\"Move\":{\"entity\":0,\"dx\":1.0,\"dy\":0.0}},\"next\":-1}]}\n")?
+        std.sys.write_text(join_path(tproj, "shaders/common.wgsl"), read_file_text("shaders/common.wgsl") ?? "")?
+        std.sys.write_text(join_path(tproj, "shaders/sprite.wgsl"), read_file_text("shaders/sprite.wgsl") ?? "")?
+        let png_bytes = std.sys.Fs.read("examples/demo/assets/circle.png")?
+        std.sys.Fs.write(join_path(tproj, "assets/circle.png"), png_bytes)?
+        let tb1 = run_capture(bin_abs, ["build", tproj.clone(), "--target", "linux-x64", "--jobs", "4", "--json"].to_vec(), repo)
+        assert tb1.ok && tb1.stdout.contains("\"ok\":true") && tb1.stdout.contains("\"native_cache_hit\":false")
+        assert tb1.stdout.contains("\"asset_compiled\":3") && tb1.stdout.contains("\"package\"")
+        assert path_exists(join_path(tproj, "out/build/linux-x64/debug/targetproj"))
+        assert path_exists(join_path(tproj, "out/build/linux-x64/debug/targetproj-linux-x64-debug.tar"))
+        let tb2 = run_capture(bin_abs, ["build", tproj.clone(), "--target", "linux-x64", "--jobs", "4", "--json"].to_vec(), repo)
+        assert tb2.ok && tb2.stdout.contains("\"native_cache_hit\":true") && tb2.stdout.contains("\"compiled\":0") && tb2.stdout.contains("\"skipped\":3")
+        // A shader change recompiles only the shader; the native binary stays cached.
+        let sp_text = read_file_text(join_path(tproj, "shaders/sprite.wgsl")) ?? ""
+        sp_text.push("\n// touch\n")
+        std.sys.write_text(join_path(tproj, "shaders/sprite.wgsl"), sp_text)?
+        let tb3 = run_capture(bin_abs, ["build", tproj.clone(), "--target", "linux-x64", "--jobs", "4", "--json"].to_vec(), repo)
+        assert tb3.ok && tb3.stdout.contains("\"native_cache_hit\":true") && tb3.stdout.contains("\"asset_compiled\":1") && tb3.stdout.contains("\"asset_skipped\":2")
+        let tcache = join_path(tproj, ".hemora/build")
+        let cs = run_capture(bin_abs, ["cache", "stats", "--cache-dir", tcache.clone(), "--json"].to_vec(), repo)
+        assert cs.ok && cs.stdout.contains("\"native_entries\":1") && cs.stdout.contains("\"asset_entries\":3") && cs.stdout.contains("\"builds\":3")
+        let dw = run_capture(bin_abs, ["build", tproj.clone(), "--target", "web-wasm", "--json"].to_vec(), repo)
+        assert dw.ok && dw.stdout.contains("\"ok\":true")
+        assert path_exists(join_path(tproj, "out/build/web-wasm/debug/web/run.mjs"))
+        assert path_exists(join_path(tproj, "out/build/web-wasm/debug/web/targetproj.wasm"))
+        let w1 = run_capture(bin_abs, ["build", tproj.clone(), "--target", "linux-x64", "--watch", "--watch-runs", "1", "--json"].to_vec(), repo)
+        assert w1.ok && w1.stdout.contains("\"ok\":true")
+        let cl = run_capture(bin_abs, ["clean", tproj.clone(), "--target", "linux-x64", "--json"].to_vec(), repo)
+        assert cl.ok && cl.stdout.contains("\"ok\":true") && !path_exists(join_path(tproj, "out/build/linux-x64"))
+        let dep = run_capture(bin_abs, ["deploy", tproj.clone(), "--target", "linux-x64", "--json"].to_vec(), repo)
+        assert dep.ok && dep.stdout.contains("\"ok\":true") && dep.stdout.contains("deployed")
+        assert path_exists(join_path(tproj, "out/build/deploy/linux-x64/debug/targetproj-linux-x64-debug.tar"))
+
+        let wproj = join_path(work, "webproj")
+        std.sys.Fs.make_dir_all(wproj)?
+        std.sys.write_text(join_path(wproj, "package.blood"), "Package {\n    name: \"webproj\"\n    version: \"0.1.0\"\n    entry: \"webproj.main\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"hemora_add\"]\n        common: Link { ld_flags: [\"--allow-undefined\"] }\n    }\n}\n")?
+        std.sys.write_text(join_path(wproj, "main.blood"), "namespace webproj\n@export(\"hemora_add\")\npub fn hemora_add(a: i32, b: i32) -> i32 {\n    a + b\n}\npub fn main() -> u8 { 0u8 }\n")?
+        let wb = run_capture(bin_abs, ["build", wproj.clone(), "--target", "web-browser", "--json"].to_vec(), repo)
+        assert wb.ok && wb.stdout.contains("\"ok\":true")
+        assert path_exists(join_path(wproj, "out/build/web-browser/debug/web/loader.js"))
+        assert path_exists(join_path(wproj, "out/build/web-browser/debug/web/webproj.wasm"))
+
         let engine = join_path(repo, "out/cli_integration/engine")
         std.sys.write_text(join_path(engine, "workspace.blood"), "Workspace {\n    members: [\"pkg/core\"]\n}\n")?
         std.sys.write_text(join_path(engine, "pkg/core/package.blood"), "Package { name: \"hemora.core\" }\n")?
+        let has_git = run_capture("git", ["--version"].to_vec(), repo).ok
         let nw = run_capture(bin_abs, ["new", "games/test", "--template", "2d", "--json"].to_vec(), engine)
         assert nw.ok && nw.stdout.contains("\"name\":\"test\"")
         assert path_exists(join_path(engine, "games/test/hemora.json"))
         assert path_exists(join_path(engine, "games/test/package.blood"))
+        assert path_exists(join_path(engine, "games/test/.gitignore"))
+        assert (read_file_text(join_path(engine, "games/test/.gitignore")) ?? "").contains("/out/\n.hemora/")
+        if has_git {
+            assert path_exists(join_path(engine, "games/test/.git/HEAD"))
+            assert nw.stdout.contains("\"git_initialized\":true")
+        } else {
+            assert nw.stdout.contains("\"git_initialized\":false")
+        }
+        let nw3 = run_capture(bin_abs, ["new", "games/test3d", "--template", "3d", "--json"].to_vec(), engine)
+        assert nw3.ok && nw3.stdout.contains("\"template\":\"3d\"")
+        assert path_exists(join_path(engine, "games/test3d/.gitignore"))
         assert (read_file_text(join_path(engine, "workspace.blood")) ?? "").contains("\"games/test\"")
         let ma = run_capture(bin_abs, ["modules", "add", "live", "--project", "games/test", "--json"].to_vec(), engine)
         assert ma.ok && (read_file_text(join_path(engine, "games/test/package.blood")) ?? "").contains("hemora.live")

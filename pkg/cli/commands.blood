@@ -1,6 +1,9 @@
 namespace hemora.cli
 
-pub fn cmd_build(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { CliError, std.sys.IoError } {
+pub fn cmd_build(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { CliError, std.sys.IoError } {
+    if wants_target_build(parsed) {
+        return cmd_build_target(parsed)?
+    }
     let root = "."
     let cache_arg = ""
     let force = false

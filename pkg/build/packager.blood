@@ -1,0 +1,457 @@
+namespace hemora.build
+
+/// One file inside a package archive or staging directory.
+pub struct ArchiveEntry {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub executable: bool,
+}
+
+pub struct PackOutcome {
+    pub ok: bool,
+    pub error: str,
+    pub package_path: str,
+    pub dir_path: str,
+    pub files: Vec<str>,
+    pub bytes: u64,
+}
+
+pub fn empty_pack(error: str) -> PackOutcome {
+    PackOutcome { ok: false, error: error.clone(), package_path: "", dir_path: "", files: [], bytes: 0u64 }
+}
+
+fn bytes_of_str(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(b)
+}
+
+fn put_str(mut hdr: Vec<u8>, at: u64, s: str) {
+    let n = std.num.min(s.len(), hdr.len() - at)
+    for i in 0..n {
+        hdr[at + i] = s.byte(i)
+    }
+}
+
+fn put_octal(mut hdr: Vec<u8>, at: u64, width: u64, value: u64) {
+    // width includes the trailing NUL byte.
+    let digits = width - 1u64
+    let v = value
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        hdr[at + i] = 48u8 + (v % 8u64).to_u8()
+        v = v / 8u64
+    }
+    hdr[at + digits] = 0u8
+}
+
+fn tar_header(path: str, size: u64, executable: bool, mtime: u64) -> Option<Vec<u8>> {
+    let hdr = Vec.filled(512u64, 0u8)
+    let name = path.clone()
+    let prefix = ""
+    if name.len() > 100u64 {
+        // Split at a slash so the name fits in 100 bytes and prefix in 155 bytes.
+        let split = name.rfind("/") ?? return .None
+        let pre = name[0..split].clone()
+        let base = name[split + 1u64..].clone()
+        if base.len() == 0u64 || base.len() > 100u64 || pre.len() > 155u64 { return .None }
+        name = base
+        prefix = pre
+    }
+    put_str(mut hdr, 0u64, name)
+    put_octal(mut hdr, 100u64, 8u64, if executable { 0o755u64 } else { 0o644u64 })
+    put_octal(mut hdr, 108u64, 8u64, 0u64)
+    put_octal(mut hdr, 116u64, 8u64, 0u64)
+    put_octal(mut hdr, 124u64, 12u64, size)
+    put_octal(mut hdr, 136u64, 12u64, mtime)
+    // Checksum field is spaces while summing.
+    for i in 148u64..156u64 { hdr[i] = 32u8 }
+    hdr[156] = 48u8 // regular file
+    put_str(mut hdr, 257u64, "ustar")
+    hdr[262] = 0u8
+    put_str(mut hdr, 263u64, "00")
+    put_octal(mut hdr, 329u64, 8u64, 0u64)
+    put_octal(mut hdr, 337u64, 8u64, 0u64)
+    put_str(mut hdr, 345u64, prefix)
+    let sum: u64 = 0u64
+    for i in 0..512u64 { sum += hdr[i].to_u64() }
+    // 6 octal digits, NUL, space.
+    let v = sum
+    let k = 6u64
+    while k > 0u64 {
+        k -= 1u64
+        hdr[148u64 + k] = 48u8 + (v % 8u64).to_u8()
+        v = v / 8u64
+    }
+    hdr[154] = 0u8
+    hdr[155] = 32u8
+    .Some(hdr)
+}
+
+/// Writes a deterministic POSIX ustar archive. Sorted entries, uid/gid 0, fixed mtime,
+/// no uname/gname, so identical inputs produce identical bytes.
+pub fn tar_create(entries: Vec<ArchiveEntry>, mtime: u64) -> Option<Vec<u8>> {
+    let sorted = entries.clone()
+    sort_entries(mut sorted)
+    let out = std.bytes.Bytes.new()
+    for i in 0..sorted.len() {
+        let e = sorted[i]
+        let hdr = tar_header(e.path, e.data.len(), e.executable, mtime) ?? return .None
+        out.push_bytes(hdr.view_of())
+        out.push_bytes(e.data.view_of())
+        let rem = e.data.len() % 512u64
+        if rem != 0u64 {
+            let pad = Vec.filled(512u64 - rem, 0u8)
+            out.push_bytes(pad.view_of())
+        }
+    }
+    // End-of-archive marker: two 512-byte zero blocks.
+    let zeros = Vec.filled(1024u64, 0u8)
+    out.push_bytes(zeros.view_of())
+    .Some(std.bytes.Bytes.into_vec(out))
+}
+
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u32()
+        let k = 0u64
+        while k < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            k += 1u64
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv struct ZipRecord {
+    pub name: str,
+    pub crc: u32,
+    pub size: u64,
+    pub offset: u64,
+    pub executable: bool,
+}
+
+/// Writes a deterministic ZIP archive using the store method (no compression), fixed
+/// 1980-01-01 timestamps, sorted entries, and Unix permission bits.
+pub fn zip_create(entries: Vec<ArchiveEntry>) -> Option<Vec<u8>> {
+    let sorted = entries.clone()
+    sort_entries(mut sorted)
+    if sorted.len() > 65535u64 { return .None }
+    let out = std.bytes.Bytes.new()
+    let records: Vec<ZipRecord> = []
+    for i in 0..sorted.len() {
+        let e = sorted[i]
+        if e.path.len() > 65535u64 || e.data.len() > 4294967295u64 { return .None }
+        let crc = crc32(e.data.view_of())
+        let offset = out.len()
+        out.push_u32_le(0x04034b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16) // flags
+        out.push_u16_le(0u16) // method: store
+        out.push_u16_le(0u16) // time
+        out.push_u16_le(0x0021u16) // date: 1980-01-01
+        out.push_u32_le(crc)
+        out.push_u32_le(e.data.len().to_u32())
+        out.push_u32_le(e.data.len().to_u32())
+        out.push_u16_le(e.path.len().to_u16())
+        out.push_u16_le(0u16) // extra length
+        out.push_str(e.path)
+        out.push_bytes(e.data.view_of())
+        records.push(ZipRecord { name: e.path.clone(), crc, size: e.data.len(), offset, executable: e.executable })
+    }
+    let cd_offset = out.len()
+    for i in 0..records.len() {
+        let r = records[i]
+        let mode: u32 = if r.executable { 0o100755u32 } else { 0o100644u32 }
+        out.push_u32_le(0x02014b50u32)
+        out.push_u16_le(0x0314u16) // version made by: Unix, 2.0
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0x0021u16)
+        out.push_u32_le(r.crc)
+        out.push_u32_le(r.size.to_u32())
+        out.push_u32_le(r.size.to_u32())
+        out.push_u16_le(r.name.len().to_u16())
+        out.push_u16_le(0u16) // extra
+        out.push_u16_le(0u16) // comment
+        out.push_u16_le(0u16) // disk
+        out.push_u16_le(0u16) // internal attrs
+        out.push_u32_le(mode << 16u32)
+        out.push_u32_le(r.offset.to_u32())
+        out.push_str(r.name)
+    }
+    let cd_size = out.len() - cd_offset
+    out.push_u32_le(0x06054b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(records.len().to_u16())
+    out.push_u16_le(records.len().to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0u16)
+    .Some(std.bytes.Bytes.into_vec(out))
+}
+
+fn sort_entries(mut entries: Vec<ArchiveEntry>) {
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let key = entries[i].clone()
+        let j = i
+        while j > 0u64 && str_less(key.path, entries[j - 1u64].path) {
+            entries[j] = entries[j - 1u64].clone()
+            j -= 1u64
+        }
+        entries[j] = key
+        i += 1u64
+    }
+}
+
+fn add_dir_entries(dir: str, prefix: str, mut out: Vec<ArchiveEntry>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let path = hemora.live.join_path(dir, e.name)
+        let rel = "${prefix}/${e.name}"
+        if e.kind is .Dir {
+            add_dir_entries(path, rel, mut out)
+        } else if e.kind is .File {
+            let data = std.sys.Fs.read(path) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            out.push(ArchiveEntry { path: rel, data, executable: false })
+        }
+    }
+}
+
+fn add_runtime_content(root: str, mut out: Vec<ArchiveEntry>) needs { std.sys.Fs } {
+    let assets = hemora.live.join_path(root, "assets")
+    if std.sys.Fs.exists(assets) catch { std.sys.IoError { .. } => false } {
+        add_dir_entries(assets, "assets", mut out)
+    }
+    let shaders = hemora.live.join_path(root, "shaders")
+    if std.sys.Fs.exists(shaders) catch { std.sys.IoError { .. } => false } {
+        add_dir_entries(shaders, "shaders", mut out)
+    }
+}
+
+fn source_date_epoch() -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("SOURCE_DATE_EPOCH") ?? ""
+    if raw.len() == 0u64 { return 0u64 }
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+fn package_manifest(config: BuildConfig, binary_name: str, source_hash: str, cache_key: str, files: Vec<ArchiveEntry>) -> str {
+    let j = Json.new()
+    j.raw("{"); j.field_str("name", config.name)
+    j.raw(","); j.field_str("entry", config.entry)
+    j.raw(","); j.field_str("target", config.canonical_target_id())
+    j.raw(","); j.field_str("profile", profile_name(config.profile))
+    j.raw(","); j.field_str("binary", binary_name)
+    j.raw(","); j.field_str("build_system", BUILD_SYSTEM_VERSION)
+    j.raw(","); j.field_str("source_hash", source_hash)
+    j.raw(","); j.field_str("cache_key", cache_key)
+    j.raw(","); j.key("files"); j.raw("[")
+    let sorted = files.clone()
+    sort_entries(mut sorted)
+    for i in 0..sorted.len() {
+        if i > 0u64 { j.raw(",") }
+        let h = hemora.live.content_hash(sorted[i].data.view_of())
+        j.raw("{"); j.field_str("path", sorted[i].path)
+        j.raw(","); j.field_uint("bytes", sorted[i].data.len())
+        j.raw(","); j.field_str("hash", h)
+        j.raw("}")
+    }
+    j.raw("]}")
+    j.finish()
+}
+
+pub fn web_wasi_runner(wasm_name: str) -> str {
+    "// Generated by hemora.build: run a WASI WebAssembly build with Node.js.\nimport { readFile } from 'node:fs/promises';\nimport { WASI } from 'node:wasi';\nimport { dirname } from 'node:path';\nimport { fileURLToPath } from 'node:url';\n\nconst here = dirname(fileURLToPath(import.meta.url));\nconst wasi = new WASI({\n  version: 'preview1',\n  args: [process.argv[1] ?? '${wasm_name}'],\n  env: process.env,\n  preopens: { '.': here },\n});\nconst bytes = await readFile(new URL('./${wasm_name}', import.meta.url));\nconst module = await WebAssembly.compile(bytes);\nconst instance = await WebAssembly.instantiate(module, wasi.getImportObject());\nwasi.start(instance);\n"
+}
+
+pub fn web_browser_loader() -> str {
+    "// Generated by hemora.build: instantiate a Hemora WebAssembly cdylib in a browser or Node.\nexport async function instantiateHemora(bytes, imports = {}) {\n  const module = await WebAssembly.compile(bytes);\n  const instance = await WebAssembly.instantiate(module, imports);\n  const exp = instance.exports;\n  if (typeof exp.__wasm_call_ctors === 'function') exp.__wasm_call_ctors();\n  if (typeof exp.hemora_main === 'function') exp.hemora_main();\n  return exp;\n}\n\nexport async function loadHemora(url, imports = {}) {\n  const response = await fetch(url);\n  if (!response.ok) throw new Error('failed to fetch ' + url + ': ' + response.status);\n  return instantiateHemora(await response.arrayBuffer(), imports);\n}\n"
+}
+
+pub fn web_index_html(name: str, wasm_name: str, is_browser: bool) -> str {
+    let run_hint = if is_browser {
+        "Serve this directory over HTTP and open index.html, or import loader.js and call loadHemora()."
+    } else {
+        "Run with Node.js 20+: node run.mjs"
+    }
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${name} - Hemora web build</title>\n<style>body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.5}code{background:#eee;padding:.1rem .3rem;border-radius:3px}</style>\n</head>\n<body>\n<h1>${name}</h1>\n<p>Target: <code>${wasm_name}</code></p>\n<p>${run_hint}</p>\n<p>This bundle contains the compiled WebAssembly module, compiled assets, and a <code>hemora-build.json</code> manifest. Browser rendering requires a WebGPU/WebGL backend in hemora.gpu.</p>\n</body>\n</html>\n"
+}
+
+pub fn web_package_json() -> str {
+    "{\"private\":true,\"type\":\"module\"}\n"
+}
+
+fn write_package_dir(dir: str, entries: Vec<ArchiveEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    hemora.live.remove_tree_if_exists(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let path = hemora.live.join_path(dir, e.path)
+        hemora.live.ensure_parent_dir(path)
+        std.sys.Fs.write(path, e.data)?
+    }
+}
+
+/// Builds the target's package: deterministic tar/zip archive, web bundle directory and
+/// archive, or Android staging directory. Requires the compiled binary to exist.
+pub fn build_package(
+    config: BuildConfig,
+    binary_path: str,
+    source_hash: str,
+    cache_key: str,
+) -> PackOutcome needs { std.sys.Fs, std.sys.Env } {
+    let target = match find_target(config.target_id) {
+        .Some(t) => t,
+        .None => return empty_pack("unknown target '${config.target_id}'"),
+    }
+    let binary_bytes = std.sys.Fs.read(binary_path) catch {
+        std.sys.IoError { .. } => return empty_pack("compiled binary not found at ${binary_path}"),
+    }
+    let binary_name = base_name(binary_path)
+    let entries: Vec<ArchiveEntry> = []
+    let manifest_files: Vec<ArchiveEntry> = []
+    let package_path = config.package_path()
+    hemora.live.ensure_parent_dir(package_path)
+    let dir_path: str = ""
+    let files_out: Vec<str> = []
+    let mut_ok = true
+    let mut_err = ""
+    if target.package_format is .Tar {
+        entries.push(ArchiveEntry { path: "bin/${binary_name}", data: binary_bytes, executable: true })
+        add_runtime_content(config.root, mut entries)
+        let manifest = package_manifest(config, "bin/${binary_name}", source_hash, cache_key, entries)
+        entries.push(ArchiveEntry { path: "hemora-build.json", data: bytes_of_str(manifest), executable: false })
+        let bytes = tar_create(entries, source_date_epoch())
+        match bytes {
+            .Some(data) => {
+                try { std.sys.Fs.write_atomic(package_path, data)? } catch { std.sys.IoError { .. } => { mut_ok = false; mut_err = "cannot write ${package_path}" } }
+                for i in 0..entries.len() { files_out.push(entries[i].path.clone()) }
+            },
+            .None => { mut_ok = false; mut_err = "cannot encode tar archive (path too long)" },
+        }
+    } else if target.package_format is .Zip {
+        entries.push(ArchiveEntry { path: "bin/${binary_name}", data: binary_bytes, executable: true })
+        add_runtime_content(config.root, mut entries)
+        let manifest = package_manifest(config, "bin/${binary_name}", source_hash, cache_key, entries)
+        entries.push(ArchiveEntry { path: "hemora-build.json", data: bytes_of_str(manifest), executable: false })
+        let bytes = zip_create(entries)
+        match bytes {
+            .Some(data) => {
+                try { std.sys.Fs.write_atomic(package_path, data)? } catch { std.sys.IoError { .. } => { mut_ok = false; mut_err = "cannot write ${package_path}" } }
+                for i in 0..entries.len() { files_out.push(entries[i].path.clone()) }
+            },
+            .None => { mut_ok = false; mut_err = "cannot encode zip archive" },
+        }
+    } else if target.package_format is .WebBundle {
+        let is_browser = target.id == "web-browser"
+        let wasm_name = "${config.name}.wasm"
+        entries.push(ArchiveEntry { path: wasm_name.clone(), data: binary_bytes, executable: false })
+        if is_browser {
+            entries.push(ArchiveEntry { path: "loader.js", data: bytes_of_str(web_browser_loader()), executable: false })
+            entries.push(ArchiveEntry { path: "index.html", data: bytes_of_str(web_index_html(config.name, wasm_name, true)), executable: false })
+        } else {
+            entries.push(ArchiveEntry { path: "run.mjs", data: bytes_of_str(web_wasi_runner(wasm_name)), executable: false })
+            entries.push(ArchiveEntry { path: "index.html", data: bytes_of_str(web_index_html(config.name, wasm_name, false)), executable: false })
+            entries.push(ArchiveEntry { path: "package.json", data: bytes_of_str(web_package_json()), executable: false })
+        }
+        add_runtime_content(config.root, mut entries)
+        let manifest = package_manifest(config, wasm_name, source_hash, cache_key, entries)
+        entries.push(ArchiveEntry { path: "hemora-build.json", data: bytes_of_str(manifest), executable: false })
+        dir_path = "${config.target_dir()}/web"
+        try {
+            write_package_dir(dir_path, entries)?
+        } catch {
+            std.sys.IoError { .. } => { mut_ok = false; mut_err = "cannot write web bundle directory ${dir_path}" },
+        }
+        let bytes = zip_create(entries)
+        match bytes {
+            .Some(data) => {
+                try { std.sys.Fs.write_atomic(package_path, data)? } catch { std.sys.IoError { .. } => { mut_ok = false; mut_err = "cannot write ${package_path}" } }
+                for i in 0..entries.len() { files_out.push(entries[i].path.clone()) }
+            },
+            .None => { mut_ok = false; mut_err = "cannot encode web zip archive" },
+        }
+    } else if target.package_format is .AndroidStaging {
+        dir_path = package_path.clone()
+        entries.push(ArchiveEntry { path: "bin/${config.name}", data: binary_bytes, executable: true })
+        let manifest_xml = "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.hemora.${config.name}\">\n    <application android:label=\"${config.name}\" android:hasCode=\"false\">\n        <activity android:name=\"android.app.NativeActivity\" android:exported=\"true\">\n            <meta-data android:name=\"android.app.lib_name\" android:value=\"${config.name}\" />\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n        </activity>\n    </application>\n</manifest>\n"
+        entries.push(ArchiveEntry { path: "AndroidManifest.xml", data: bytes_of_str(manifest_xml), executable: false })
+        add_runtime_content(config.root, mut entries)
+        let manifest = package_manifest(config, "bin/${config.name}", source_hash, cache_key, entries)
+        entries.push(ArchiveEntry { path: "hemora-build.json", data: bytes_of_str(manifest), executable: false })
+        try {
+            write_package_dir(dir_path, entries)?
+        } catch {
+            std.sys.IoError { .. } => { mut_ok = false; mut_err = "cannot write Android staging directory ${dir_path}" },
+        }
+        for i in 0..entries.len() { files_out.push(entries[i].path.clone()) }
+        mut_ok = false
+        mut_err = "Android APK packaging is not implemented: staged files at ${dir_path} (build an APK with Android SDK tools; see docs/build-system.md)"
+        if true {
+            // Staging succeeded; return the staging path with a clear note rather than a fake APK.
+            return PackOutcome {
+                ok: true,
+                error: "staged (APK assembly/signing not implemented)",
+                package_path: dir_path.clone(),
+                dir_path,
+                files: files_out,
+                bytes: 0u64,
+            }
+        }
+    } else {
+        return empty_pack("target '${target.id}' has no package format")
+    }
+    let _ = manifest_files
+    let size: u64 = try { std.sys.Fs.stat(package_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    PackOutcome {
+        ok: mut_ok,
+        error: mut_err,
+        package_path: package_path.clone(),
+        dir_path,
+        files: files_out,
+        bytes: size,
+    }
+}
+
+pub fn base_name(path: str) -> str {
+    let e = path.len()
+    let i = e
+    while i > 0u64 && path.byte(i - 1u64) != 47u8 { i -= 1u64 }
+    path[i..e].clone()
+}
+
+test "tar and zip writers produce deterministic, checksummed archives" {
+    let e1 = ArchiveEntry { path: "b.txt", data: bytes_of_str("hello"), executable: false }
+    let e2 = ArchiveEntry { path: "bin/game", data: bytes_of_str("ELF"), executable: true }
+    let a1 = tar_create([e1.clone(), e2.clone()].to_vec(), 0u64) ?? []
+    let a2 = tar_create([e2.clone(), e1.clone()].to_vec(), 0u64) ?? []
+    assert a1.len() == 512u64 * 6u64
+    assert hemora.live.content_hash(a1.view_of()) == hemora.live.content_hash(a2.view_of())
+    // Name and mode are in the first header ("b.txt").
+    assert a1[0] == 98u8 && a1[1] == 46u8 && a1[2] == 116u8 && a1[3] == 120u8 && a1[4] == 116u8 && a1[5] == 0u8
+    let z = zip_create([e1.clone(), e2.clone()].to_vec()) ?? []
+    let z2 = zip_create([e2.clone(), e1.clone()].to_vec()) ?? []
+    assert z.len() > 40u64 && hemora.live.content_hash(z.view_of()) == hemora.live.content_hash(z2.view_of())
+    // Local file header signature and CRC32 of "hello" (0x3610a686).
+    assert std.bytes.load_u32_le(z.view_of(), 0u64) == 0x04034b50u32
+    assert std.bytes.load_u32_le(z.view_of(), 14u64) == 0x3610a686u32
+    assert crc32([0u8, 0u8, 0u8, 0u8]) == 0x2144DF1Cu32
+}

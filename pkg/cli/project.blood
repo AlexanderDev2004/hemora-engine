@@ -153,6 +153,18 @@ pub fn sanitize_name(raw: str) -> str {
     s.replace("-", "_")
 }
 
+/// `.gitignore` template written into every scaffolded 2D/3D game project.
+pub fn render_gitignore() -> str {
+    return "# Hemora build output and caches\n/out/\n.hemora/\n.blood/\n\n# Local tooling and OS files\n.amp/\n.DS_Store\nThumbs.db\n*.swp\n*~\n"
+}
+
+/// Initializes a Git repository in a new project; returns false when `git` is missing
+/// or fails, so scaffolding still succeeds without version control available.
+pub fn init_project_git(project_abs: str) -> bool needs { std.sys.Process } {
+    let res = run_capture("git", ["init", "-q"], project_abs)
+    res.ok
+}
+
 pub fn render_main_2d(name: str, ns: str) -> str {
     return "namespace ${ns}\n\n/// Starter 2D game loop: ECS world, a Code-built graph, and fixed-step ticks.\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let w = hemora.core.World.new()\n    let hero = w.spawn_sprite(0.0, 0.0, 30.0, 12.0, 16.0, 0u32, 0x22d3eeffu32)\n    let idx = hemora.core.Entity.index(hero).to_u64()\n    let graph = hemora.script.Builder.new()\n        .op(.Move { entity: idx, dx: 1.5, dy: 0.0 })\n        .op(.Jump { node: 0u32 })\n        .build()\n    let step = hemora.core.FixedStep.new(1.0 / 60.0, 8)\n    let ticks = step.advance(1.0)\n    let i: u64 = 0u64\n    while i < ticks {\n        w.step(1.0 / 60.0)\n        w.bounce(math.Vec2.new(160.0, 90.0))\n        let _ = hemora.script.step(graph, mut w)\n        i += 1u64\n    }\n    let msg = \"${name}: 2D starter ran ticks=\"\n    std.text.push_u64(mut msg, ticks)\n    msg.push(\"\\n\")\n    std.sys.Stdio.write_out(msg)?\n}\n"
 }
@@ -192,7 +204,7 @@ pub fn copy_engine_shaders(engine: str, project: str) needs { std.sys.Fs } fails
     }
 }
 
-pub fn cmd_new(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
+pub fn cmd_new(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError, std.sys.IoError } {
     let dir_arg = ""
     let name_arg = ""
     let template = "2d"
@@ -260,8 +272,10 @@ pub fn cmd_new(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     let main_text = if template == "3d" { render_main_3d(name, ns) } else { render_main_2d(name, ns) }
     write_file_text(join_path(project_abs, "main.blood"), main_text)?
     write_file_text(join_path(join_path(project_abs, "assets"), "patrol.json"), DEFAULT_GRAPH_JSON)?
+    write_file_text(join_path(project_abs, ".gitignore"), render_gitignore())?
     copy_engine_shaders(engine, project_abs)?
     register_workspace_member(engine, rel)?
+    let git_initialized = init_project_git(project_abs)
 
     if parsed.format is .Json {
         let j = Json.new()
@@ -273,6 +287,8 @@ pub fn cmd_new(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         j.raw(","); j.field_str("graph", graph)
         j.raw(","); j.field_str("workspace_member", rel)
         j.raw(","); j.field_str_array("modules", modules)
+        j.raw(","); j.field_bool("git_initialized", git_initialized)
+        j.raw(","); j.field_str("gitignore", ".gitignore")
         j.raw("}")
         write_line(j.finish())?
     } else if parsed.format is .Tsv {
@@ -284,12 +300,19 @@ pub fn cmd_new(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         write_line(tsv_row(["graph", graph.clone()]))?
         write_line(tsv_row(["workspace_member", rel.clone()]))?
         write_line(tsv_row(["modules", std.text.join(modules, ",")]))?
+        write_line(tsv_row(["git_initialized", if git_initialized { "true" } else { "false" }]))?
+        write_line(tsv_row(["gitignore", ".gitignore"]))?
     } else if !parsed.quiet {
         write_line("Created ${name} (${template}) in ${rel}")?
         write_line("  entry: ${entry}")?
         write_line("  graph: ${graph}")?
         write_line("  modules: ${std.text.join(modules, ", ")}")?
         write_line("  workspace: added ${rel} to workspace.blood")?
+        if git_initialized {
+            write_line("  git: initialized a repository with .gitignore")?
+        } else {
+            write_line("  git: skipped repository init (git unavailable); .gitignore written")?
+        }
         write_line("Next: hemora run --project ${rel}")?
         write_line("      hemora build ${rel}")?
         write_line("      hemora open ${rel}")?
@@ -536,6 +559,8 @@ pub fn cmd_editor(parsed: ParsedArgs, command_name: str, default_project: str) -
     let need_build = force_build || !path_exists(bin_path)
     let editor_args: Vec<str> = []
     if project_abs != engine {
+        editor_args.push("--project")
+        editor_args.push(project_abs.clone())
         if load_manifest(project_abs) is .Some(m) {
             if m.graph.len() > 0u64 {
                 editor_args.push("--graph")
@@ -677,6 +702,12 @@ pub fn cmd_doctor(parsed: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
     let mcp_ok = path_exists(join_path(engine, "out/hemora_mcp"))
     checks.push("mcp"); oks.push(mcp_ok)
     details.push(if mcp_ok { join_path(engine, "out/hemora_mcp") } else { "not built (run: blood build hemora.mcp.main -o out/hemora_mcp)" })
+    let tc = hemora.build.host_checks()
+    for k in 0..tc.len() {
+        let c = tc[k].clone()
+        if c.name == "blood" || c.name == "clang" { continue }
+        checks.push("toolchain.${c.name}"); oks.push(c.ok); details.push(c.detail)
+    }
     let required_ok = root_ok && blood_res.ok
     if parsed.format is .Json {
         let j = Json.new()
@@ -767,6 +798,9 @@ test "cli renders package manifests and module metadata" {
     assert m.contains("Dep { name: \"hemora.native\", caps: [.Fs, .Scheduler, .Process, .Env], allow_ffi: true },")
     assert render_main_2d("demo", "demo").contains("demo: 2D starter ran ticks=")
     assert render_main_3d("demo", "demo").contains("hemora.core.Camera3D")
+    let gi = render_gitignore()
+    assert gi.contains("/out/\n.hemora/\n.blood/")
+    assert gi.contains(".DS_Store") && !gi.contains("*.obj")
 }
 
 test "cli project manifest and workspace registration round-trip" {

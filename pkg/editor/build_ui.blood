@@ -1,0 +1,421 @@
+namespace hemora.editor
+
+/// Status of one build phase in the editor progress panel.
+@derive(Copy, Eq)
+pub enum BuildPhaseStatus {
+    Pending,
+    Running,
+    Ok,
+    Failed,
+}
+
+pub struct BuildPhaseView {
+    pub name: str,
+    pub status: BuildPhaseStatus,
+    pub duration_ms: u64,
+    pub detail: str,
+}
+
+/// Final result of a build run applied to the editor build UI.
+pub struct BuildOutcome {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub phases: Vec<BuildPhaseView>,
+    pub error: str,
+    pub package_path: str,
+    pub duration_ms: u64,
+    pub native_cache_hit: bool,
+}
+
+/// One selectable build target shown in the editor target picker. The app populates this
+/// from `hemora.build.all_targets()`; the defaults match the registry for pure-editor
+/// tests and headless rendering.
+pub struct BuildTargetOption {
+    pub id: str,
+    pub name: str,
+    pub status: str,
+    pub buildable: bool,
+}
+
+/// Editor-side state for the build controls and phase progress panel.
+pub struct BuildUi {
+    pub targets: Vec<BuildTargetOption>,
+    pub target_index: u64,
+    pub profile_release: bool,
+    pub picker_open: bool,
+    pub running: bool,
+    pub has_result: bool,
+    pub ok: bool,
+    pub cancelled: bool,
+    pub cancel_requested: bool,
+    pub phases: Vec<BuildPhaseView>,
+    pub completed: u64,
+    pub current_index: u64,
+    pub current_name: str,
+    pub current_detail: str,
+    pub status_text: str,
+    pub error_text: str,
+    pub package_path: str,
+    pub duration_ms: u64,
+    pub native_cache_hit: bool,
+    /// Set by the Build button; the app clears it after starting a worker.
+    pub build_requested: bool,
+}
+
+pub fn build_phase_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("validate")
+    out.push("toolchain")
+    out.push("assets")
+    out.push("compile")
+    out.push("package")
+    out.push("done")
+    out
+}
+
+pub fn build_phase_status_name(s: BuildPhaseStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Running => "running",
+        .Ok => "ok",
+        .Failed => "failed",
+    }
+}
+
+fn default_phases() -> Vec<BuildPhaseView> {
+    let names = build_phase_names()
+    let out: Vec<BuildPhaseView> = []
+    for i in 0..names.len() {
+        out.push(BuildPhaseView { name: names[i].clone(), status: .Pending, duration_ms: 0u64, detail: "" })
+    }
+    out
+}
+
+fn target_opt(id: str, name: str, status: str, buildable: bool) -> BuildTargetOption {
+    BuildTargetOption { id: id.clone(), name: name.clone(), status: status.clone(), buildable }
+}
+
+pub fn default_build_targets() -> Vec<BuildTargetOption> {
+    let out: Vec<BuildTargetOption> = []
+    out.push(target_opt("linux-x64", "Linux x86_64", "implemented-verified", true))
+    out.push(target_opt("linux-arm64", "Linux ARM64", "implemented-unverified", true))
+    out.push(target_opt("windows-x64", "Windows x86_64", "implemented-unverified", true))
+    out.push(target_opt("windows-arm64", "Windows ARM64", "implemented-unverified", true))
+    out.push(target_opt("macos-arm64", "macOS Apple Silicon", "implemented-unverified", true))
+    out.push(target_opt("macos-x64", "macOS Intel", "implemented-unverified", true))
+    out.push(target_opt("android-arm64", "Android ARM64", "partially-implemented", true))
+    out.push(target_opt("android-x64", "Android x86_64", "partially-implemented", true))
+    out.push(target_opt("web-wasm", "Web WASI", "implemented-verified", true))
+    out.push(target_opt("web-browser", "Web Browser", "implemented-verified", true))
+    out.push(target_opt("pcvr-openxr", "PC VR (OpenXR)", "research-required", false))
+    out.push(target_opt("meta-quest", "Meta Quest (OpenXR)", "blocked-by-sdk", false))
+    out.push(target_opt("ps4", "PlayStation 4", "blocked-by-sdk", false))
+    out.push(target_opt("ps5", "PlayStation 5", "blocked-by-sdk", false))
+    out.push(target_opt("xbox", "Xbox", "blocked-by-sdk", false))
+    out.push(target_opt("nintendo", "Nintendo Switch", "blocked-by-sdk", false))
+    out
+}
+
+pub fn BuildUi.new() -> BuildUi {
+    BuildUi {
+        targets: default_build_targets(),
+        target_index: 0u64,
+        profile_release: false,
+        picker_open: false,
+        running: false,
+        has_result: false,
+        ok: false,
+        cancelled: false,
+        cancel_requested: false,
+        phases: default_phases(),
+        completed: 0u64,
+        current_index: 0u64,
+        current_name: "",
+        current_detail: "",
+        status_text: "Ready",
+        error_text: "",
+        package_path: "",
+        duration_ms: 0u64,
+        native_cache_hit: false,
+        build_requested: false,
+    }
+}
+
+pub fn BuildUi.set_targets(mut b: BuildUi, targets: Vec<BuildTargetOption>) {
+    if targets.len() == 0u64 { return }
+    let selected = b.selected_target_id()
+    b.targets = targets.clone()
+    b.target_index = 0u64
+    if selected.len() > 0u64 {
+        for i in 0..b.targets.len() {
+            if b.targets[i].id == selected {
+                b.target_index = i
+                return
+            }
+        }
+    }
+}
+
+pub fn BuildUi.selected_target_id(b: BuildUi) -> str {
+    if b.targets.len() == 0u64 { return "" }
+    let idx = std.num.min(b.target_index, b.targets.len() - 1u64)
+    b.targets[idx].id.clone()
+}
+
+pub fn BuildUi.selected_target_name(b: BuildUi) -> str {
+    if b.targets.len() == 0u64 { return "" }
+    let idx = std.num.min(b.target_index, b.targets.len() - 1u64)
+    b.targets[idx].name.clone()
+}
+
+pub fn BuildUi.selected_target_status(b: BuildUi) -> str {
+    if b.targets.len() == 0u64 { return "" }
+    let idx = std.num.min(b.target_index, b.targets.len() - 1u64)
+    b.targets[idx].status.clone()
+}
+
+pub fn BuildUi.selected_target_buildable(b: BuildUi) -> bool {
+    if b.targets.len() == 0u64 { return false }
+    let idx = std.num.min(b.target_index, b.targets.len() - 1u64)
+    b.targets[idx].buildable
+}
+
+pub fn BuildUi.selected_target_index(b: BuildUi) -> u64 {
+    if b.targets.len() == 0u64 { return 0u64 }
+    std.num.min(b.target_index, b.targets.len() - 1u64)
+}
+
+pub fn BuildUi.select_index(mut b: BuildUi, index: u64) {
+    if b.targets.len() == 0u64 { return }
+    b.target_index = std.num.min(index, b.targets.len() - 1u64)
+    b.picker_open = false
+    b.status_text = "Target: ${b.selected_target_id()}"
+}
+
+pub fn BuildUi.select_id(mut b: BuildUi, id: str) -> bool {
+    for i in 0..b.targets.len() {
+        if b.targets[i].id == id {
+            b.target_index = i
+            b.picker_open = false
+            b.status_text = "Target: ${id}"
+            return true
+        }
+    }
+    false
+}
+
+pub fn BuildUi.toggle_profile(mut b: BuildUi) {
+    b.profile_release = !b.profile_release
+    b.status_text = "Profile: ${if b.profile_release { "release" } else { "debug" }}"
+}
+
+pub fn BuildUi.profile_name(b: BuildUi) -> str {
+    if b.profile_release { "release" } else { "debug" }
+}
+
+pub fn BuildUi.start_build(mut b: BuildUi) -> bool {
+    if b.running || !b.selected_target_buildable() { return false }
+    b.running = true
+    b.has_result = false
+    b.ok = false
+    b.cancelled = false
+    b.cancel_requested = false
+    b.error_text = ""
+    b.package_path = ""
+    b.duration_ms = 0u64
+    b.native_cache_hit = false
+    b.completed = 0u64
+    b.current_index = 0u64
+    b.current_name = "validate"
+    b.current_detail = ""
+    b.phases = default_phases()
+    b.phases[0].status = .Running
+    b.picker_open = false
+    b.build_requested = true
+    b.status_text = "Building ${b.selected_target_id()} (${b.profile_name()})"
+    true
+}
+
+/// Requests cooperative cancellation of the running build. Returns true only for the
+/// first request; the worker finishes at its next phase boundary and `finish_build`
+/// clears the request.
+pub fn BuildUi.cancel_build(mut b: BuildUi) -> bool {
+    if !b.running || b.cancel_requested { return false }
+    b.cancel_requested = true
+    b.status_text = "Cancelling ${b.selected_target_id()}..."
+    true
+}
+
+/// Updates the visible phase list from the shared build progress snapshot.
+pub fn BuildUi.sync_progress(mut b: BuildUi, current_index: u64, current_name: str, completed: u64, detail: str) {
+    if !b.running { return }
+    let names = build_phase_names()
+    let phases: Vec<BuildPhaseView> = []
+    for i in 0..names.len() {
+        let status: BuildPhaseStatus = if i < completed {
+            .Ok
+        } else if i == current_index && i >= completed {
+            .Running
+        } else {
+            .Pending
+        }
+        let d = if i == current_index || i + 1u64 == completed { detail.clone() } else { "" }
+        phases.push(BuildPhaseView { name: names[i].clone(), status, duration_ms: 0u64, detail: d })
+    }
+    b.phases = phases
+    b.current_index = current_index
+    b.current_name = current_name.clone()
+    b.current_detail = detail.clone()
+    b.completed = std.num.min(completed, names.len())
+    if b.cancel_requested {
+        b.status_text = "Cancelling ${b.selected_target_id()}..."
+    } else {
+        b.status_text = "Building ${b.selected_target_id()} - ${current_name} (${b.completed}/${names.len()})"
+    }
+}
+
+/// Applies the final build result, filling any missing phases as pending and logging
+/// completion through the editor console.
+pub fn BuildUi.finish_build(mut b: BuildUi, outcome: BuildOutcome) {
+    let names = build_phase_names()
+    let phases: Vec<BuildPhaseView> = []
+    for i in 0..names.len() {
+        let found = for k in 0..outcome.phases.len() {
+            if outcome.phases[k].name == names[i] {
+                let p = outcome.phases[k]
+                phases.push(BuildPhaseView {
+                    name: names[i].clone(),
+                    status: p.status,
+                    duration_ms: p.duration_ms,
+                    detail: p.detail.clone(),
+                })
+                break true
+            }
+        } else { false }
+        if !found {
+            phases.push(BuildPhaseView { name: names[i].clone(), status: .Pending, duration_ms: 0u64, detail: "" })
+        }
+    }
+    let done: u64 = 0u64
+    for i in 0..phases.len() {
+        if phases[i].status is .Ok { done += 1u64 }
+    }
+    b.phases = phases
+    b.running = false
+    b.has_result = true
+    b.ok = outcome.ok
+    b.cancelled = outcome.cancelled
+    b.cancel_requested = false
+    b.error_text = outcome.error.clone()
+    b.package_path = outcome.package_path.clone()
+    b.duration_ms = outcome.duration_ms
+    b.native_cache_hit = outcome.native_cache_hit
+    b.completed = done
+    b.picker_open = false
+    if outcome.cancelled {
+        b.status_text = "Build cancelled"
+    } else if outcome.ok {
+        b.status_text = "Build ok in ${outcome.duration_ms} ms"
+    } else {
+        b.status_text = "Build failed"
+    }
+}
+
+pub fn BuildUi.abort_build(mut b: BuildUi, error: str) {
+    let phases = default_phases()
+    b.finish_build(BuildOutcome {
+        ok: false,
+        cancelled: false,
+        phases,
+        error: error.clone(),
+        package_path: "",
+        duration_ms: 0u64,
+        native_cache_hit: false,
+    })
+}
+
+pub fn BuildUi.progress_fraction(b: BuildUi) -> f32 {
+    if b.phases.len() == 0u64 { return 0.0 }
+    b.completed.to_f32() / b.phases.len().to_f32()
+}
+
+pub fn BuildUi.phase_count(b: BuildUi) -> u64 {
+    if b.phases.len() == 0u64 { 6u64 } else { b.phases.len() }
+}
+
+test "editor build ui: target picker, profile, start, progress, and result" {
+    let b = BuildUi.new()
+    assert b.targets.len() == 16u64
+    assert b.selected_target_id() == "linux-x64" && b.selected_target_buildable()
+    assert b.phase_count() == 6u64 && b.progress_fraction() == 0.0
+    // Select a web target by id and toggle the profile.
+    assert b.select_id("web-wasm") && b.selected_target_id() == "web-wasm"
+    assert !b.select_id("does-not-exist") && b.selected_target_id() == "web-wasm"
+    b.toggle_profile()
+    assert b.profile_release && b.profile_name() == "release"
+    // Blocked targets cannot start a build.
+    assert b.select_id("ps5") && !b.selected_target_buildable()
+    assert !b.start_build() && !b.build_requested
+    // Start a build on a buildable target and stream phase progress.
+    assert b.select_id("linux-x64")
+    assert b.start_build() && b.running && b.build_requested && !b.has_result
+    assert b.phases[0].status is .Running && b.phases[1].status is .Pending
+    b.sync_progress(2u64, "assets", 2u64, "3 compiled")
+    assert b.phases[0].status is .Ok && b.phases[1].status is .Ok
+    assert b.phases[2].status is .Running && b.phases[3].status is .Pending
+    assert b.completed == 2u64 && b.status_text.contains("assets") && b.current_detail == "3 compiled"
+    assert b.progress_fraction() > 0.3 && b.progress_fraction() < 0.4
+    // Cancelling requests once; progress updates keep the cancelling status.
+    assert b.cancel_build() && b.cancel_requested && b.status_text.contains("Cancelling")
+    assert !b.cancel_build()
+    b.sync_progress(1u64, "toolchain", 1u64, "probe")
+    assert b.status_text.contains("Cancelling")
+    // Finish with partial phases; missing phases are filled as pending.
+    let rp: Vec<BuildPhaseView> = []
+    rp.push(BuildPhaseView { name: "validate", status: .Ok, duration_ms: 1u64, detail: "ok" })
+    rp.push(BuildPhaseView { name: "toolchain", status: .Ok, duration_ms: 2u64, detail: "ok" })
+    rp.push(BuildPhaseView { name: "assets", status: .Failed, duration_ms: 3u64, detail: "bad shader" })
+    b.finish_build(BuildOutcome {
+        ok: false,
+        cancelled: false,
+        phases: rp,
+        error: "assets: bad shader",
+        package_path: "",
+        duration_ms: 12u64,
+        native_cache_hit: false,
+    })
+    assert !b.running && b.has_result && !b.ok && !b.cancelled && !b.cancel_requested
+    assert b.error_text.contains("bad shader")
+    assert b.phases.len() == 6u64 && b.phases[2].status is .Failed && b.phases[5].status is .Pending
+    assert b.status_text == "Build failed"
+    // A successful build marks the result and stores package/cache info.
+    let ok_phases: Vec<BuildPhaseView> = []
+    for i in 0..6u64 {
+        ok_phases.push(BuildPhaseView { name: build_phase_names()[i].clone(), status: .Ok, duration_ms: i, detail: "ok" })
+    }
+    b.finish_build(BuildOutcome {
+        ok: true,
+        cancelled: false,
+        phases: ok_phases,
+        error: "",
+        package_path: "out/game.tar",
+        duration_ms: 180u64,
+        native_cache_hit: true,
+    })
+    assert b.ok && b.has_result && b.native_cache_hit && b.package_path == "out/game.tar"
+    assert b.status_text.contains("180") && b.progress_fraction() == 1.0
+    // A cancelled result clears the request and reports Build cancelled.
+    assert b.start_build() && !b.cancel_requested && !b.cancelled
+    assert b.cancel_build()
+    b.finish_build(BuildOutcome {
+        ok: false,
+        cancelled: true,
+        phases: [],
+        error: "build cancelled",
+        package_path: "",
+        duration_ms: 5u64,
+        native_cache_hit: false,
+    })
+    assert !b.running && b.has_result && b.cancelled && !b.ok && !b.cancel_requested
+    assert b.status_text == "Build cancelled"
+}

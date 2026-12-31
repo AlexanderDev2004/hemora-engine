@@ -1,0 +1,775 @@
+namespace hemora.build
+
+/// One phase in the structured build log.
+pub struct BuildPhase {
+    pub name: str,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub detail: str,
+    pub command: str,
+}
+
+/// Result of one orchestrated build.
+pub struct BuildResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub dry_run: bool,
+    pub target: str,
+    pub profile: str,
+    pub entry: str,
+    pub name: str,
+    pub root: str,
+    pub cache_dir: str,
+    pub binary_path: str,
+    pub package_path: str,
+    pub package_dir: str,
+    pub package_bytes: u64,
+    pub source_hash: str,
+    pub source_files: u64,
+    pub cache_key: str,
+    pub native_cache_hit: bool,
+    pub asset_targets: u64,
+    pub asset_compiled: u64,
+    pub asset_skipped: u64,
+    pub asset_failed: u64,
+    pub asset_cache_hits: u64,
+    pub duration_ms: u64,
+    pub phases: Vec<BuildPhase>,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+    pub planned_command: str,
+    pub planned_package: str,
+}
+
+/// Cooperative cancellation flag checked at phase and scheduling boundaries.
+@derive(Copy)
+pub struct BuildControl {
+    pub cancelled: bool,
+}
+
+pub fn BuildControl.new() -> BuildControl {
+    BuildControl { cancelled: false }
+}
+
+/// Live progress snapshot updated by the orchestrator at each phase boundary. Callers
+/// such as the editor share it across threads with `Shared<Mutex<BuildProgress>>` and
+/// poll it without blocking the frame loop.
+pub struct BuildProgress {
+    pub active: bool,
+    pub current_index: u64,
+    pub current_name: str,
+    pub current_detail: str,
+    pub completed: u64,
+    pub total: u64,
+    pub ok: bool,
+    pub failed: bool,
+    pub cancelled: bool,
+    pub error: str,
+    pub package_path: str,
+    pub duration_ms: u64,
+    pub native_cache_hit: bool,
+    pub asset_compiled: u64,
+    pub asset_skipped: u64,
+    pub asset_cache_hits: u64,
+    /// Set by callers (for example the editor Cancel button) to request cooperative
+    /// cancellation; the orchestrator checks it alongside `BuildControl.cancelled`.
+    pub cancel_requested: bool,
+}
+
+pub fn BuildProgress.new() -> BuildProgress {
+    BuildProgress {
+        active: false,
+        current_index: 0u64,
+        current_name: "",
+        current_detail: "",
+        completed: 0u64,
+        total: 6u64,
+        ok: false,
+        failed: false,
+        cancelled: false,
+        error: "",
+        package_path: "",
+        duration_ms: 0u64,
+        native_cache_hit: false,
+        asset_compiled: 0u64,
+        asset_skipped: 0u64,
+        asset_cache_hits: 0u64,
+        cancel_requested: false,
+    }
+}
+
+/// Requests cooperative cancellation of a build publishing into `progress`. The
+/// orchestrator checks the flag at phase and asset-scheduling boundaries; it cannot
+/// interrupt an in-flight child process.
+pub fn request_cancel(progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>) {
+    std.sync.Shared.with_mutex(progress, { mut p => { p.cancel_requested = true } })
+}
+
+fn cancel_requested(control: BuildControl, progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>) -> bool {
+    if control.cancelled { return true }
+    std.sync.Shared.with_mutex(progress, { p => p.cancel_requested })
+}
+
+fn progress_begin(progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>) {
+    std.sync.Shared.with_mutex(progress, { mut p => {
+        p.active = true
+        p.current_index = 0u64
+        p.current_name = "validate"
+        p.current_detail = ""
+        p.completed = 0u64
+        p.total = 6u64
+        p.ok = false
+        p.failed = false
+        p.cancelled = false
+        p.error = ""
+        p.package_path = ""
+        p.duration_ms = 0u64
+        p.native_cache_hit = false
+        p.asset_compiled = 0u64
+        p.asset_skipped = 0u64
+        p.asset_cache_hits = 0u64
+    } })
+}
+
+fn progress_phase(progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>, index: u64, name: str) {
+    std.sync.Shared.with_mutex(progress, { mut p => {
+        p.active = true
+        p.current_index = index
+        p.current_name = name.clone()
+        p.current_detail = ""
+    } })
+}
+
+fn progress_phase_done(progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>, index: u64, detail: str) {
+    std.sync.Shared.with_mutex(progress, { mut p => {
+        if index + 1u64 > p.completed { p.completed = index + 1u64 }
+        p.current_detail = detail.clone()
+    } })
+}
+
+fn progress_finish(progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>, r: BuildResult) {
+    let err = if r.errors.len() > 0u64 { r.errors[0].clone() } else { "" }
+    std.sync.Shared.with_mutex(progress, { mut p => {
+        p.active = false
+        p.ok = r.ok
+        p.failed = !r.ok
+        p.cancelled = r.cancelled
+        p.error = err.clone()
+        p.package_path = r.package_path.clone()
+        p.duration_ms = r.duration_ms
+        p.native_cache_hit = r.native_cache_hit
+        p.asset_compiled = r.asset_compiled
+        p.asset_skipped = r.asset_skipped
+        p.asset_cache_hits = r.asset_cache_hits
+        p.completed = r.phases.len()
+        if r.phases.len() > 0u64 { p.current_index = r.phases.len() - 1u64 }
+        p.cancel_requested = false
+    } })
+}
+
+/// Stateful orchestrator wrapper so callers can request cancellation before/around a run.
+pub struct BuildOrchestrator {
+    pub config: BuildConfig,
+    pub control: BuildControl,
+}
+
+pub fn BuildOrchestrator.new(config: BuildConfig) -> BuildOrchestrator {
+    BuildOrchestrator { config: config.clone(), control: BuildControl.new() }
+}
+
+pub fn BuildOrchestrator.cancel(mut o: BuildOrchestrator) {
+    o.control.cancelled = true
+}
+
+pub fn BuildOrchestrator.run(mut o: BuildOrchestrator) -> BuildResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    run_build(o.config, o.control)
+}
+
+fn make_abs(p: str) -> str needs { std.sys.Fs } {
+    if p.len() == 0u64 { return p.clone() }
+    if p.byte(0u64) == 47u8 { return std.path.normalize(p) }
+    let linked = std.sys.Fs.read_link("/proc/self/cwd") ?? ""
+    if linked.len() > 0u64 {
+        return std.path.normalize(hemora.live.join_path(linked, p))
+    }
+    p.clone()
+}
+
+fn resolve_config(c: BuildConfig) -> BuildConfig needs { std.sys.Fs } {
+    BuildConfig {
+        root: make_abs(c.root),
+        engine_root: make_abs(c.engine_root),
+        name: c.name.clone(),
+        entry: c.entry.clone(),
+        target_id: c.canonical_target_id(),
+        profile: c.profile,
+        cache_dir: make_abs(c.cache_dir),
+        out_dir: make_abs(c.out_dir),
+        package: c.package,
+        force: c.force,
+        jobs: c.jobs,
+        dry_run: c.dry_run,
+        lto: c.lto,
+        watch: c.watch,
+        watch_runs: c.watch_runs,
+    }
+}
+
+fn shell_result(config: BuildConfig) -> BuildResult {
+    BuildResult {
+        ok: false,
+        cancelled: false,
+        dry_run: config.dry_run,
+        target: config.canonical_target_id(),
+        profile: profile_name(config.profile),
+        entry: config.entry.clone(),
+        name: config.name.clone(),
+        root: config.root.clone(),
+        cache_dir: config.cache_dir.clone(),
+        binary_path: config.binary_path(),
+        package_path: "",
+        package_dir: "",
+        package_bytes: 0u64,
+        source_hash: "",
+        source_files: 0u64,
+        cache_key: "",
+        native_cache_hit: false,
+        asset_targets: 0u64,
+        asset_compiled: 0u64,
+        asset_skipped: 0u64,
+        asset_failed: 0u64,
+        asset_cache_hits: 0u64,
+        duration_ms: 0u64,
+        phases: [],
+        errors: [],
+        warnings: [],
+        planned_command: "",
+        planned_package: "",
+    }
+}
+
+fn add_phase(mut r: BuildResult, name: str, ok: bool, duration_ms: u64, detail: str, command: str) {
+    r.phases.push(BuildPhase {
+        name: name.clone(),
+        ok,
+        duration_ms,
+        detail: detail.clone(),
+        command: command.clone(),
+    })
+}
+
+fn fail_build(move r: BuildResult, phase: str, duration_ms: u64, message: str, command: str) -> BuildResult {
+    r.ok = false
+    r.duration_ms = duration_ms
+    r.errors.push(message.clone())
+    add_phase(mut r, phase, false, duration_ms, message, command)
+    r
+}
+
+priv struct ToolRun {
+    pub ran: bool,
+    pub ok: bool,
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+fn run_tool(program: str, args: Vec<str>, cwd: str) -> ToolRun needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd.len() > 0u64 && cwd != "." {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            return ToolRun { ran: true, ok: false, code: 1i32, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+        },
+        std.sys.IoError { .. } => {
+            return ToolRun { ran: false, ok: false, code: 127i32, stdout: "", stderr: "could not run '${program}'" }
+        },
+    }
+    ToolRun { ran: true, ok: true, code: 0i32, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+fn join_args(args: Vec<str>) -> str {
+    std.text.join(args, " ")
+}
+
+fn ensure_executable(path: str, target: TargetPlatform) needs { std.sys.Process } {
+    let unix = target.os is .Linux || target.os is .MacOs || target.os is .Android
+    if !unix { return }
+    let _ = run_tool("chmod", ["755", path.clone()], "")
+}
+
+fn sorted_targets(targets: Vec<hemora.live.BuildTarget>) -> Vec<hemora.live.BuildTarget> {
+    let out = targets.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let key = hemora.live.target_key(out[i])
+        let j = i
+        while j > 0u64 && str_less(key, hemora.live.target_key(out[j - 1u64])) {
+            out[j] = hemora.live.BuildTarget { kind: out[j - 1u64].kind.clone(), path: out[j - 1u64].path.clone() }
+            j -= 1u64
+        }
+        out[j] = hemora.live.BuildTarget { kind: out[i].kind.clone(), path: out[i].path.clone() }
+        i += 1u64
+    }
+    out
+}
+
+pub struct AssetRun {
+    pub report: hemora.live.BuildReport,
+    pub cancelled: bool,
+}
+
+fn empty_asset_report() -> hemora.live.BuildReport {
+    hemora.live.BuildReport { compiled: 0u64, skipped: 0u64, failed: 0u64, cache_hits: 0u64, errors: [], keys: [] }
+}
+
+priv struct ShardJob {
+    pub shard: u64,
+    pub base_cache_dir: str,
+    pub shard_cache_file: str,
+    pub artifacts_dir: str,
+    pub force: bool,
+    pub targets: Vec<hemora.live.BuildTarget>,
+}
+
+pub struct ShardOutcome {
+    pub shard: u64,
+    pub report: hemora.live.BuildReport,
+    pub cache_json: str,
+}
+
+fn run_asset_shard(move job: ShardJob) -> ShardOutcome needs { std.sys.Fs } {
+    let c = hemora.live.IncrementalCompiler.new(job.base_cache_dir)
+    c.options.cache_file = job.shard_cache_file.clone()
+    c.options.artifacts_dir = job.artifacts_dir.clone()
+    c.options.force = job.force
+    let report = c.build(job.targets)
+    let cache_json = std.json.encode(c.cache)
+    ShardOutcome { shard: job.shard, report, cache_json }
+}
+
+fn merge_shard_caches(main_cache_file: str, outcomes: Vec<ShardOutcome>) needs { std.sys.Fs } {
+    let main = hemora.live.BuildCache.load(main_cache_file)
+    for i in 0..outcomes.len() {
+        let bc = std.json.decode<hemora.live.BuildCache>(outcomes[i].cache_json) catch {
+            std.json.Bad { .. } => continue,
+        }
+        for k in 0..bc.entries.len() {
+            main.put(bc.entries[k].clone())
+        }
+        for d in 0..bc.deps.entries.len() {
+            let deps: Vec<str> = []
+            for x in 0..bc.deps.entries[d].deps.len() { deps.push(bc.deps.entries[d].deps[x].clone()) }
+            main.deps.record(bc.deps.entries[d].path.clone(), deps)
+        }
+    }
+    let _ = main.save(main_cache_file)
+}
+
+/// Compiles asset targets with a target/profile-scoped cache. Independent targets are
+/// sharded across the task pool; shard results are merged deterministically in shard
+/// order so cache state and reports do not depend on thread completion order.
+fn compile_assets(config: BuildConfig, targets: Vec<hemora.live.BuildTarget>, control: BuildControl) -> AssetRun needs { std.sys.Fs, std.tasks.Tasks } {
+    if targets.len() == 0u64 {
+        return AssetRun { report: empty_asset_report(), cancelled: false }
+    }
+    let asset_dir = config.asset_cache_dir()
+    let sorted = sorted_targets(targets)
+    let shard_count = std.num.min(std.num.min(config.jobs, sorted.len()), 16u64)
+    if config.jobs <= 1u64 || shard_count <= 1u64 {
+        let c = hemora.live.IncrementalCompiler.new(asset_dir)
+        c.options.force = config.force
+        let report = c.build(sorted)
+        return AssetRun { report, cancelled: control.cancelled }
+    }
+    let jobs: Vec<ShardJob> = []
+    for s in 0..shard_count {
+        let subset: Vec<hemora.live.BuildTarget> = []
+        let k = s
+        while k < sorted.len() {
+            subset.push(hemora.live.BuildTarget { kind: sorted[k].kind.clone(), path: sorted[k].path.clone() })
+            k += shard_count
+        }
+        jobs.push(ShardJob {
+            shard: s,
+            base_cache_dir: asset_dir.clone(),
+            shard_cache_file: "${asset_dir}/shards/shard-${s}.json",
+            artifacts_dir: "${asset_dir}/artifacts",
+            force: config.force,
+            targets: subset,
+        })
+    }
+    let outcomes = std.tasks.for_n_bounded(shard_count, std.num.min(config.jobs, shard_count), { i => run_asset_shard(jobs[i].clone()) })
+    let report = empty_asset_report()
+    for i in 0..outcomes.len() {
+        let o = outcomes[i]
+        report.compiled += o.report.compiled
+        report.skipped += o.report.skipped
+        report.failed += o.report.failed
+        report.cache_hits += o.report.cache_hits
+        for k in 0..o.report.errors.len() {
+            report.errors.push(hemora.live.BuildDiagnostic { target: o.report.errors[k].target.clone(), error: o.report.errors[k].error.clone() })
+        }
+        for k in 0..o.report.keys.len() { report.keys.push(o.report.keys[k].clone()) }
+    }
+    merge_shard_caches("${asset_dir}/build-cache.json", outcomes)
+    AssetRun { report, cancelled: control.cancelled }
+}
+
+/// Runs the full build lifecycle for one target and profile.
+pub fn run_build(config: BuildConfig, control: BuildControl) -> BuildResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let progress = std.sync.Shared.new_mutex(BuildProgress.new())
+    let r = run_build_with_progress(config, control, progress)
+    std.sync.Shared.release_mutex(progress)
+    r
+}
+
+/// Runs the full build lifecycle while publishing live phase progress into `progress`.
+/// The shared state is borrowed so callers can keep polling it while the build runs on a
+/// worker thread.
+pub fn run_build_with_progress(
+    config: BuildConfig,
+    control: BuildControl,
+    progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>,
+) -> BuildResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    progress_begin(progress)
+    let r = run_build_core(config, control, progress)
+    progress_finish(progress, r)
+    r
+}
+
+fn run_build_core(
+    config: BuildConfig,
+    control: BuildControl,
+    progress: std.sync.Shared<std.sync.Mutex<BuildProgress>>,
+) -> BuildResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let total = std.time.Timer.start()
+    let cfg = resolve_config(config)
+    let r = shell_result(cfg)
+    if cancel_requested(control, progress) {
+        r.cancelled = true
+        return fail_build(move r, "cancelled", 0u64, "build cancelled", "")
+    }
+    // Phase 1: validate configuration and target status.
+    progress_phase(progress, 0u64, "validate")
+    let vt = std.time.Timer.start()
+    if cfg.validate() is .Some(msg) {
+        return fail_build(move r, "validate", vt.elapsed_ms(), msg, "")
+    }
+    let target = match find_target(cfg.target_id) {
+        .Some(t) => t,
+        .None => return fail_build(move r, "validate", vt.elapsed_ms(), "unknown target '${cfg.target_id}'", ""),
+    }
+    let validate_detail = "${target.name} (${target.triple}) ${profile_name(cfg.profile)}"
+    add_phase(mut r, "validate", true, vt.elapsed_ms(), validate_detail, "")
+    progress_phase_done(progress, 0u64, validate_detail)
+
+    // Phase 2: toolchain detection/validation.
+    progress_phase(progress, 1u64, "toolchain")
+    let tt = std.time.Timer.start()
+    let tc = detect_toolchain(target)
+    if !tc.ok {
+        let msg = "toolchain incomplete for ${target.id}:\n${missing_guidance(tc)}".trim()
+        return fail_build(move r, "toolchain", tt.elapsed_ms(), msg, "")
+    }
+    let compiler_version = for i in 0..tc.checks.len() {
+        if tc.checks[i].name == "blood" && tc.checks[i].ok { break tc.checks[i].detail.clone() }
+    } else {
+        "unknown"
+    }
+    let tc_fp = toolchain_fingerprint(tc)
+    let tc_detail = "${compiler_version}; toolchain ${tc_fp[0..12u64]}"
+    add_phase(mut r, "toolchain", true, tt.elapsed_ms(), tc_detail, "")
+    progress_phase_done(progress, 1u64, tc_detail)
+    if cancel_requested(control, progress) {
+        r.cancelled = true
+        return fail_build(move r, "cancelled", tt.elapsed_ms(), "build cancelled", "")
+    }
+
+    // Phase 3: asset pipeline (target/profile-scoped incremental cache).
+    progress_phase(progress, 2u64, "assets")
+    let at = std.time.Timer.start()
+    let assets = sorted_targets(hemora.live.project_targets(cfg.root))
+    r.asset_targets = assets.len()
+    let asset_detail = ""
+    if cfg.dry_run {
+        asset_detail = "would compile ${assets.len()} asset targets (${cfg.asset_cache_dir()})"
+        add_phase(mut r, "assets", true, at.elapsed_ms(), asset_detail, "")
+        progress_phase_done(progress, 2u64, asset_detail)
+    } else {
+        let ar = compile_assets(cfg, assets, control)
+        r.asset_compiled = ar.report.compiled
+        r.asset_skipped = ar.report.skipped
+        r.asset_failed = ar.report.failed
+        r.asset_cache_hits = ar.report.cache_hits
+        if ar.cancelled || cancel_requested(control, progress) {
+            r.cancelled = true
+            return fail_build(move r, "cancelled", at.elapsed_ms(), "build cancelled", "")
+        }
+        if ar.report.failed > 0u64 {
+            let mut_msg = "asset build failed"
+            if ar.report.errors.len() > 0u64 { mut_msg = "${ar.report.errors[0].target}: ${ar.report.errors[0].error}" }
+            add_phase(mut r, "assets", false, at.elapsed_ms(), mut_msg, "")
+            r.ok = false
+            r.errors.push(mut_msg)
+            r.duration_ms = total.elapsed_ms()
+            let _ = record_build(cfg.cache_dir, false, r.asset_compiled, r.asset_skipped, r.asset_failed, r.duration_ms)
+            return r
+        }
+        asset_detail = "${ar.report.compiled} compiled, ${ar.report.skipped} skipped, ${ar.report.cache_hits} cache hits"
+        add_phase(mut r, "assets", true, at.elapsed_ms(), asset_detail, "")
+        progress_phase_done(progress, 2u64, asset_detail)
+    }
+    if cancel_requested(control, progress) {
+        r.cancelled = true
+        return fail_build(move r, "cancelled", at.elapsed_ms(), "build cancelled", "")
+    }
+
+    // Phase 4: dependency-aware native compilation with content-addressed cache.
+    progress_phase(progress, 3u64, "compile")
+    let ct = std.time.Timer.start()
+    let graph = load_package_graph(cfg.engine_root)
+    let source_files = source_files_for(graph, cfg.engine_root, cfg.root, cfg.entry)
+    let tree = hash_source_tree(source_files)
+    r.source_hash = tree.hash.clone()
+    r.source_files = tree.files.len()
+    let key = build_key(cfg, tree.hash, compiler_version, tc_fp)
+    r.cache_key = key.clone()
+    let native_cache_file = cfg.native_cache_file()
+    let native_cache = NativeBuildCache.load(native_cache_file)
+    let cmd_words: Vec<str> = []
+    cmd_words.push("blood")
+    let cflags = cfg.compile_args()
+    for i in 0..cflags.len() { cmd_words.push(cflags[i].clone()) }
+    let compile_cmd = join_args(cmd_words)
+    r.planned_command = compile_cmd.clone()
+    let artifact_path = "${cfg.target_cache_dir()}/artifacts/${key}/${base_name(cfg.binary_path())}"
+    let cache_hit = false
+    if cfg.dry_run {
+        let dry_detail = "would run: ${compile_cmd}"
+        add_phase(mut r, "compile", true, ct.elapsed_ms(), dry_detail, compile_cmd)
+        progress_phase_done(progress, 3u64, dry_detail)
+    } else if !cfg.force && native_cache.lookup(key) is .Some(entry) && native_entry_valid(entry, key, tc_fp) {
+        cache_hit = true
+        r.native_cache_hit = true
+        hemora.live.ensure_parent_dir(cfg.binary_path())
+        let copied = try {
+            let _ = std.sys.Fs.copy_file(entry.artifact_path, cfg.binary_path())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !copied {
+            return fail_build(move r, "compile", ct.elapsed_ms(), "cannot restore cached binary to ${cfg.binary_path()}", compile_cmd)
+        }
+        ensure_executable(cfg.binary_path(), target)
+        let hit_detail = "native cache hit (${key[0..12u64]})"
+        add_phase(mut r, "compile", true, ct.elapsed_ms(), hit_detail, "")
+        progress_phase_done(progress, 3u64, hit_detail)
+    } else {
+        hemora.live.ensure_parent_dir(cfg.binary_path())
+        let run = run_tool("blood", cfg.compile_args(), cfg.root)
+        if !run.ran {
+            return fail_build(move r, "compile", ct.elapsed_ms(), "could not run 'blood' (is it on PATH?)", compile_cmd)
+        }
+        if !run.ok {
+            let mut_msg = if run.stderr.trim().len() > 0u64 { run.stderr.trim().clone() } else { run.stdout.trim().clone() }
+            if mut_msg.len() == 0u64 { mut_msg = "blood build failed (exit ${run.code})" }
+            add_phase(mut r, "compile", false, ct.elapsed_ms(), mut_msg, compile_cmd)
+            progress_phase_done(progress, 3u64, mut_msg)
+            r.ok = false
+            r.errors.push(mut_msg)
+            r.duration_ms = total.elapsed_ms()
+            let _ = record_build(cfg.cache_dir, false, r.asset_compiled, r.asset_skipped, r.asset_failed, r.duration_ms)
+            return r
+        }
+        let exists = std.sys.Fs.exists(cfg.binary_path()) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return fail_build(move r, "compile", ct.elapsed_ms(), "blood build reported success but produced no file at ${cfg.binary_path()}", compile_cmd)
+        }
+        ensure_executable(cfg.binary_path(), target)
+        let bytes = std.sys.Fs.read(cfg.binary_path()) catch {
+            std.sys.IoError { .. } => return fail_build(move r, "compile", ct.elapsed_ms(), "cannot read compiled binary ${cfg.binary_path()}", compile_cmd),
+        }
+        hemora.live.ensure_parent_dir(artifact_path)
+        let stored = try {
+            std.sys.Fs.write_atomic(artifact_path, bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if stored {
+            let output_hash = hemora.live.content_hash(bytes.view_of())
+            native_cache.put(NativeCacheEntry {
+                key: key.clone(),
+                entry: cfg.entry.clone(),
+                target: cfg.canonical_target_id(),
+                profile: profile_name(cfg.profile),
+                source_hash: tree.hash.clone(),
+                output_hash,
+                artifact_path: artifact_path.clone(),
+                artifact_len: bytes.len(),
+                compiler_version: compiler_version.clone(),
+                toolchain_key: tc_fp.clone(),
+                input_count: tree.files.len(),
+                flags: join_args(cfg.compile_args()),
+            })
+            let _ = native_cache.save(native_cache_file)
+        } else {
+            r.warnings.push("could not store native cache artifact at ${artifact_path}")
+        }
+        let compiled_detail = "compiled ${cfg.entry} (${tree.files.len()} source files, ${bytes.len()} bytes)"
+        add_phase(mut r, "compile", true, ct.elapsed_ms(), compiled_detail, compile_cmd)
+        progress_phase_done(progress, 3u64, compiled_detail)
+    }
+    if cancel_requested(control, progress) {
+        r.cancelled = true
+        return fail_build(move r, "cancelled", ct.elapsed_ms(), "build cancelled", "")
+    }
+
+    // Phase 5: packaging.
+    progress_phase(progress, 4u64, "package")
+    let pt = std.time.Timer.start()
+    if !cfg.package {
+        add_phase(mut r, "package", true, pt.elapsed_ms(), "skipped (--no-package)", "")
+        progress_phase_done(progress, 4u64, "skipped (--no-package)")
+    } else if cfg.dry_run {
+        r.planned_package = cfg.package_path()
+        let dry_pkg = "would package -> ${cfg.package_path()}"
+        add_phase(mut r, "package", true, pt.elapsed_ms(), dry_pkg, "")
+        progress_phase_done(progress, 4u64, dry_pkg)
+    } else if target.package_format is .None {
+        r.warnings.push("target ${target.id} has no package format")
+        add_phase(mut r, "package", true, pt.elapsed_ms(), "skipped (no package format)", "")
+        progress_phase_done(progress, 4u64, "skipped (no package format)")
+    } else {
+        let pack = build_package(cfg, cfg.binary_path(), tree.hash, key)
+        if !pack.ok {
+            return fail_build(move r, "package", pt.elapsed_ms(), pack.error, "")
+        }
+        r.package_path = pack.package_path.clone()
+        r.package_dir = pack.dir_path.clone()
+        r.package_bytes = pack.bytes
+        if pack.error.len() > 0u64 { r.warnings.push(pack.error.clone()) }
+        let detail = if pack.dir_path.len() > 0u64 && pack.package_path != pack.dir_path {
+            "${pack.files.len()} files; archive ${pack.package_path}; dir ${pack.dir_path}"
+        } else {
+            "${pack.files.len()} files -> ${pack.package_path}"
+        }
+        add_phase(mut r, "package", true, pt.elapsed_ms(), detail, "")
+        progress_phase_done(progress, 4u64, detail)
+    }
+    progress_phase(progress, 5u64, "done")
+    r.ok = true
+    r.duration_ms = total.elapsed_ms()
+    let done_detail = "build ${if cache_hit { "reused cached binary" } else { "completed" }}"
+    add_phase(mut r, "done", true, r.duration_ms, done_detail, "")
+    progress_phase_done(progress, 5u64, done_detail)
+    if !cfg.dry_run {
+        let _ = record_build(cfg.cache_dir, cache_hit, r.asset_compiled, r.asset_skipped, r.asset_failed, r.duration_ms)
+    }
+    r
+}
+
+/// Recomputes the graph fingerprint used by watch mode for a configuration.
+pub fn watch_fingerprint(config: BuildConfig) -> str needs { std.sys.Fs } {
+    let cfg = resolve_config(config)
+    let graph = load_package_graph(cfg.engine_root)
+    let files = source_files_for(graph, cfg.engine_root, cfg.root, cfg.entry)
+    let assets = hemora.live.project_targets(cfg.root)
+    let bg = build_project_graph(cfg, assets, files)
+    // Shader includes and other recorded dependencies are not discovered as standalone
+    // targets, so include their hashes from the asset cache dependency stamps.
+    let asset_cache = hemora.live.BuildCache.load("${cfg.asset_cache_dir()}/build-cache.json")
+    let dep_files: Vec<str> = []
+    for i in 0..asset_cache.entries.len() {
+        let e = asset_cache.entries[i]
+        for k in 0..e.deps.len() {
+            let p = e.deps[k].path.clone()
+            let seen = false
+            for x in 0..dep_files.len() {
+                if dep_files[x] == p { seen = true }
+            }
+            if !seen { dep_files.push(p) }
+        }
+    }
+    bg.nodes.push(BuildNode { id: "watch:deps", kind: "deps", inputs: dep_files, deps: [] })
+    bg.fingerprint(cfg)
+}
+
+test "orchestrator builds a native target, hits cache, and packages deterministically" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let base = "out/build_orch_test"
+        hemora.live.remove_tree_if_exists(base)?
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.write_text("${base}/package.blood", "Package {\n    name: \"fixture\"\n    version: \"0.1.0\"\n    entry: \"fixture.main\"\n    caps: [.Stdio]\n}\n")?
+        std.sys.write_text("${base}/main.blood", "namespace fixture\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(\"fixture ok\\n\")?\n}\n")?
+        let cfg = BuildConfig.new(base, "fixture", "fixture.main").with_target("linux-x64")
+        let r1 = run_build(cfg, BuildControl.new())
+        assert r1.ok && !r1.native_cache_hit
+        assert (std.sys.Fs.exists(r1.binary_path) catch { std.sys.IoError { .. } => false })
+        assert r1.package_path.ends_with(".tar") && r1.package_bytes > 0u64
+        assert r1.phases.len() == 6u64
+        assert r1.source_files >= 1u64 && r1.source_hash.len() == 64u64
+        // Second build reuses the cached native binary and package.
+        let r2 = run_build(cfg, BuildControl.new())
+        assert r2.ok && r2.native_cache_hit
+        assert r2.cache_key == r1.cache_key
+        // Changing a source file changes the key and rebuilds.
+        std.sys.write_text("${base}/main.blood", "namespace fixture\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(\"fixture v2\\n\")?\n}\n")?
+        let r3 = run_build(cfg, BuildControl.new())
+        assert r3.ok && !r3.native_cache_hit && r3.cache_key != r1.cache_key
+        // Deleting a source file invalidates the cache too.
+        std.sys.write_text("${base}/extra.blood", "namespace fixture\npub fn extra() -> u64 { 1u64 }\n")?
+        let r4 = run_build(cfg, BuildControl.new())
+        assert r4.ok && !r4.native_cache_hit
+        std.sys.Fs.remove("${base}/extra.blood")?
+        let r5 = run_build(cfg, BuildControl.new())
+        assert r5.ok && !r5.native_cache_hit && r5.cache_key != r4.cache_key
+        // A different profile has a separate cache and flags.
+        let rel = cfg
+        rel.profile = .Release
+        let r6 = run_build(rel, BuildControl.new())
+        assert r6.ok && !r6.native_cache_hit && r6.profile == "release"
+        // Cancellation is checked before work starts.
+        let ctl = BuildControl { cancelled: true }
+        let rc = run_build(cfg, ctl)
+        assert rc.cancelled && !rc.ok
+        // A shared progress channel can request cancellation from another thread/UI.
+        let prog = std.sync.Shared.new_mutex(BuildProgress.new())
+        request_cancel(prog)
+        let rs = run_build_with_progress(cfg, BuildControl.new(), prog)
+        let prog_cancelled = std.sync.Shared.with_mutex(prog, { p => p.cancelled })
+        assert rs.cancelled && !rs.ok && prog_cancelled
+        std.sync.Shared.release_mutex(prog)
+        // Dry run plans without creating a binary.
+        let dry = cfg
+        dry.dry_run = true
+        dry.out_dir = "${base}/dry_out"
+        let rd = run_build(dry, BuildControl.new())
+        assert rd.ok && rd.dry_run && rd.planned_command.contains("blood build") && rd.planned_package.ends_with(".tar")
+        assert !(std.sys.Fs.exists("${base}/dry_out") catch { std.sys.IoError { .. } => false })
+        // Cache stats saw the builds.
+        let st = cache_stats(cfg.cache_dir)
+        assert st.builds >= 6u64 && st.native_entries >= 2u64
+        hemora.live.remove_tree_if_exists(base)?
+    }
+}
+
+test "orchestrator rejects blocked targets and reports missing toolchains" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = BuildConfig.new("out", "demo", "demo.main").with_target("ps5")
+        let r = run_build(cfg, BuildControl.new())
+        assert !r.ok && r.errors.len() > 0u64 && r.errors[0].contains("ps5")
+        let bad = BuildConfig.new("out", "demo", "demo.main").with_target("nope")
+        let r2 = run_build(bad, BuildControl.new())
+        assert !r2.ok && r2.errors[0].contains("unknown target")
+    }
+}

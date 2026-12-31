@@ -136,12 +136,73 @@ pub fn Canvas.text(mut c: Canvas, font: Font, x: f32, y: f32, text: str, color: 
     c.text_max(font, x, y, text, color, scale, 1_000_000.0)
 }
 
+/// Draws `text` wrapped at spaces within `max_w`, one line per `line_h` pixels,
+/// and returns the total height drawn.
+pub fn Canvas.text_wrap(mut c: Canvas, font: Font, x: f32, y: f32, text: str, color: u32, scale: f32, max_w: f32, line_h: f32) -> f32 {
+    let cw = font.cell_w * scale
+    let max_chars = if cw <= 0.0 { 1u64 } else { std.f32.max(1.0, max_w / cw).to_u64() }
+    let words = text.split(" ")
+    let lines: Vec<str> = []
+    let line = ""
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        if word.len() == 0u64 { continue }
+        if line.len() == 0u64 {
+            if word.len() <= max_chars {
+                line = word.clone()
+            } else {
+                let pos = 0u64
+                while pos < word.len() {
+                    let take = std.num.min(max_chars, word.len() - pos)
+                    if take == 0u64 { break }
+                    lines.push(word[pos..pos + take].clone())
+                    pos += take
+                }
+            }
+        } else if line.len() + 1u64 + word.len() <= max_chars {
+            line.push(" ")
+            line.push(word)
+        } else {
+            lines.push(line.clone())
+            line = ""
+            if word.len() <= max_chars {
+                line = word.clone()
+            } else {
+                let pos = 0u64
+                while pos < word.len() {
+                    let take = std.num.min(max_chars, word.len() - pos)
+                    if take == 0u64 { break }
+                    lines.push(word[pos..pos + take].clone())
+                    pos += take
+                }
+            }
+        }
+    }
+    if line.len() > 0u64 { lines.push(line.clone()) }
+    let cy = y
+    for i in 0..lines.len() {
+        c.text_max(font, x, cy, lines[i], color, scale, max_w)
+        cy += line_h
+    }
+    cy - y
+}
+
 /// Concatenates quads then glyphs, which is already sorted by texture slot (0 then 1).
 pub fn Canvas.build(move c: Canvas) -> Vec<hemora.core.Item> {
     for i in 0..c.glyphs.len() {
         c.quads.push(c.glyphs[i])
     }
     c.quads
+}
+
+test "text wrap splits long text into lines and reports height" {
+    let c = Canvas.new(200.0)
+    let f = Font.default()
+    let h = c.text_wrap(f, 0.0, 0.0, "one two three four five six", 0xffffffff, 1.0, 80.0, 14.0)
+    assert h == 42.0
+    let h2 = c.text_wrap(f, 0.0, 0.0, "abcdefghijklmnop", 0xffffffff, 1.0, 80.0, 14.0)
+    assert h2 == 28.0
+    assert Canvas.build(move c).len() > 0u64
 }
 
 test "font glyph uv maps ascii cells into the atlas" {

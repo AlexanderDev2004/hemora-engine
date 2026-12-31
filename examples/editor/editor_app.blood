@@ -7,8 +7,16 @@ const WIDTH: u32 = 1280u32
 const HEIGHT: u32 = 720u32
 const CONSOLE_LOG_PATH: str = "out/hemora_console.log"
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
-    provide { hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
+/// Resolved launch paths and target selection passed to the headless or windowed editor.
+struct EditorLaunch {
+    pub cache_dir: str,
+    pub graph_path: str,
+    pub project_dir: str,
+    pub build_target: str,
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } {
         run()?
     }
 }
@@ -17,7 +25,7 @@ priv fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
 }
 
-priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Threads, std.tasks.Tasks, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
     let args = std.os.args()
     let headless = false
     let selftest = false
@@ -28,6 +36,10 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, h
     let pack_in: str = ""
     let pack_out: str = ""
     let graph_path: str = GRAPH_PATH
+    let project_dir: str = ""
+    let build_target: str = ""
+    let build_flag = false
+    let show_toolchain = false
     let frame_limit: u64 = 0
     let i: u64 = 0
     while i < args.len() {
@@ -51,6 +63,16 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, h
         } else if a == "--graph" && i + 1 < args.len() {
             graph_path = args[i + 1].clone()
             i += 1
+        } else if a == "--project" && i + 1 < args.len() {
+            project_dir = args[i + 1].clone()
+            i += 1
+        } else if a == "--build-target" && i + 1 < args.len() {
+            build_target = args[i + 1].clone()
+            i += 1
+        } else if a == "--build" {
+            build_flag = true
+        } else if a == "--show-toolchain" {
+            show_toolchain = true
         } else if a == "--pack-graph" && i + 2 < args.len() {
             pack_in = args[i + 1]
             pack_out = args[i + 2]
@@ -69,11 +91,23 @@ priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, h
         run_selftest()?
         return
     }
+    // When launched with --project and no explicit --graph, load the project's graph.
+    if project_dir.len() > 0u64 && graph_path == GRAPH_PATH {
+        match project_manifest(project_dir) {
+            .Some(m) => {
+                if m.graph.len() > 0u64 {
+                    graph_path = hemora.live.join_path(project_dir, m.graph)
+                }
+            },
+            .None => {},
+        }
+    }
+    let launch = EditorLaunch { cache_dir, graph_path, project_dir, build_target }
     if headless {
-        run_headless(play, play2d, graph_path)?
+        run_headless(play, play2d, launch, build_flag, show_toolchain)?
         return
     }
-    run_windowed(frame_limit, play, play2d, live, cache_dir, graph_path)?
+    run_windowed(frame_limit, play, play2d, live, launch, build_flag, show_toolchain)?
 }
 
 /// Loads an external WGSL shader when present and valid, otherwise uses the built-in source.
@@ -140,6 +174,330 @@ priv fn seed_editor_console(mut e: hemora.editor.Editor, note: str) {
         e.log_info("Loaded ${e.graph_name} (${e.graph.graph.nodes.len()} nodes)")
     }
     let _ = e.check_graph()
+}
+
+// ---- Editor build UI integration (hemora.build worker) ----
+
+@derive(std.Json)
+struct EditorManifest {
+    pub name: str,
+    pub version: str,
+    pub template: str,
+    pub entry: str,
+    pub graph: str,
+    pub cache_dir: str,
+    pub modules: Vec<str>,
+}
+
+struct EditorBuildProject {
+    pub root: str,
+    pub name: str,
+    pub entry: str,
+    pub cache_dir: str,
+    pub valid: bool,
+}
+
+priv fn project_manifest(dir: str) -> Option<EditorManifest> needs { std.sys.Fs } {
+    let path = hemora.live.join_path(dir, "hemora.json")
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    let m = std.json.decode<EditorManifest>(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(m)
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_text_option(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn resolve_build_project(project_arg: str) -> EditorBuildProject needs { std.sys.Fs } {
+    let root = if project_arg.len() > 0u64 { project_arg.clone() } else { "." }
+    if !path_exists(hemora.live.join_path(root, "hemora.json")) && !path_exists(hemora.live.join_path(root, "package.blood")) {
+        return EditorBuildProject { root: root.clone(), name: "", entry: "", cache_dir: "", valid: false }
+    }
+    let name = ""
+    let entry = ""
+    let cache_rel = ".hemora/build"
+    match project_manifest(root) {
+        .Some(m) => {
+            name = m.name.clone()
+            entry = m.entry.clone()
+            if m.cache_dir.len() > 0u64 { cache_rel = m.cache_dir.clone() }
+        },
+        .None => {},
+    }
+    if name.len() == 0u64 || entry.len() == 0u64 {
+        let pkg_path = hemora.live.join_path(root, "package.blood")
+        match read_text_option(pkg_path) {
+            .Some(text) => {
+                if name.len() == 0u64 { name = hemora.build.parse_package_name(text) }
+                if entry.len() == 0u64 { entry = hemora.build.parse_package_entry(text) }
+            },
+            .None => {},
+        }
+    }
+    let valid = name.len() > 0u64 && entry.len() > 0u64
+    EditorBuildProject {
+        root: root.clone(),
+        name,
+        entry,
+        cache_dir: hemora.live.join_path(root, cache_rel),
+        valid,
+    }
+}
+
+priv fn editor_build_targets() -> Vec<hemora.editor.BuildTargetOption> {
+    let all = hemora.build.all_targets()
+    let out: Vec<hemora.editor.BuildTargetOption> = []
+    for i in 0..all.len() {
+        let t = all[i]
+        out.push(hemora.editor.BuildTargetOption {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            status: hemora.build.status_name(t.status),
+            buildable: hemora.build.is_buildable(t),
+        })
+    }
+    out
+}
+
+priv fn apply_build_setup(mut e: hemora.editor.Editor, project_dir: str, build_target: str) {
+    let _ = project_dir
+    e.set_build_targets(editor_build_targets())
+    if build_target.len() > 0u64 {
+        let norm = hemora.build.normalize_target_id(build_target)
+        let id = if norm.len() > 0u64 { norm } else { build_target.clone() }
+        if !e.select_build_target(id) {
+            e.log_warn("Unknown build target '${build_target}'")
+        }
+    }
+}
+
+priv fn build_config_for(project: EditorBuildProject, target_id: str, release: bool) -> hemora.build.BuildConfig {
+    hemora.build.BuildConfig {
+        root: project.root.clone(),
+        engine_root: ".",
+        name: project.name.clone(),
+        entry: project.entry.clone(),
+        target_id: target_id.clone(),
+        profile: if release { .Release } else { .Debug },
+        cache_dir: project.cache_dir.clone(),
+        out_dir: hemora.live.join_path(project.root, "out/build"),
+        package: true,
+        force: false,
+        jobs: 4u64,
+        dry_run: false,
+        lto: false,
+        watch: false,
+        watch_runs: 0u64,
+    }
+}
+
+priv fn apply_build_result(mut e: hemora.editor.Editor, r: hemora.build.BuildResult) {
+    let phases: Vec<hemora.editor.BuildPhaseView> = []
+    for i in 0..r.phases.len() {
+        let p = r.phases[i]
+        phases.push(hemora.editor.BuildPhaseView {
+            name: p.name.clone(),
+            status: if p.ok { .Ok } else { .Failed },
+            duration_ms: p.duration_ms,
+            detail: p.detail.clone(),
+        })
+    }
+    let err = if r.errors.len() > 0u64 { r.errors[0].clone() } else { "" }
+    e.finish_build(hemora.editor.BuildOutcome {
+        ok: r.ok,
+        cancelled: r.cancelled,
+        phases,
+        error: err,
+        package_path: r.package_path.clone(),
+        duration_ms: r.duration_ms,
+        native_cache_hit: r.native_cache_hit,
+    })
+}
+
+priv fn failed_build_outcome(error: str) -> hemora.editor.BuildOutcome {
+    hemora.editor.BuildOutcome {
+        ok: false,
+        cancelled: false,
+        phases: [],
+        error: error.clone(),
+        package_path: "",
+        duration_ms: 0u64,
+        native_cache_hit: false,
+    }
+}
+
+struct EditorBuildJob {
+    pub config: hemora.build.BuildConfig,
+    pub control: hemora.build.BuildControl,
+    pub progress: std.sync.Shared<std.sync.Mutex<hemora.build.BuildProgress>>,
+    pub env: std.sys.EnvMap,
+}
+
+priv fn run_editor_build(move job: EditorBuildJob) -> hemora.build.BuildResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cfg = job.config
+    let ctl = job.control
+    let progress = job.progress
+    let env = job.env
+    let r = provide { std.sys.Env.Fixed(move env) } {
+        hemora.build.run_build_with_progress(cfg, ctl, progress)
+    }
+    std.sync.Shared.release_mutex(move progress)
+    r
+}
+
+struct EditorBuildRunner {
+    pub thread: Option<std.sys.Thread<hemora.build.BuildResult>>,
+}
+
+priv fn EditorBuildRunner.new() -> EditorBuildRunner {
+    EditorBuildRunner { thread: .None }
+}
+
+priv fn EditorBuildRunner.start(mut r: EditorBuildRunner, move th: std.sys.Thread<hemora.build.BuildResult>) {
+    let old = move r.thread
+    r.thread = .Some(th)
+    match old {
+        .Some(oth) => { let _ = std.sys.Thread.join(move oth) },
+        .None => {},
+    }
+}
+
+/// Joins the worker if it has finished and returns its result; otherwise leaves it running.
+priv fn EditorBuildRunner.poll(mut r: EditorBuildRunner) -> Option<hemora.build.BuildResult> {
+    let finished = match r.thread {
+        .Some(th) => std.sys.Thread.is_finished(th),
+        .None => false,
+    }
+    if !finished { return .None }
+    let t = std.mem.take(mut r.thread)
+    match t {
+        .Some(th) => .Some(std.sys.Thread.join(move th)),
+        .None => .None,
+    }
+}
+
+priv fn EditorBuildRunner.close(move r: EditorBuildRunner) {
+    let EditorBuildRunner { thread } = r
+    match thread {
+        .Some(th) => { let _ = std.sys.Thread.join(move th) },
+        .None => {},
+    }
+}
+
+priv fn apply_toolchain_report(mut e: hemora.editor.Editor, r: hemora.build.ToolchainReport) {
+    let checks: Vec<hemora.editor.ToolchainCheckView> = []
+    for i in 0..r.checks.len() {
+        let c = r.checks[i]
+        checks.push(hemora.editor.ToolchainCheckView {
+            name: c.name.clone(),
+            ok: c.ok,
+            detail: c.detail.clone(),
+            hint: c.hint.clone(),
+            required: c.required,
+        })
+    }
+    let missing: Vec<str> = []
+    for i in 0..r.missing.len() { missing.push(r.missing[i].clone()) }
+    e.set_toolchain_report(r.target, r.ok, checks, missing)
+}
+
+/// Runs a toolchain check synchronously on the calling thread (headless mode).
+priv fn refresh_toolchain_now(mut e: hemora.editor.Editor) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let id = e.toolchain_ui.target_id.clone()
+    match hemora.build.find_target(id) {
+        .Some(target) => {
+            let r = hemora.build.detect_toolchain(target)
+            apply_toolchain_report(mut e, r)
+        },
+        .None => {
+            e.toolchain_ui.pending = false
+            e.toolchain_ui.refresh_requested = false
+            e.toolchain_ui.status_text = "unknown target '${id}'"
+            e.log_error("Toolchain check failed: unknown target '${id}'")
+        },
+    }
+}
+
+struct EditorToolchainJob {
+    pub target: hemora.build.TargetPlatform,
+    pub env: std.sys.EnvMap,
+}
+
+priv fn run_editor_toolchain_check(move job: EditorToolchainJob) -> hemora.build.ToolchainReport needs { std.sys.Fs, std.sys.Process } {
+    let target = job.target
+    let env = job.env
+    provide { std.sys.Env.Fixed(move env) } {
+        hemora.build.detect_toolchain(target)
+    }
+}
+
+struct EditorToolchainRunner {
+    pub thread: Option<std.sys.Thread<hemora.build.ToolchainReport>>,
+}
+
+priv fn EditorToolchainRunner.new() -> EditorToolchainRunner {
+    EditorToolchainRunner { thread: .None }
+}
+
+priv fn EditorToolchainRunner.start(mut r: EditorToolchainRunner, move th: std.sys.Thread<hemora.build.ToolchainReport>) {
+    let old = move r.thread
+    r.thread = .Some(th)
+    match old {
+        .Some(oth) => { let _ = std.sys.Thread.join(move oth) },
+        .None => {},
+    }
+}
+
+priv fn EditorToolchainRunner.poll(mut r: EditorToolchainRunner) -> Option<hemora.build.ToolchainReport> {
+    let finished = match r.thread {
+        .Some(th) => std.sys.Thread.is_finished(th),
+        .None => false,
+    }
+    if !finished { return .None }
+    let t = std.mem.take(mut r.thread)
+    match t {
+        .Some(th) => .Some(std.sys.Thread.join(move th)),
+        .None => .None,
+    }
+}
+
+priv fn EditorToolchainRunner.close(move r: EditorToolchainRunner) {
+    let EditorToolchainRunner { thread } = r
+    match thread {
+        .Some(th) => { let _ = std.sys.Thread.join(move th) },
+        .None => {},
+    }
+}
+
+priv fn reset_shared_progress(progress: std.sync.Shared<std.sync.Mutex<hemora.build.BuildProgress>>) {
+    std.sync.Shared.with_mutex(progress, { mut p => {
+        p.active = true
+        p.current_index = 0u64
+        p.current_name = "validate"
+        p.current_detail = ""
+        p.completed = 0u64
+        p.total = 6u64
+        p.ok = false
+        p.failed = false
+        p.cancelled = false
+        p.error = ""
+        p.package_path = ""
+        p.duration_ms = 0u64
+        p.native_cache_hit = false
+        p.asset_compiled = 0u64
+        p.asset_skipped = 0u64
+        p.asset_cache_hits = 0u64
+        p.cancel_requested = false
+    } })
 }
 
 priv fn load_font_image() -> Option<hemora.core.Image> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
@@ -905,7 +1263,8 @@ priv fn run_selftest() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoErr
 
 // ---- Headless render ----
 
-priv fn run_headless(play: bool, play2d: bool, graph_path: str) needs { std.sys.Stdio, std.sys.Fs, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run_headless(play: bool, play2d: bool, launch: EditorLaunch, build_flag: bool, show_toolchain: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let EditorLaunch { cache_dir: _, graph_path, project_dir, build_target } = launch
     let (graph, load_note) = load_graph(graph_path)?
     let font_img = match load_font_image()? {
         .Some(i) => i,
@@ -979,6 +1338,30 @@ priv fn run_headless(play: bool, play2d: bool, graph_path: str) needs { std.sys.
     let hemora.editorapp.ExtraMeshes { cube: cube_mesh, pyramid: pyramid_mesh } = extras
     let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, graph_path, graph_name_of(graph_path), move objects)
     seed_editor_console(mut e, load_note)
+    apply_build_setup(mut e, project_dir, build_target)
+    if build_flag {
+        let project = resolve_build_project(project_dir)
+        if !project.valid {
+            e.finish_build(failed_build_outcome("No project to build (use --project DIR)"))
+        } else {
+            let cfg = build_config_for(project, e.build_ui.selected_target_id(), e.build_ui.profile_release)
+            let r = hemora.build.run_build(cfg, hemora.build.BuildControl.new())
+            let ok = r.ok
+            let target = r.target.clone()
+            let ms = r.duration_ms
+            apply_build_result(mut e, r)
+            emit("editor: headless build ${target} ${if ok { "ok" } else { "failed" }} in ${ms} ms\n")?
+        }
+    }
+    if show_toolchain {
+        e.open_toolchain_panel()
+        e.toolchain_ui.refresh_requested = false
+        refresh_toolchain_now(mut e)
+        let t_ok = e.toolchain_ui.ok
+        let t_id = e.toolchain_ui.target_id.clone()
+        let t_missing = e.toolchain_ui.missing.len()
+        emit("editor: headless toolchain ${t_id} ${if t_ok { "ok" } else { "incomplete (${t_missing} missing)" }}\n")?
+    }
     if play {
         e.toggle_play()
         if play2d {
@@ -1089,7 +1472,8 @@ priv fn run_headless(play: bool, play2d: bool, graph_path: str) needs { std.sys.
 
 // ---- Windowed editor ----
 
-priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool, live: bool, cache_dir: str, graph_path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool, live: bool, launch: EditorLaunch, build_flag: bool, show_toolchain: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Threads, std.tasks.Tasks, hemora.sdl.Sdl3, hemora.sdl.SdlShim, hemora.gpu.Wgpu, hemora.gpu.WgpuShim } fails { std.sys.IoError } {
+    let EditorLaunch { cache_dir, graph_path, project_dir, build_target } = launch
     let (graph, load_note) = load_graph(graph_path)?
     let reloader = hemora.live.GraphReloader.new(graph_path, "", hemora.live.clone_graph(graph), cache_dir, live)
     defer reloader.close()
@@ -1209,6 +1593,23 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool, live: bool
     let hemora.editorapp.ExtraMeshes { cube: cube_mesh, pyramid: pyramid_mesh } = extras
     let e = hemora.editor.Editor.new(WIDTH.to_f32(), HEIGHT.to_f32(), move graph, graph_path, graph_name_of(graph_path), move objects)
     seed_editor_console(mut e, load_note)
+    apply_build_setup(mut e, project_dir, build_target)
+    let build_project = resolve_build_project(project_dir)
+    let build_progress = std.sync.Shared.new_mutex(hemora.build.BuildProgress.new())
+    defer std.sync.Shared.release_mutex(build_progress)
+    let build_runner = EditorBuildRunner.new()
+    defer build_runner.close()
+    let toolchain_runner = EditorToolchainRunner.new()
+    defer toolchain_runner.close()
+    if build_flag {
+        if e.build_ui.start_build() {
+            e.status = e.build_ui.status_text.clone()
+            e.log_info("Building ${e.build_ui.selected_target_id()} (${e.build_ui.profile_name()})...")
+        }
+    }
+    if show_toolchain {
+        e.open_toolchain_panel()
+    }
     let state_path = "${cache_dir}/state.json"
     if play_mode {
         e.toggle_play()
@@ -1505,6 +1906,79 @@ priv fn run_windowed(frame_limit: u64, play_mode: bool, play2d: bool, live: bool
                 } else {
                     emit("editor: shader reload error ${up.name}: ${up.error}\n")?
                 }
+            }
+        }
+        // Editor build UI: poll live progress and join a finished background build.
+        if build_runner.thread is .Some(_) {
+            if e.build_ui.cancel_requested {
+                hemora.build.request_cancel(build_progress)
+            }
+            let (ci, cn, comp, det) = std.sync.Shared.with_mutex(build_progress, { p => (p.current_index, p.current_name.clone(), p.completed, p.current_detail.clone()) })
+            e.sync_build_progress(ci, cn, comp, det)
+            match build_runner.poll() {
+                .Some(result) => {
+                    let ok = result.ok
+                    let cancelled = result.cancelled
+                    let target = result.target.clone()
+                    let profile = result.profile.clone()
+                    let ms = result.duration_ms
+                    apply_build_result(mut e, result)
+                    let state = if cancelled { "cancelled" } else if ok { "ok" } else { "failed" }
+                    emit("editor: build ${target} (${profile}) ${state} in ${ms} ms\n")?
+                },
+                .None => {},
+            }
+        }
+        if e.build_ui.build_requested {
+            e.build_ui.build_requested = false
+            if build_project.valid {
+                let cfg = build_config_for(build_project, e.build_ui.selected_target_id(), e.build_ui.profile_release)
+                reset_shared_progress(build_progress)
+                let worker_shared = std.sync.Shared.share(build_progress)
+                let job = EditorBuildJob {
+                    config: cfg,
+                    control: hemora.build.BuildControl.new(),
+                    progress: worker_shared,
+                    env: std.sys.Env.snapshot(),
+                }
+                match std.sys.Thread.spawn(job, std.sys.Thread.Options {}, { move j => run_editor_build(move j) }) {
+                    .Ok(th) => { build_runner.start(move th) },
+                    .Err(err) => {
+                        let back = err.arg
+                        std.sync.Shared.release_mutex(move back.progress)
+                        e.finish_build(failed_build_outcome("could not spawn build worker"))
+                    },
+                }
+            } else {
+                e.finish_build(failed_build_outcome("No project to build (launch with --project DIR or hemora open <project>)"))
+            }
+        }
+        // Toolchain diagnostics: join a finished check and start a requested probe.
+        if toolchain_runner.thread is .Some(_) {
+            match toolchain_runner.poll() {
+                .Some(report) => { apply_toolchain_report(mut e, report) },
+                .None => {},
+            }
+        }
+        if e.toolchain_ui.refresh_requested {
+            e.toolchain_ui.refresh_requested = false
+            let tid = e.toolchain_ui.target_id.clone()
+            match hemora.build.find_target(tid) {
+                .Some(target) => {
+                    let job = EditorToolchainJob { target, env: std.sys.Env.snapshot() }
+                    match std.sys.Thread.spawn(job, std.sys.Thread.Options {}, { move j => run_editor_toolchain_check(move j) }) {
+                        .Ok(th) => { toolchain_runner.start(move th) },
+                        .Err(_) => {
+                            e.toolchain_ui.pending = false
+                            e.log_error("Could not spawn toolchain check worker")
+                        },
+                    }
+                },
+                .None => {
+                    e.toolchain_ui.pending = false
+                    e.toolchain_ui.status_text = "unknown target '${tid}'"
+                    e.log_error("Toolchain check failed: unknown target '${tid}'")
+                },
             }
         }
         if e.save_requested {
