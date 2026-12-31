@@ -22,11 +22,14 @@ pub struct World {
     free: Vec<u32>
     pos: Vec<math.Vec2>
     vel: Vec<math.Vec2>
+    /// Rigid-body rotation: angle in radians and angular velocity in radians/second.
+    angle: Vec<f32>
+    ang_vel: Vec<f32>
     sprite: Vec<Option<Sprite>>
 }
 
 pub fn World.new() -> World {
-    World { alive: [], gens: [], free: [], pos: [], vel: [], sprite: [] }
+    World { alive: [], gens: [], free: [], pos: [], vel: [], angle: [], ang_vel: [], sprite: [] }
 }
 
 pub fn World.spawn(mut w: World, pos: math.Vec2, vel: math.Vec2) -> Entity {
@@ -35,6 +38,8 @@ pub fn World.spawn(mut w: World, pos: math.Vec2, vel: math.Vec2) -> Entity {
         w.alive[i] = true
         w.pos[i] = pos
         w.vel[i] = vel
+        w.angle[i] = 0.0
+        w.ang_vel[i] = 0.0
         w.sprite[i] = .None
         Entity { index: i, gen: w.gens[i] }
     } else {
@@ -43,6 +48,8 @@ pub fn World.spawn(mut w: World, pos: math.Vec2, vel: math.Vec2) -> Entity {
         w.gens.push(0)
         w.pos.push(pos)
         w.vel.push(vel)
+        w.angle.push(0.0)
+        w.ang_vel.push(0.0)
         w.sprite.push(.None)
         Entity { index: i, gen: 0 }
     }
@@ -78,6 +85,7 @@ pub fn World.step(mut w: World, dt: f32) {
     for i in 0..w.alive.len() {
         if w.alive[i] {
             w.pos[i] = math.Vec2.add(w.pos[i], math.Vec2.scale(w.vel[i], dt))
+            w.angle[i] += w.ang_vel[i] * dt
         }
     }
 }
@@ -136,6 +144,73 @@ pub fn World.set_velocity(mut w: World, index: u32, vx: f32, vy: f32) -> bool {
     }
 }
 
+/// Sets the angular velocity (radians/second) of the alive entity slot `index`.
+pub fn World.set_angular_velocity(mut w: World, index: u32, omega: f32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        w.ang_vel[i] = omega
+        true
+    } else {
+        false
+    }
+}
+
+/// Angular velocity (radians/second) of the alive entity slot `index`, or `None`.
+pub fn World.angular_velocity(w: World, index: u32) -> Option<f32> {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        .Some(w.ang_vel[i])
+    } else {
+        .None
+    }
+}
+
+/// Rotation angle (radians) of the alive entity slot `index`, or `None`.
+pub fn World.angle(w: World, index: u32) -> Option<f32> {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        .Some(w.angle[i])
+    } else {
+        .None
+    }
+}
+
+/// Adds `dtheta` radians to the alive entity slot's rotation.
+pub fn World.rotate_by(mut w: World, index: u32, dtheta: f32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        w.angle[i] += dtheta
+        true
+    } else {
+        false
+    }
+}
+
+/// Applies a linear impulse `(jx, jy)` at offset `(rx, ry)` from the entity's center.
+/// Bodies have unit mass and unit inertia, so the impulse changes velocity by `(jx, jy)`
+/// and angular velocity by the 2D torque `rx * jy - ry * jx`.
+pub fn World.apply_impulse(mut w: World, index: u32, jx: f32, jy: f32, rx: f32, ry: f32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        w.vel[i] = math.Vec2.add(w.vel[i], math.Vec2.new(jx, jy))
+        w.ang_vel[i] += rx * jy - ry * jx
+        true
+    } else {
+        false
+    }
+}
+
+/// Applies a torque over `dt` seconds (unit inertia): `ang_vel += torque * dt`.
+pub fn World.apply_torque(mut w: World, index: u32, torque: f32, dt: f32) -> bool {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        w.ang_vel[i] += torque * dt
+        true
+    } else {
+        false
+    }
+}
+
 pub fn World.set_color(mut w: World, index: u32, color: u32) -> bool {
     let i = index.to_u64()
     if i < w.alive.len() && w.alive[i] {
@@ -145,6 +220,16 @@ pub fn World.set_color(mut w: World, index: u32, color: u32) -> bool {
         }
     }
     false
+}
+
+/// Velocity of the alive entity slot `index`, or `None` when the slot is dead.
+pub fn World.velocity(w: World, index: u32) -> Option<math.Vec2> {
+    let i = index.to_u64()
+    if i < w.alive.len() && w.alive[i] {
+        .Some(w.vel[i])
+    } else {
+        .None
+    }
 }
 
 /// Position of the alive entity slot `index`, or `None` when the slot is dead.
@@ -190,7 +275,7 @@ pub fn World.draw_items(w: World) -> Vec<Item> {
     for i in 0..w.alive.len() {
         if w.alive[i] {
             if w.sprite[i] is .Some(s) {
-                out.push(Item { pos: w.pos[i], size: s.size, tex: s.tex, color: s.color })
+                out.push(Item { pos: w.pos[i], size: s.size, tex: s.tex, color: s.color, angle: w.angle[i] })
             }
         }
     }
@@ -250,6 +335,36 @@ test "property: alive count matches a simple model" (seed: u64, mut random: std.
         }
         assert w.count_alive() == model
     }
+}
+
+test "2d rigid-body rotation integrates angle, impulses, and torque" {
+    let w = World.new()
+    let e = w.spawn_sprite(0.0, 0.0, 0.0, 0.0, 10.0, 0u32, 0xffffffffu32)
+    let idx = Entity.index(e)
+    assert w.set_angular_velocity(idx, 2.0)
+    assert (w.angular_velocity(idx) ?? -1.0) == 2.0
+    w.step(0.5)
+    assert (w.angle(idx) ?? -1.0) == 1.0
+    // an off-center impulse adds torque: rx * jy - ry * jx = 2 * 4 - 0 = 8
+    assert w.apply_impulse(idx, 3.0, 4.0, 2.0, 0.0)
+    let v = w.velocity(idx) ?? math.Vec2.new(-99.0, -99.0)
+    assert v.x == 3.0 && v.y == 4.0
+    assert (w.angular_velocity(idx) ?? -1.0) == 10.0
+    // torque over time changes angular velocity: 10 + 2 * 0.25 = 10.5
+    assert w.apply_torque(idx, 2.0, 0.25)
+    assert (w.angular_velocity(idx) ?? -1.0) == 10.5
+    assert w.rotate_by(idx, 0.5)
+    assert (w.angle(idx) ?? -1.0) == 1.5
+    // draw items carry the entity angle so the renderer rotates the quad
+    let items = w.draw_items()
+    assert items.len() == 1 && items[0].angle == 1.5
+    // respawning a slot resets its rotation
+    assert w.despawn(e)
+    let e2 = w.spawn_sprite(1.0, 2.0, 0.0, 0.0, 4.0, 0u32, 0xffffffffu32)
+    assert Entity.index(e2) == idx
+    assert (w.angle(idx) ?? -1.0) == 0.0 && (w.angular_velocity(idx) ?? -1.0) == 0.0
+    assert !w.set_angular_velocity(99u32, 1.0)
+    assert w.angle(99u32) is .None
 }
 
 test "world exposes entity position and color by index" {

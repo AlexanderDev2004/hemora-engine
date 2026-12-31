@@ -42,12 +42,16 @@ pub fn Preview.reset(mut p: Preview) {
             tex: (i % 4u64).to_u32(),
             color: palette[slot],
         })
+        // Rigid-body rotation: every sprite spins with its own angular velocity.
+        let omega = ((rng >> 11) % 160u64).to_f32() / 80.0 - 1.0
+        let _ = p.world.set_angular_velocity(hemora.core.Entity.index(e), omega)
         i += 1u64
     }
-    // Entity 96: demo's Code-mode sprite (constant velocity + yellow tint).
+    // Entity 96: demo's Code-mode sprite (constant velocity + yellow tint + spin).
     let _ = p.world.spawn_sprite(0.0, 50.0, 0.0, 0.0, 16.0, 1u32, 0xffffffffu32)
     let _ = p.world.set_velocity(96u32, 30.0, 12.0)
     let _ = p.world.set_color(96u32, 0xffe066ffu32)
+    let _ = p.world.set_angular_velocity(96u32, 1.2)
     // Entity 97: the Node Code sprite driven by the graph being edited.
     let _ = p.world.spawn_sprite(0.0, -50.0, 0.0, 0.0, 16.0, 2u32, 0xffffffffu32)
 }
@@ -90,6 +94,16 @@ test "preview scene matches the demo layout and runs the edited graph" {
     assert p.tick == 1u64
     let items = p.items()
     assert items.len() == 98u64
+    // 2D rigid-body rotation: sprites carry nonzero angles and spin over time
+    let spun: u64 = 0u64
+    for i in 0..items.len() {
+        if items[i].angle != 0.0 { spun += 1u64 }
+    }
+    assert spun > 50u64
+    let angle_before = p.world.angle(96u32) ?? 0.0
+    p.step(g, PREVIEW_FIXED_DT)
+    let angle_after = p.world.angle(96u32) ?? 0.0
+    assert angle_after > angle_before
     let found = false
     for i in 0..items.len() {
         if items[i].color == 0xff0000ffu32 {
@@ -126,6 +140,9 @@ pub const PREVIEW3D_SLEEP_VY: f32 = 0.35
 pub const PREVIEW3D_FLOOR_DAMP: f32 = 0.8
 pub const PREVIEW3D_MAX_DT: f32 = 0.05
 pub const PREVIEW3D_HERO_MAX_VEL: f32 = 8.0
+/// Coulomb friction coefficient at actor-actor contacts and rolling blend rate on the floor.
+pub const PREVIEW3D_FRICTION: f32 = 0.4
+pub const PREVIEW3D_ROLL_RATE: f32 = 8.0
 
 /// Mesh kinds used by the 3D play preview actors.
 pub const ACTOR_CRATE: u32 = 0u32
@@ -134,18 +151,50 @@ pub const ACTOR_PYRAMID: u32 = 2u32
 
 /// One rigid-body actor in the 3D play preview. The hero crate is kinematic on the ground
 /// plane: entity 97 from the 2D preview world drives its x/z position and tint, while
-/// gravity and floor bounce drive its y. The other actors are fully simulated.
+/// gravity and floor bounce drive its y. The other actors are fully simulated with linear
+/// and angular motion (quaternion orientation, sphere inertia, contact friction, rolling).
 @derive(Copy)
 pub struct Actor3D {
     pub hero: bool
     pub kind: u32
-    pub spin_rate: f32
     pub scale: f32
     pub radius: f32
     pub tint: math.Vec3
     pub pos: math.Vec3
     pub vel: math.Vec3
-    pub angle: f32
+    /// Orientation quaternion (rigid-body rotation).
+    pub rot: math.Quat
+    /// World-space angular velocity in radians/second.
+    pub ang_vel: math.Vec3
+    /// Inverse mass: 0 for kinematic bodies (the graph-driven hero), 1 otherwise.
+    pub inv_mass: f32
+    /// Inverse moment of inertia of a solid sphere: 1 / (2/5 * r^2); 0 for kinematic bodies.
+    pub inv_inertia: f32
+}
+
+priv fn sphere_inv_inertia(radius: f32) -> f32 {
+    if radius > 0.0001 {
+        1.0 / (0.4 * radius * radius)
+    } else {
+        0.0
+    }
+}
+
+/// Builds an actor body. Kinematic actors (the hero) have zero inverse mass and inertia.
+priv fn body_actor(hero: bool, kind: u32, scale: f32, radius: f32, tint: math.Vec3, pos: math.Vec3, vel: math.Vec3, ang_vel: math.Vec3) -> Actor3D {
+    Actor3D {
+        hero,
+        kind,
+        scale,
+        radius,
+        tint,
+        pos,
+        vel,
+        rot: math.Quat.IDENTITY,
+        ang_vel,
+        inv_mass: if hero { 0.0 } else { 1.0 },
+        inv_inertia: if hero { 0.0 } else { sphere_inv_inertia(radius) },
+    }
 }
 
 /// Live 3D scene preview: a graph-driven hero crate plus five physics actors (crate, cube,
@@ -168,42 +217,19 @@ pub fn Preview3D.reset(mut p: Preview3D) {
     p.tick = 0u64
     p.time = 0.0
     // Hero starts where entity 97 spawns: x = 0, 2D y = -50 maps onto world z.
-    p.actors.push(Actor3D {
-        hero: true,
-        kind: ACTOR_CRATE,
-        spin_rate: 0.7,
-        scale: 1.0,
-        radius: 0.5,
-        tint: math.Vec3.new(1.0, 1.0, 1.0),
-        pos: math.Vec3.new(0.0, 1.7, -50.0 * PREVIEW3D_SCALE),
-        vel: math.Vec3.ZERO,
-        angle: 0.0,
-    })
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_CRATE, spin_rate: 0.8, scale: 0.5, radius: 0.25,
-        tint: math.Vec3.new(0.35, 0.75, 1.0),
-        pos: math.Vec3.new(-1.5, 2.3, 0.7), vel: math.Vec3.new(0.9, 0.0, -0.5), angle: 0.0,
-    })
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_CUBE, spin_rate: 0.6, scale: 0.55, radius: 0.28,
-        tint: math.Vec3.new(1.0, 0.55, 0.25),
-        pos: math.Vec3.new(1.6, 2.6, -0.8), vel: math.Vec3.new(-0.8, 0.0, 0.6), angle: 0.0,
-    })
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_PYRAMID, spin_rate: 1.0, scale: 0.65, radius: 0.32,
-        tint: math.Vec3.new(0.35, 0.95, 0.65),
-        pos: math.Vec3.new(0.8, 1.9, 1.5), vel: math.Vec3.new(-0.4, 0.0, -0.9), angle: 0.0,
-    })
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_CUBE, spin_rate: 0.7, scale: 0.65, radius: 0.33,
-        tint: math.Vec3.new(1.0, 0.4, 0.65),
-        pos: math.Vec3.new(-1.8, 2.8, -1.1), vel: math.Vec3.new(0.6, 0.0, 0.8), angle: 0.0,
-    })
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_PYRAMID, spin_rate: 1.2, scale: 0.6, radius: 0.3,
-        tint: math.Vec3.new(0.98, 0.8, 0.25),
-        pos: math.Vec3.new(0.2, 2.4, -1.7), vel: math.Vec3.new(0.3, 0.0, 0.9), angle: 0.0,
-    })
+    // It is kinematic (inv_mass = inv_inertia = 0) and spins gently around Y.
+    p.actors.push(body_actor(true, ACTOR_CRATE, 1.0, 0.5, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.0, 1.7, -50.0 * PREVIEW3D_SCALE), math.Vec3.ZERO, math.Vec3.new(0.0, 0.7, 0.0)))
+    p.actors.push(body_actor(false, ACTOR_CRATE, 0.5, 0.25, math.Vec3.new(0.35, 0.75, 1.0),
+        math.Vec3.new(-1.5, 2.3, 0.7), math.Vec3.new(0.9, 0.0, -0.5), math.Vec3.new(0.4, 0.8, 0.2)))
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.55, 0.28, math.Vec3.new(1.0, 0.55, 0.25),
+        math.Vec3.new(1.6, 2.6, -0.8), math.Vec3.new(-0.8, 0.0, 0.6), math.Vec3.new(-0.3, 0.6, 0.5)))
+    p.actors.push(body_actor(false, ACTOR_PYRAMID, 0.65, 0.32, math.Vec3.new(0.35, 0.95, 0.65),
+        math.Vec3.new(0.8, 1.9, 1.5), math.Vec3.new(-0.4, 0.0, -0.9), math.Vec3.new(0.6, 1.0, -0.2)))
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.65, 0.33, math.Vec3.new(1.0, 0.4, 0.65),
+        math.Vec3.new(-1.8, 2.8, -1.1), math.Vec3.new(0.6, 0.0, 0.8), math.Vec3.new(0.2, 0.7, 0.7)))
+    p.actors.push(body_actor(false, ACTOR_PYRAMID, 0.6, 0.3, math.Vec3.new(0.98, 0.8, 0.25),
+        math.Vec3.new(0.2, 2.4, -1.7), math.Vec3.new(0.3, 0.0, 0.9), math.Vec3.new(-0.5, 1.2, 0.3)))
 }
 
 /// Advances the 3D scene one physics step. The hero follows entity 97 (2D x/y mapped onto
@@ -261,15 +287,21 @@ pub fn Preview3D.step(mut p: Preview3D, w2d: hemora.core.World, dt: f32) {
             a.pos.y += a.vel.y * h
             a.pos.z += a.vel.z * h
         }
-        a.angle = p.time * a.spin_rate
+        // Rigid-body rotation: integrate orientation from world-space angular velocity.
+        if h > 0.0 {
+            a.rot = math.Quat.integrate(a.rot, a.ang_vel, h)
+        }
         p.actors[i] = a
     }
     p.resolve_collisions()
     p.constrain_actors(h)
 }
 
-/// Sphere-sphere collisions between actors. The hero is kinematic: it pushes dynamic actors
-/// out of the way and imparts its velocity, but its graph-driven x/z position never moves.
+/// Sphere-sphere collisions between actors with restitution and Coulomb friction.
+/// Normal impulses use inverse masses; tangential impulses use the contact-point velocity
+/// (linear + angular) and apply torque through each body's inverse inertia. The hero is
+/// kinematic (inv_mass = inv_inertia = 0): it pushes dynamic actors and spins them through
+/// contact friction, but its graph-driven x/z and orientation never react.
 priv fn Preview3D.resolve_collisions(mut p: Preview3D) {
     let n = p.actors.len()
     let i: u64 = 0
@@ -289,47 +321,69 @@ priv fn Preview3D.resolve_collisions(mut p: Preview3D) {
                 let ny = dy / d
                 let nz = dz / d
                 let overlap = min_d - d
-                if a.hero && !b.hero {
-                    b.pos.x += nx * overlap
-                    b.pos.y += ny * overlap
-                    b.pos.z += nz * overlap
-                    let vn = (b.vel.x - a.vel.x) * nx + (b.vel.y - a.vel.y) * ny + (b.vel.z - a.vel.z) * nz
+                let inv_sum = a.inv_mass + b.inv_mass
+                if inv_sum > 0.0 {
+                    // positional correction weighted by inverse mass
+                    let push_a = overlap * a.inv_mass / inv_sum
+                    let push_b = overlap * b.inv_mass / inv_sum
+                    a.pos.x -= nx * push_a
+                    a.pos.y -= ny * push_a
+                    a.pos.z -= nz * push_a
+                    b.pos.x += nx * push_b
+                    b.pos.y += ny * push_b
+                    b.pos.z += nz * push_b
+                    // contact offsets from each center to the contact point
+                    let ra = math.Vec3.new(nx * a.radius, ny * a.radius, nz * a.radius)
+                    let rb = math.Vec3.new(-nx * b.radius, -ny * b.radius, -nz * b.radius)
+                    let wa_ra = math.Vec3.cross(a.ang_vel, ra)
+                    let wb_rb = math.Vec3.cross(b.ang_vel, rb)
+                    // relative velocity at the contact point: (vb + wb x rb) - (va + wa x ra)
+                    let rvx = (b.vel.x + wb_rb.x) - (a.vel.x + wa_ra.x)
+                    let rvy = (b.vel.y + wb_rb.y) - (a.vel.y + wa_ra.y)
+                    let rvz = (b.vel.z + wb_rb.z) - (a.vel.z + wa_ra.z)
+                    let vn = rvx * nx + rvy * ny + rvz * nz
                     if vn < 0.0 {
-                        let imp = -(1.0 + PREVIEW3D_RESTITUTION) * vn
-                        b.vel.x += nx * imp
-                        b.vel.y += ny * imp
-                        b.vel.z += nz * imp
-                    }
-                    p.actors[j] = b
-                } else if b.hero && !a.hero {
-                    a.pos.x -= nx * overlap
-                    a.pos.y -= ny * overlap
-                    a.pos.z -= nz * overlap
-                    let vn = (a.vel.x - b.vel.x) * nx + (a.vel.y - b.vel.y) * ny + (a.vel.z - b.vel.z) * nz
-                    if vn > 0.0 {
-                        let imp = (1.0 + PREVIEW3D_RESTITUTION) * vn
-                        a.vel.x -= nx * imp
-                        a.vel.y -= ny * imp
-                        a.vel.z -= nz * imp
-                    }
-                    p.actors[i] = a
-                } else {
-                    let half = overlap * 0.5
-                    a.pos.x -= nx * half
-                    a.pos.y -= ny * half
-                    a.pos.z -= nz * half
-                    b.pos.x += nx * half
-                    b.pos.y += ny * half
-                    b.pos.z += nz * half
-                    let vn = (b.vel.x - a.vel.x) * nx + (b.vel.y - a.vel.y) * ny + (b.vel.z - a.vel.z) * nz
-                    if vn < 0.0 {
-                        let imp = -(1.0 + PREVIEW3D_RESTITUTION) * vn * 0.5
-                        a.vel.x -= nx * imp
-                        a.vel.y -= ny * imp
-                        a.vel.z -= nz * imp
-                        b.vel.x += nx * imp
-                        b.vel.y += ny * imp
-                        b.vel.z += nz * imp
+                        let jn = -(1.0 + PREVIEW3D_RESTITUTION) * vn / inv_sum
+                        a.vel.x -= nx * jn * a.inv_mass
+                        a.vel.y -= ny * jn * a.inv_mass
+                        a.vel.z -= nz * jn * a.inv_mass
+                        b.vel.x += nx * jn * b.inv_mass
+                        b.vel.y += ny * jn * b.inv_mass
+                        b.vel.z += nz * jn * b.inv_mass
+                        // tangential relative velocity after the normal impulse
+                        let rvx2 = (b.vel.x + wb_rb.x) - (a.vel.x + wa_ra.x)
+                        let rvy2 = (b.vel.y + wb_rb.y) - (a.vel.y + wa_ra.y)
+                        let rvz2 = (b.vel.z + wb_rb.z) - (a.vel.z + wa_ra.z)
+                        let vn2 = rvx2 * nx + rvy2 * ny + rvz2 * nz
+                        let tx = rvx2 - nx * vn2
+                        let ty = rvy2 - ny * vn2
+                        let tz = rvz2 - nz * vn2
+                        let tlen = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+                        if tlen > 0.0001 {
+                            let u = math.Vec3.new(tx / tlen, ty / tlen, tz / tlen)
+                            let ra_t = math.Vec3.cross(ra, u)
+                            let rb_t = math.Vec3.cross(rb, u)
+                            let kt = inv_sum
+                                + a.inv_inertia * math.Vec3.dot(ra_t, ra_t)
+                                + b.inv_inertia * math.Vec3.dot(rb_t, rb_t)
+                            if kt > 0.0 {
+                                // Coulomb clamp: |jt| <= friction * normal impulse
+                                let max_f = PREVIEW3D_FRICTION * jn
+                                let jt = std.f32.max(-tlen / kt, -max_f)
+                                a.vel.x -= u.x * jt * a.inv_mass
+                                a.vel.y -= u.y * jt * a.inv_mass
+                                a.vel.z -= u.z * jt * a.inv_mass
+                                b.vel.x += u.x * jt * b.inv_mass
+                                b.vel.y += u.y * jt * b.inv_mass
+                                b.vel.z += u.z * jt * b.inv_mass
+                                a.ang_vel.x -= ra_t.x * jt * a.inv_inertia
+                                a.ang_vel.y -= ra_t.y * jt * a.inv_inertia
+                                a.ang_vel.z -= ra_t.z * jt * a.inv_inertia
+                                b.ang_vel.x += rb_t.x * jt * b.inv_inertia
+                                b.ang_vel.y += rb_t.y * jt * b.inv_inertia
+                                b.ang_vel.z += rb_t.z * jt * b.inv_inertia
+                            }
+                        }
                     }
                     p.actors[i] = a
                     p.actors[j] = b
@@ -356,10 +410,20 @@ priv fn Preview3D.constrain_actors(mut p: Preview3D, h: f32) {
                     a.vel.y = impact * PREVIEW3D_RESTITUTION
                 }
             }
-            if !a.hero {
+            if !a.hero && a.inv_mass > 0.0 {
                 let damp = std.f32.max(0.0, 1.0 - PREVIEW3D_FLOOR_DAMP * h)
                 a.vel.x *= damp
                 a.vel.z *= damp
+                // rolling without slipping on the floor: w = (v x up) / r = (-vz/r, 0, vx/r)
+                if a.radius > 0.0001 {
+                    let roll_x = -a.vel.z / a.radius
+                    let roll_z = a.vel.x / a.radius
+                    let k = std.f32.min(1.0, PREVIEW3D_ROLL_RATE * h)
+                    a.ang_vel.x += (roll_x - a.ang_vel.x) * k
+                    a.ang_vel.z += (roll_z - a.ang_vel.z) * k
+                    // yaw spin bleeds off through floor friction
+                    a.ang_vel.y *= std.f32.max(0.0, 1.0 - 2.0 * h)
+                }
             }
         }
         if !a.hero {
@@ -386,11 +450,7 @@ pub fn Preview3D.models(p: Preview3D) -> Vec<(math.Mat4, math.Vec3)> {
     let out: Vec<(math.Mat4, math.Vec3)> = []
     for i in 0..p.actors.len() {
         let a = p.actors[i]
-        let spin = math.Mat4.mul(math.Mat4.from_rotation_y(a.angle), math.Mat4.from_rotation_x(a.angle * 0.55))
-        let model = math.Mat4.mul(
-            math.Mat4.from_translation(a.pos),
-            math.Mat4.mul(spin, math.Mat4.from_scale(math.Vec3.new(a.scale, a.scale, a.scale))),
-        )
+        let model = math.Mat4.from_scale_rotation_translation(math.Vec3.new(a.scale, a.scale, a.scale), a.rot, a.pos)
         out.push((model, a.tint))
     }
     out
@@ -479,16 +539,10 @@ test "preview3d: actor collisions exchange velocity and walls contain actors" {
     let w = Preview.new().world
     p.actors.clear()
     // two equal actors moving toward each other at the same height
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.3,
-        tint: math.Vec3.new(1.0, 1.0, 1.0),
-        pos: math.Vec3.new(-0.2, 0.0, 0.0), vel: math.Vec3.new(1.0, 0.0, 0.0), angle: 0.0,
-    })
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.3,
-        tint: math.Vec3.new(1.0, 1.0, 1.0),
-        pos: math.Vec3.new(0.2, 0.0, 0.0), vel: math.Vec3.new(-1.0, 0.0, 0.0), angle: 0.0,
-    })
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(-0.2, 0.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.ZERO))
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.2, 0.0, 0.0), math.Vec3.new(-1.0, 0.0, 0.0), math.Vec3.ZERO))
     p.step(w, PREVIEW_FIXED_DT)
     let a = p.actors[0]
     let b = p.actors[1]
@@ -502,11 +556,8 @@ test "preview3d: actor collisions exchange velocity and walls contain actors" {
 
     // an actor flying at the arena wall is clamped and its velocity reflected
     p.actors.clear()
-    p.actors.push(Actor3D {
-        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.2,
-        tint: math.Vec3.new(1.0, 1.0, 1.0),
-        pos: math.Vec3.new(2.95, 0.0, 0.0), vel: math.Vec3.new(5.0, 0.0, 0.0), angle: 0.0,
-    })
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.2, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(2.95, 0.0, 0.0), math.Vec3.new(5.0, 0.0, 0.0), math.Vec3.ZERO))
     p.step(w, PREVIEW_FIXED_DT)
     let wall = p.actors[0]
     assert wall.pos.x <= PREVIEW3D_ARENA_R - wall.radius + 0.001
@@ -516,20 +567,76 @@ test "preview3d: actor collisions exchange velocity and walls contain actors" {
     // the hero is kinematic: a dynamic actor overlapping it is pushed away, hero stays put
     let p2 = Preview3D.new()
     p2.actors.clear()
-    p2.actors.push(Actor3D {
-        hero: true, kind: ACTOR_CRATE, spin_rate: 0.0, scale: 1.0, radius: 0.5,
-        tint: math.Vec3.new(1.0, 1.0, 1.0),
-        pos: math.Vec3.new(0.0, 0.0, -0.6), vel: math.Vec3.ZERO, angle: 0.0,
-    })
-    p2.actors.push(Actor3D {
-        hero: false, kind: ACTOR_CUBE, spin_rate: 0.0, scale: 0.5, radius: 0.3,
-        tint: math.Vec3.new(1.0, 1.0, 1.0),
-        pos: math.Vec3.new(0.3, 0.0, -0.6), vel: math.Vec3.ZERO, angle: 0.0,
-    })
+    p2.actors.push(body_actor(true, ACTOR_CRATE, 1.0, 0.5, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.0, 0.0, -0.6), math.Vec3.ZERO, math.Vec3.ZERO))
+    p2.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.3, 0.0, -0.6), math.Vec3.ZERO, math.Vec3.ZERO))
     p2.step(w, PREVIEW_FIXED_DT)
     let h = p2.actors[0]
     let other = p2.actors[1]
     assert h.pos.x == 0.0 && h.pos.z == -0.6
     assert other.pos.x >= 0.79
     assert h.pos.y < 0.0 && other.pos.y < 0.0  // gravity applies to both
+}
+
+test "preview3d: rigid-body rotation integrates angular velocity and contact friction" {
+    let w = Preview.new().world
+    // 2 rad/s about +Y for 0.5 s = 1 rad: quaternion (0, sin 0.5, 0, cos 0.5)
+    let p = Preview3D.new()
+    p.actors.clear()
+    p.actors.push(body_actor(false, ACTOR_CUBE, 1.0, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.0, 10.0, 0.0), math.Vec3.ZERO, math.Vec3.new(0.0, 2.0, 0.0)))
+    let k: u64 = 0u64
+    while k < 30u64 {
+        p.step(w, PREVIEW_FIXED_DT)
+        k += 1u64
+    }
+    let a = p.actors[0]
+    assert std.f32.abs(a.rot.y - std.f32.sin(0.5)) < 0.01
+    assert std.f32.abs(a.rot.w - std.f32.cos(0.5)) < 0.01
+    // the model matrix carries the rotation: local +x maps to (cos 1, 0, -sin 1)
+    let models = p.models()
+    let axis = math.Mat4.transform_vector3(models[0].0, math.Vec3.new(1.0, 0.0, 0.0))
+    assert std.f32.abs(axis.x - std.f32.cos(1.0)) < 0.01
+    assert std.f32.abs(axis.z + std.f32.sin(1.0)) < 0.01
+
+    // head-on collision (no tangential velocity) leaves both actors without spin
+    p.actors.clear()
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(-0.2, 10.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.ZERO))
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.2, 10.0, 0.0), math.Vec3.new(-1.0, 0.0, 0.0), math.Vec3.ZERO))
+    p.step(w, PREVIEW_FIXED_DT)
+    assert p.actors[0].ang_vel.y == 0.0 && p.actors[1].ang_vel.y == 0.0
+
+    // tangential relative velocity at contact produces friction torque on both actors
+    p.actors.clear()
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(-0.2, 10.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.ZERO))
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.5, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.2, 10.0, 0.0), math.Vec3.new(-1.0, 0.0, 2.0), math.Vec3.ZERO))
+    p.step(w, PREVIEW_FIXED_DT)
+    let ca = p.actors[0]
+    let cb = p.actors[1]
+    assert ca.ang_vel.y < -0.2 && cb.ang_vel.y < -0.2
+    assert std.f32.abs(ca.ang_vel.y - cb.ang_vel.y) < 0.2
+    // and the angular velocity actually changes orientation on the next step
+    let before = p.actors[0].rot
+    p.step(w, PREVIEW_FIXED_DT)
+    assert p.actors[0].rot.y != before.y
+
+    // on the floor, horizontal velocity turns into rolling spin: w_z = vx / r
+    p.actors.clear()
+    p.actors.push(body_actor(false, ACTOR_CUBE, 0.6, 0.3, math.Vec3.new(1.0, 1.0, 1.0),
+        math.Vec3.new(0.0, PREVIEW3D_FLOOR_Y + 0.3, 0.0), math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.ZERO))
+    let r: u64 = 0u64
+    while r < 60u64 {
+        p.step(w, PREVIEW_FIXED_DT)
+        r += 1u64
+    }
+    let rolling = p.actors[0]
+    assert rolling.pos.y == PREVIEW3D_FLOOR_Y + rolling.radius
+    assert rolling.ang_vel.z > 0.5
+    assert std.f32.abs(rolling.ang_vel.z - rolling.vel.x / rolling.radius) < 0.5
+    assert std.f32.abs(rolling.ang_vel.x) < 0.05
 }

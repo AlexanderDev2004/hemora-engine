@@ -51,6 +51,8 @@ pub struct Item {
     pub v0: f32 = 0.0
     pub u1: f32 = 1.0
     pub v1: f32 = 1.0
+    /// Rotation around the item's center in radians (counter-clockwise).
+    pub angle: f32 = 0.0
 }
 
 /// Axis-aligned rectangle in pixels with a top-left origin, used for viewports and UI layout.
@@ -70,18 +72,29 @@ pub fn Rect.contains(r: Rect, px: f32, py: f32) -> bool {
     px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
 }
 
+/// World-space half extents of an item's rotated axis-aligned bounding box.
+pub fn item_half_extents(it: Item) -> math.Vec2 {
+    let hw = it.size.x * 0.5
+    let hh = it.size.y * 0.5
+    if it.angle == 0.0 {
+        return math.Vec2.new(hw, hh)
+    }
+    let ca = std.f32.abs(std.f32.cos(it.angle))
+    let sa = std.f32.abs(std.f32.sin(it.angle))
+    math.Vec2.new(hw * ca + hh * sa, hw * sa + hh * ca)
+}
+
 pub fn visible(c: Camera, it: Item) -> bool {
     let h = c.half_extents()
     let min_x = c.center.x - h.x
     let max_x = c.center.x + h.x
     let min_y = c.center.y - h.y
     let max_y = c.center.y + h.y
-    let hw = it.size.x * 0.5
-    let hh = it.size.y * 0.5
-    let right = it.pos.x + hw >= min_x
-    let left = it.pos.x - hw <= max_x
-    let top = it.pos.y + hh >= min_y
-    let bottom = it.pos.y - hh <= max_y
+    let he = item_half_extents(it)
+    let right = it.pos.x + he.x >= min_x
+    let left = it.pos.x - he.x <= max_x
+    let top = it.pos.y + he.y >= min_y
+    let bottom = it.pos.y - he.y <= max_y
     right && left && top && bottom
 }
 
@@ -149,10 +162,12 @@ pub fn build_vertices(cam: Camera, items: [Item]) -> Vec<SpriteVertex> {
         let it = items[i]
         let hw = it.size.x * 0.5
         let hh = it.size.y * 0.5
-        let p0 = cam.to_ndc(math.Vec2.new(it.pos.x - hw, it.pos.y - hh))
-        let p1 = cam.to_ndc(math.Vec2.new(it.pos.x + hw, it.pos.y - hh))
-        let p2 = cam.to_ndc(math.Vec2.new(it.pos.x + hw, it.pos.y + hh))
-        let p3 = cam.to_ndc(math.Vec2.new(it.pos.x - hw, it.pos.y + hh))
+        let ca = std.f32.cos(it.angle)
+        let sa = std.f32.sin(it.angle)
+        let p0 = cam.to_ndc(rotated_corner(it.pos, -hw, -hh, ca, sa))
+        let p1 = cam.to_ndc(rotated_corner(it.pos, hw, -hh, ca, sa))
+        let p2 = cam.to_ndc(rotated_corner(it.pos, hw, hh, ca, sa))
+        let p3 = cam.to_ndc(rotated_corner(it.pos, -hw, hh, ca, sa))
         let r = ((it.color >> 24) & 0xFF).to_f32() / 255.0
         let g = ((it.color >> 16) & 0xFF).to_f32() / 255.0
         let b = ((it.color >> 8) & 0xFF).to_f32() / 255.0
@@ -169,6 +184,10 @@ pub fn build_vertices(cam: Camera, items: [Item]) -> Vec<SpriteVertex> {
         push_vertex(mut out, p3, u0, v0, r, g, b, a)
     }
     out
+}
+
+priv fn rotated_corner(center: math.Vec2, ox: f32, oy: f32, ca: f32, sa: f32) -> math.Vec2 {
+    math.Vec2.new(center.x + ox * ca - oy * sa, center.y + ox * sa + oy * ca)
 }
 
 priv fn push_vertex(mut out: Vec<SpriteVertex>, p: math.Vec2, u: f32, v: f32, r: f32, g: f32, b: f32, a: f32) {
@@ -250,6 +269,37 @@ test "batch ranges split sorted items by texture" {
     assert bs.len() == 2
     assert bs[0].tex == 1 && bs[0].first_vertex == 0 && bs[0].vertex_count == 12
     assert bs[1].tex == 3 && bs[1].first_vertex == 12 && bs[1].vertex_count == 6
+}
+
+test "rotated items rotate quad corners and expand culling bounds" {
+    let cam = Camera.new(100.0, 100.0)
+    let items = [Item {
+        pos: math.Vec2.ZERO,
+        size: math.Vec2.new(10.0, 10.0),
+        tex: 0u32,
+        color: 0xFFFFFFFFu32,
+        angle: std.f32.PI * 0.5,
+    }]
+    let vs = build_vertices(cam, items)
+    // rotating a 10x10 quad by 90 degrees sends corner (-5,-5) to (5,-5) in world space
+    assert vs[0].x > 0.099 && vs[0].x < 0.101 && vs[0].y > -0.101 && vs[0].y < -0.099
+    assert vs[1].x > 0.099 && vs[1].x < 0.101 && vs[1].y > 0.099 && vs[1].y < 0.101
+    assert vs[2].x > -0.101 && vs[2].x < -0.099 && vs[2].y > 0.099 && vs[2].y < 0.101
+    // triangles are [p0, p1, p2] and [p0, p2, p3]
+    assert vs[3].x == vs[0].x && vs[3].y == vs[0].y
+    assert vs[5].x > -0.101 && vs[5].x < -0.099 && vs[5].y > -0.101 && vs[5].y < -0.099
+    // UVs stay attached to the same corners
+    assert vs[0].u == 0.0 && vs[0].v == 1.0 && vs[2].u == 1.0 && vs[2].v == 0.0
+    // a long bar rotated 90 degrees reaches outside its unrotated height
+    let bar = Item { pos: math.Vec2.ZERO, size: math.Vec2.new(80.0, 4.0), tex: 0u32, color: 0, angle: std.f32.PI * 0.5 }
+    let he = item_half_extents(bar)
+    assert he.x > 1.9 && he.x < 2.1 && he.y > 39.9 && he.y < 40.1
+    let narrow = Camera.new(100.0, 20.0)  // visible y range -10..10
+    assert visible(narrow, bar)
+    let flat = Item { pos: math.Vec2.new(0.0, 30.0), size: math.Vec2.new(80.0, 4.0), tex: 0u32, color: 0 }
+    assert !visible(narrow, flat)
+    // the same bar rotated 90 degrees at y=30 spans y -10..70, so it becomes visible
+    assert visible(narrow, Item { pos: math.Vec2.new(0.0, 30.0), size: math.Vec2.new(80.0, 4.0), tex: 0u32, color: 0, angle: std.f32.PI * 0.5 })
 }
 
 test "item uv sub-rect maps atlas pixels to quad corners" {
